@@ -1652,6 +1652,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-graphics",
+ "png 0.17.16",
  "portable-pty",
  "process-wrap",
  "reflink-copy",
@@ -1663,6 +1664,7 @@ dependencies = [
  "windows",
  "x11rb",
  "xcap",
+ "zbus 5.19.0",
 ]
 
 [[package]]
