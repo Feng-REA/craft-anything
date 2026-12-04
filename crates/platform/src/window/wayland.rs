@@ -2,7 +2,8 @@
 //! (`org.freedesktop.portal.Screenshot` on the session bus), the one way Wayland lets a program
 //! picture what another draws. The portal pictures the whole screen. Where the compositor says
 //! where windows are (Hyprland's `hyprctl`, Sway's `swaymsg`), the picture is cut to the
-//! program's window; elsewhere (GNOME, KDE) the whole screen is returned, and says so.
+//! program's window and the rest of the picture is let go; elsewhere (GNOME, KDE) nothing is
+//! pictured, and that is said before the program starts.
 
 use super::{Candidate, WindowShot, choose, no_window};
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -29,7 +30,13 @@ pub(super) fn check() -> Result<(), ToolError> {
     let conn = zbus::blocking::Connection::session().map_err(portal_missing)?;
     let portal = zbus::blocking::Proxy::new(&conn, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Screenshot")
         .map_err(portal_missing)?;
-    portal.get_property::<u32>("version").map(drop).map_err(portal_missing)
+    portal.get_property::<u32>("version").map(drop).map_err(portal_missing)?;
+    // The portal pictures the whole screen; one window is cut out of it only where the desktop
+    // says where its windows are. Said before the program starts, rather than picturing more.
+    if windows().and_then(|(_, layout)| layout).is_none() {
+        return Err(unplaceable());
+    }
+    Ok(())
 }
 
 /// A window as the compositor places it, in the layout's logical pixels.
@@ -343,13 +350,24 @@ fn crop(width: u32, height: u32, rgba: &[u8], layout: Layout, w: &Placed) -> Opt
     Some((u32::try_from(r - l).ok()?, u32::try_from(b - t).ok()?, out))
 }
 
+/// Where windows can't be placed on the screen, no single window can be pictured.
+fn unplaceable() -> ToolError {
+    ToolError::new(
+        ErrorCode::FeatureMissing,
+        "This Wayland desktop doesn't say where its windows are, so one window can't be pictured; the screen as a whole isn't pictured instead.",
+    )
+    .with_remediation(
+        "Use Hyprland or Sway (their window lists give each window's place), or run the program under XWayland, where its window can be pictured by itself.",
+    )
+}
+
 /// Picture the program's window: the compositor finds it, the portal pictures the screen and the
-/// picture is cut to it. Without a compositor that says where windows are, the whole screen.
+/// picture is cut to it. Without a compositor that says where windows are, nothing is pictured.
 /// The window would be pictured where it was, so the compositor is asked again after the picture:
 /// a window that moved meanwhile is pictured again, a few times at most.
 pub(super) fn capture(pid: u32, app_name: Option<&str>) -> Result<WindowShot, ToolError> {
-    let find = || -> Result<Option<(Placed, Option<Layout>)>, ToolError> {
-        let Some((placed, layout)) = windows() else { return Ok(None) };
+    let find = || -> Result<(Placed, Layout), ToolError> {
+        let Some((placed, Some(layout))) = windows() else { return Err(unplaceable()) };
         let candidates: Vec<Candidate> = placed.iter().map(|p| p.candidate.clone()).collect();
         let i = choose(&candidates, pid, app_name).ok_or_else(no_window)?;
         let chosen = placed.get(i).cloned().ok_or_else(no_window)?;
@@ -362,12 +380,10 @@ pub(super) fn capture(pid: u32, app_name: Option<&str>) -> Result<WindowShot, To
             )
             .with_remediation("Bring the program's window to the front, or move the other window off it, and try again."));
         }
-        Ok(Some((chosen, layout)))
+        Ok((chosen, layout))
     };
-    let same = |a: &Option<(Placed, Option<Layout>)>, b: &Option<(Placed, Option<Layout>)>| match (a, b) {
-        (None, None) => true,
-        (Some((p, l)), Some((q, m))) => (p.x, p.y, p.candidate.width, p.candidate.height) == (q.x, q.y, q.candidate.width, q.candidate.height) && l == m,
-        _ => false,
+    let same = |(p, l): &(Placed, Layout), (q, m): &(Placed, Layout)| {
+        (p.x, p.y, p.candidate.width, p.candidate.height) == (q.x, q.y, q.candidate.width, q.candidate.height) && l == m
     };
     for _ in 0..MOVES {
         let before = find()?;
@@ -384,15 +400,11 @@ pub(super) fn capture(pid: u32, app_name: Option<&str>) -> Result<WindowShot, To
 /// Times a window that moved while it was pictured is pictured again.
 const MOVES: usize = 3;
 
-fn cut(found: Option<(Placed, Option<Layout>)>, width: u32, height: u32, rgba: Vec<u8>) -> Result<WindowShot, ToolError> {
-    match found.map(|(w, l)| (Some(w), l)).unwrap_or((None, None)) {
-        (Some(w), Some(layout)) => {
-            let (cw, ch, cut) = crop(width, height, &rgba, layout, &w)
-                .ok_or_else(|| ToolError::new(ErrorCode::NotFound, "The program's window is off the screen, so it can't be pictured."))?;
-            Ok(WindowShot { title: w.title, app: w.candidate.app, width: cw, height: ch, rgba: cut, whole_screen: false })
-        }
-        _ => Ok(WindowShot { title: String::new(), app: String::new(), width, height, rgba, whole_screen: true }),
-    }
+/// The window cut out of the screen's picture; the rest of the picture isn't kept.
+fn cut((w, layout): (Placed, Layout), width: u32, height: u32, rgba: Vec<u8>) -> Result<WindowShot, ToolError> {
+    let (cw, ch, cut) = crop(width, height, &rgba, layout, &w)
+        .ok_or_else(|| ToolError::new(ErrorCode::NotFound, "The program's window is off the screen, so it can't be pictured."))?;
+    Ok(WindowShot { title: w.title, app: w.candidate.app, width: cw, height: ch, rgba: cut, from_screen: true })
 }
 
 #[cfg(test)]

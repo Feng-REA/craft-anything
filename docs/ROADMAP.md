@@ -2039,10 +2039,11 @@ Owner: maintainers · Status: in progress
       display doesn't have (or no X display at all) under Wayland is pictured through
       `org.freedesktop.portal.Screenshot` (zbus, non-interactive), cut to the window where the
       compositor says where it is (Hyprland's `hyprctl`, Sway's `swaymsg`, scaled monitors
-      included) and the whole screen elsewhere, which the result's `whole_screen` and summary say.
+      included), which the result's `from_screen` and summary say; elsewhere it refuses before the
+      program starts rather than returning the whole screen.
       The portal's file is removed once read. Verified live in a headless Sway with
-      xdg-desktop-portal-wlr: foot, a Wayland-native terminal, pictured cut to its window, and the
-      whole screen with Sway's socket hidden — branch feature/r2.4-wayland-window-picture
+      xdg-desktop-portal-wlr: foot, a Wayland-native terminal, pictured cut to its window, and a
+      refusal with Sway's socket hidden — branch feature/r2.4-wayland-window-picture
 - [ ] Try the portal live on GNOME, KDE and Hyprland, including the permission question GNOME
       asks the first time, and cut to the window on GNOME and KDE (their own window lists)
 - [ ] Short scripted input sessions (enigo) to record screens of the original

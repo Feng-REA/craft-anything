@@ -125,7 +125,7 @@ pub(super) fn capture(pid: u32, app_name: Option<&str>) -> Result<WindowShot, To
         .or_else(|| property(&conn, *id, AtomEnum::WM_NAME.into(), AtomEnum::ANY, 1024))
         .map(|p| String::from_utf8_lossy(&p.value).into_owned())
         .unwrap_or_default();
-    Ok(WindowShot { title, app: chosen.app.clone(), width: width.into(), height: height.into(), rgba, whole_screen: false })
+    Ok(WindowShot { title, app: chosen.app.clone(), width: width.into(), height: height.into(), rgba, from_screen: false })
 }
 
 #[cfg(test)]

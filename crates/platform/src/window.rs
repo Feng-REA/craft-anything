@@ -29,9 +29,9 @@ pub struct WindowShot {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
-    /// The whole screen rather than the window: a Wayland desktop whose compositor doesn't say
-    /// where windows are.
-    pub whole_screen: bool,
+    /// Cut out of a picture of the whole screen (Wayland, where the desktop pictures only the
+    /// screen) rather than pictured by itself: whatever lies over the window's place would show.
+    pub from_screen: bool,
 }
 
 /// Whether this app may see other programs' windows. Without Screen Recording, macOS hides window
@@ -132,7 +132,7 @@ pub fn capture_window(pid: u32, app_name: Option<&str>) -> Result<WindowShot, To
         width: img.width(),
         height: img.height(),
         rgba: img.into_raw(),
-        whole_screen: false,
+        from_screen: false,
     })
 }
 
