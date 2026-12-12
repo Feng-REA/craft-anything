@@ -114,7 +114,7 @@ pub const PRACTICES: &[Practice] = &[
         id: "error-handling",
         label: "Handle errors in the open",
         guidance: "Never ignore a failure: return it, log it with context, or show it to the person. Don't panic or silently swallow errors, and don't leave failure paths as TODOs.",
-        kinds: &["app", "website", "own"],
+        kinds: &[ANY],
     },
 ];
 

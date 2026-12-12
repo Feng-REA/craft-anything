@@ -98,7 +98,7 @@ pub const GHIDRA_STOPPED: &str = "ghidra-stopped";
 pub const GHIDRA_STOP_LOCK: &str = "ghidra-stop.lock";
 
 /// The current `craft.json` format version. Bumping it means appending a step to [`MANIFEST_STEPS`].
-pub const MANIFEST_VERSION: u32 = 10;
+pub const MANIFEST_VERSION: u32 = 11;
 
 /// The steps that bring an older `craft.json` forward; step `i` goes from version `i` to `i + 1`.
 const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
@@ -112,6 +112,7 @@ const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
     manifest_v7_to_v8,
     manifest_v8_to_v9,
     manifest_v9_to_v10,
+    manifest_v10_to_v11,
 ];
 const _: () = assert!(MANIFEST_STEPS.len() == MANIFEST_VERSION as usize, "one step per craft.json version");
 
@@ -194,6 +195,17 @@ fn manifest_v9_to_v10(doc: &mut Value) -> Result<(), String> {
     let obj = doc.as_object_mut().ok_or("the manifest isn't a JSON object")?;
     if !obj.contains_key("limits_to_tell") {
         obj.insert("limits_to_tell".into(), Value::from("changed"));
+    }
+    Ok(())
+}
+
+/// Version 11 adds the build practices the person ticked (`practices`). A project from before it
+/// has none, so the step fills an empty list; a value an early build of this change already wrote
+/// is kept.
+fn manifest_v10_to_v11(doc: &mut Value) -> Result<(), String> {
+    let obj = doc.as_object_mut().ok_or("the manifest isn't a JSON object")?;
+    if !obj.contains_key("practices") {
+        obj.insert("practices".into(), Value::Array(Vec::new()));
     }
     Ok(())
 }
@@ -3160,6 +3172,20 @@ mod tests {
         let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join(MANIFEST)).unwrap()).unwrap();
         assert!(saved["version"].as_u64() > Some(8), "{saved}");
         assert_eq!(Workspace::open(dir.path()).unwrap().manifest.command_limit_minutes, Some(30));
+    }
+
+    /// R5.8: a project from before version 11 opens with no build practices, with its other
+    /// fields intact.
+    #[test]
+    fn a_version_10_project_opens_with_no_practices_and_its_fields_intact() {
+        let mut old: Value = serde_json::from_slice(MANIFEST_V0.as_bytes()).unwrap();
+        old["version"] = 10.into();
+        old["command_limit_minutes"] = 30.into();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&old).unwrap()).unwrap();
+        let ws = Workspace::open(dir.path()).unwrap();
+        assert!(ws.manifest.practices.is_empty());
+        assert_eq!(ws.manifest.command_limit_minutes, Some(30), "its other fields intact");
     }
 
     /// R5.3: a project from before version 10 opens owing the card that says its limits changed,

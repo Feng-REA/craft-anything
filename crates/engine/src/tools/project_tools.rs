@@ -368,8 +368,8 @@ fn project_practices_list(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         Some(dir) => open(dir)?.manifest.practices,
         None => Vec::new(),
     };
-    let catalogue: Vec<Value> =
-        crate::practices::PRACTICES.iter().map(|pr| json!({"id": pr.id, "label": pr.label, "guidance": pr.guidance, "kinds": pr.kinds})).collect();
+    // Practice derives Serialize, so its own shape is the tool's output.
+    let catalogue: Vec<Value> = crate::practices::PRACTICES.iter().filter_map(|pr| serde_json::to_value(pr).ok()).collect();
     Ok(ToolOutput::Value(json!({"practices": catalogue, "selected": selected})))
 }
 

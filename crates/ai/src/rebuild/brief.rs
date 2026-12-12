@@ -185,6 +185,12 @@ pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) ->
 
 /// The build practices the person ticked for this project, as instructions to the builder.
 /// Unknown ids (a damaged craft.json) are left out.
+/// The labels of the project's ticked practices that are known; unknown ids (a damaged
+/// craft.json) are left out.
+fn labels_for(m: &craft_anything_engine::workspace::Manifest) -> Vec<&'static str> {
+    m.practices.iter().filter_map(|id| craft_anything_engine::practices::by_id(id)).map(|p| p.label).collect()
+}
+
 pub(super) fn practices_note(m: &craft_anything_engine::workspace::Manifest) -> Option<String> {
     let lines: Vec<String> =
         m.practices.iter().filter_map(|id| craft_anything_engine::practices::by_id(id)).map(|p| format!("- {} — {}", p.label, p.guidance)).collect();
@@ -482,7 +488,7 @@ fn next_check(api_loop: bool) -> &'static str {
 /// whole build and not only the first brief (the full guidance is in the first message, which an
 /// agent's session keeps in its history).
 pub(super) fn practices_reminder(m: &craft_anything_engine::workspace::Manifest) -> String {
-    let labels: Vec<&str> = m.practices.iter().filter_map(|id| craft_anything_engine::practices::by_id(id)).map(|p| p.label).collect();
+    let labels = labels_for(m);
     if labels.is_empty() {
         return String::new();
     }

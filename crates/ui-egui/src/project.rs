@@ -168,7 +168,15 @@ impl CraftApp {
             };
             let fill = |m: &mut craft_anything_engine::workspace::Manifest| fields.fill(m);
             let created = match &draft.folder {
-                Some(folder) if attached => Workspace::open(folder),
+                // An attached project keeps the fields the person set there, but the practices
+                // ticked on Make now apply to it too.
+                Some(folder) if attached => {
+                    let mut ws = Workspace::open(folder).map_err(|e| e.for_people())?;
+                    if !fields.practices.is_empty() {
+                        ws.set_person(|m| m.practices = fields.practices.clone()).map_err(|e| e.for_people())?;
+                    }
+                    Ok(ws)
+                }
                 Some(folder) => Workspace::create_at_with(folder, &name, &request, target, draft.existing, fill),
                 None => Workspace::create_with(&projects_dir, &name, &request, target, fill),
             };
