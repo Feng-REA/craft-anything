@@ -57,6 +57,12 @@ pub const PRACTICES: &[Practice] = &[
         kinds: &[ANY],
     },
     Practice {
+        id: "no-giant-switch",
+        label: "No giant switch or if–else chains",
+        guidance: "Never let one switch or if–else chain grow past a handful of cases. Replace it with one small handler per case — a trait method per type, a strategy object, or a lookup table mapping the key to its handler — so the dispatch itself is trivial and each case's logic lives in its own named function. Adding a case then never means editing a big block.",
+        kinds: &[ANY],
+    },
+    Practice {
         id: "document-why",
         label: "Document the why",
         guidance: "Write short comments and a README section for why a decision was made and what the non-obvious parts do; don't comment what the code already says.",
@@ -146,9 +152,11 @@ mod tests {
         }
         assert!(for_kind("game").iter().any(|p| p.id == "ecs"), "ECS is a game practice");
         assert!(for_kind("app").iter().any(|p| p.id == "solid"));
-        // The practices meant for everything fit every kind.
+        // The practices meant for everything fit every kind — including the anti-giant-switch one,
+        // which is what keeps a working build maintainable.
         for kind in ["website", "app", "game", "own"] {
             assert!(for_kind(kind).iter().any(|p| p.id == "tests-first"), "{kind}");
+            assert!(for_kind(kind).iter().any(|p| p.id == "no-giant-switch"), "{kind}");
         }
         assert_eq!(unknown_ids(&["solid".to_string(), "nope".to_string()]), ["nope"]);
     }
