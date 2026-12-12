@@ -59,7 +59,13 @@ pub const PRACTICES: &[Practice] = &[
     Practice {
         id: "no-giant-switch",
         label: "No giant switch or if–else chains",
-        guidance: "Never let one switch or if–else chain grow past a handful of cases. Replace it with one small handler per case — a trait method per type, a strategy object, or a lookup table mapping the key to its handler — so the dispatch itself is trivial and each case's logic lives in its own named function. Adding a case then never means editing a big block.",
+        guidance: "Never let one switch or if–else chain grow past a handful of cases. Replace it with one small handler per case — a trait method per type, a strategy object, or a lookup table mapping the key to its handler — so the dispatch itself is trivial and each case's logic lives in its own named function. Adding a case then never means editing a big block. If the switch dispatches on a state variable, that's a state machine written in the worst way: make it explicit instead (see \"Explicit state machine for flow\").",
+        kinds: &[ANY],
+    },
+    Practice {
+        id: "state-machine",
+        label: "Explicit state machine for flow",
+        guidance: "When the program's flow is a set of states (menu, playing, paused, game over; idle, loading, error), model it as an explicit state machine: named states, a transition table or per-state handler that owns its transitions and its enter/exit/update behaviour. No scattered `if state == …` conditionals and no flags that quietly imply a state; the current state is one variable, and changing state goes through one place.",
         kinds: &[ANY],
     },
     Practice {
@@ -157,6 +163,7 @@ mod tests {
         for kind in ["website", "app", "game", "own"] {
             assert!(for_kind(kind).iter().any(|p| p.id == "tests-first"), "{kind}");
             assert!(for_kind(kind).iter().any(|p| p.id == "no-giant-switch"), "{kind}");
+            assert!(for_kind(kind).iter().any(|p| p.id == "state-machine"), "{kind}");
         }
         assert_eq!(unknown_ids(&["solid".to_string(), "nope".to_string()]), ["nope"]);
     }
