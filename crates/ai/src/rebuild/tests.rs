@@ -26,7 +26,7 @@ fn kind_of(request: &str, target: &TargetRef, stack: &str) -> &'static str {
     KindRegistry::built_in().detect(request, target, stack).unwrap().id()
 }
 fn brief(ws: &Workspace, k: &str, deep: bool, ghidra: bool, editor: Option<&Path>, assets: bool, extra: Option<&str>) -> String {
-    super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra, editor, assets, image_model: None, sees_pictures: true }, extra)
+    super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra, editor, assets, image_model: None, sees_pictures: true, sandboxed: false }, extra)
 }
 fn refine(k: &str, check: &CheckResult) -> String {
     kind(k).refine(check, true)
@@ -560,6 +560,8 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -708,6 +710,8 @@ fn notes_worker(ws: &Workspace, run: &RebuildRun) -> Worker {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -802,7 +806,7 @@ fn said_to_look(text: &str) -> Option<&'static str> {
 #[test]
 fn a_builder_that_cant_see_is_never_sent_to_a_picture() {
     let sees_only = |ws: &Workspace, k: &str, deep: bool, assets: bool, sees_pictures: bool| {
-        super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra: false, editor: None, assets, image_model: None, sees_pictures }, None)
+        super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra: false, editor: None, assets, image_model: None, sees_pictures, sandboxed: false }, None)
     };
     let mut checked = 0;
     // Everything a sighted builder is sent, to show the guard's phrases are still what it's told.
@@ -1270,6 +1274,82 @@ mod typed_retries {
         }
     }
 
+    #[test]
+    fn the_wait_before_a_builds_retry_is_held_time_of_the_next_request() {
+        wait_before_a_retry(429, "Requests-wait", "Requests-older");
+    }
+
+    #[test]
+    fn a_wait_after_a_busy_server_is_a_coming_retry_that_goes_after_an_older_delay() {
+        wait_before_a_retry(503, "Requests-busy", "Requests-before-busy");
+    }
+
+    /// A build whose request is answered with `status` and then succeeds, beside an older request.
+    fn wait_before_a_retry(status: u16, backend: &'static str, older_backend: &'static str) {
+        let _alone = crate::tests::requests::one_at_a_time();
+        use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
+        use craft_anything_engine::ai_requests::RequestResult;
+        let reply = crate::tests::chat_sse(&[json!({"choices":[{"delta":{"content":"Built"}}]}), json!({"choices":[{"delta":{},"finish_reason":"stop"}]})]);
+        let refusal = json!({"error":{"message":"slow down"}}).to_string();
+        let (url, _) = crate::tests::mock(vec![(status, "application/json\r\nretry-after: 3", refusal), (200, "text/event-stream", reply)]);
+        let mut model = crate::openai::OpenAi::compatible("Stand-in", &url, None, "m");
+        model.backend = Some(backend.into());
+        let slot =
+            ModelSlot { name: backend.into(), model: Box::new(model), local: false, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
+        let mut worker = check_worker(&ws, false);
+        worker.attach(&ws).unwrap();
+        let enabled = std::collections::BTreeSet::from([craft_anything_engine::Toolset::Core]);
+        let mut api = ApiConversation::start_with(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default(), enabled).unwrap();
+        // A request to another backend that has waited longer for its reply.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut other = crate::openai::OpenAi::compatible("Stand-in", &format!("http://{}", silent.local_addr().unwrap()), None, "m");
+        other.backend = Some(older_backend.into());
+        let slot_of = ModelSlot {
+            name: older_backend.into(),
+            model: Box::new(other),
+            local: false,
+            effort: None,
+            max_turns: 10,
+            context_tokens: 100_000,
+            tools: Default::default(),
+        };
+        let mut older =
+            ApiConversation::start_with(Arc::new(EngineHost(worker.engine.clone())), vec![slot_of], LoopConfig::default(), Default::default()).unwrap();
+        older.send("Hello");
+        let both = || crate::tests::requests::in_progress(&[older_backend, backend]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while both().in_progress.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the older request never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pause = Duration::from_millis(30);
+        worker
+            .turn_with_wait(&mut ws, &mut api, "Build the thing", true, None, |_, seconds| {
+                let now = std::time::Instant::now();
+                let shown = both().delay(now).unwrap();
+                if status == 429 {
+                    assert_eq!(shown.backend, backend, "a coming retry after a 429 goes first: {shown:?}");
+                } else {
+                    assert_eq!(shown.backend, older_backend, "another retry doesn't go before an older delay: {shown:?}");
+                }
+                let coming = crate::tests::requests::in_progress(&[backend]).delay(now).unwrap();
+                assert!(matches!(coming.progress, crate::requests::Progress::Retry { refused, .. } if refused == (status == 429)), "{coming:?}");
+                assert!(coming.seconds > 0 && coming.seconds <= seconds, "the time that remains: {coming:?}");
+                std::thread::sleep(pause);
+                Ok(())
+            })
+            .unwrap();
+        assert!(crate::tests::requests::in_progress(&[backend]).in_progress.is_empty(), "the retry is no longer coming");
+        older.stop();
+        let made: Vec<_> = crate::requests::live(std::time::Instant::now()).finished.into_iter().filter(|r| r.backend == backend).collect();
+        let (retried, refused) = (&made[0], &made[1]);
+        let result = if status == 429 { RequestResult::RateLimited } else { RequestResult::Failed };
+        assert_eq!((refused.result, refused.retry_after_secs, refused.held_ms), (result, Some(3), 0), "{refused:?}");
+        assert!(retried.retry && u128::from(retried.held_ms) >= pause.as_millis(), "{retried:?}");
+    }
+
     /// Write an executable stand-in CLI and start a conversation with it.
     #[cfg(unix)]
     fn executable_cli(ws: &Workspace, model: &str, script: &str) -> crate::cli_agents::CliConversation {
@@ -1603,8 +1683,11 @@ fn a_registered_kind_is_chosen_from_its_words_and_brings_its_checks() {
     let ws = Workspace::create(d.path(), "Deck", "Make slides", TargetRef::None).unwrap();
     let checks = kinds.get("slides").unwrap().checks(&ws);
     assert_eq!(checks.iter().map(|c| c.id()).collect::<Vec<_>>(), ["outline"]);
-    let b =
-        super::brief(&SlidesKind, &BriefCx { ws: &ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true }, None);
+    let b = super::brief(
+        &SlidesKind,
+        &BriefCx { ws: &ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true, sandboxed: false },
+        None,
+    );
     assert!(b.contains("What to build: a slide deck."), "{b}");
 }
 
@@ -1735,6 +1818,8 @@ fn an_api_backend_builds_with_the_build_tools() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -1792,7 +1877,7 @@ fn other_pages_of_the_same_site_are_picked_from_its_links() {
     // The brief mentions the other pages only when some were captured.
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Shop", "Clone it", TargetRef::Website { url: "https://shop.example.com/".into() }).unwrap();
-    let cx = |ws| BriefCx { ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true };
+    let cx = |ws| BriefCx { ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true, sandboxed: false };
     // #1590: and it always says how to run the site without Craft Anything.
     assert_eq!(kinds::WebsiteKind.brief_sections(&cx(&ws)), [kinds::website::HOW_TO_RUN]);
     std::fs::create_dir_all(ws.capture_dir()).unwrap();
@@ -1946,6 +2031,8 @@ fn the_mechanics_sheet_is_required_without_claiming_effective_behavior() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -3584,7 +3671,34 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
     }
+}
+
+/// #2429: a coding agent's builder gets the project's own command limit when it set one lower than
+/// Settings, and the Settings one when it set none.
+#[test]
+fn a_coding_agents_builder_gets_the_projects_command_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "x", "A thing", craft_anything_engine::workspace::TargetRef::None).unwrap();
+    let entry = crate::BackendEntry {
+        config: crate::BackendConfig {
+            name: "Claude".into(),
+            kind: crate::BackendKind::AgentCli,
+            model: "claude-code".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
+        options: Default::default(),
+    };
+    let w = check_worker(&ws, false);
+    let settings = w.engine.session().settings.build.command_limit();
+    assert_eq!(w.agent_spec(&ws, &entry, &RunOptions::default()).unwrap().command_limit, settings, "none of its own: the Settings one");
+    ws.manifest.command_limit_minutes = Some(5);
+    let own = w.agent_spec(&ws, &entry, &RunOptions::default()).unwrap().command_limit;
+    assert!(own < settings, "its own lower one: {own:?} against {settings:?}");
 }
 
 #[cfg(unix)]
@@ -4017,7 +4131,7 @@ fn a_resumed_game_builder_hears_the_asset_choice_as_it_is_now() {
     let mut ws = Workspace::create(d.path(), "Game", "A snake game", TargetRef::None).unwrap();
     let game = kind("game");
     fn cx(ws: &Workspace, assets: bool) -> BriefCx<'_> {
-        BriefCx { ws, deep: false, ghidra: false, editor: None, assets, image_model: None, sees_pictures: true }
+        BriefCx { ws, deep: false, ghidra: false, editor: None, assets, image_model: None, sees_pictures: true, sandboxed: false }
     }
     assert!(game.follow_up_sections(&cx(&ws, true)).is_empty(), "off and never used: nothing to say");
     // Turned on after the first build, with a key: the follow-up carries the asset note and budget.
@@ -4025,6 +4139,11 @@ fn a_resumed_game_builder_hears_the_asset_choice_as_it_is_now() {
     let on = game.follow_up_sections(&cx(&ws, true));
     assert!(on[0].contains("assets_model_generate") && on[0].contains("$5.00"), "{on:?}");
     assert!(game.follow_up_sections(&cx(&ws, false)).is_empty(), "no key: not offered");
+    // Turned off after only a failed, charged generation: nothing was saved to keep.
+    let charge = craft_anything_engine::workspace::AssetRecord { file: String::new(), kind: "model".into(), prompt: "a crate".into(), cost_usd: 0.5, at_ms: 1 };
+    ws.record_asset(charge).unwrap();
+    ws.set_person(|m| m.generate_assets = false).unwrap();
+    assert!(game.follow_up_sections(&cx(&ws, true)).is_empty(), "a charge alone has no assets to keep");
     // Turned off after some were made: say so.
     let rec = craft_anything_engine::workspace::AssetRecord { file: "a.glb".into(), kind: "model".into(), prompt: "a crate".into(), cost_usd: 0.5, at_ms: 1 };
     ws.record_asset(rec).unwrap();
@@ -4181,6 +4300,8 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4226,6 +4347,8 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
@@ -4267,6 +4390,8 @@ fn a_stopped_build_answers_the_check_it_took() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
@@ -4428,6 +4553,8 @@ fn decompiling_once_is_remembered_by_the_project() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4495,6 +4622,8 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4665,6 +4794,40 @@ fn a_console_original_is_compared_by_its_runs_not_pictured() {
     let b = brief(&ws, "app", false, false, None, false, None);
     assert!(b.contains(kinds::RUNS_BRIEF) && !b.contains("Give the program a `--screenshot"), "{b}");
     assert_eq!(kinds::runs::captured(&ws).len(), 1, "the runs check applies, the picture check doesn't");
+    // Pictures of a console original don't ask for a screenshot it can't take.
+    std::fs::create_dir_all(ws.root.join("reference")).unwrap();
+    std::fs::write(ws.root.join("reference/picture-1.png"), b"png").unwrap();
+    let b = brief(&ws, "app", false, false, None, false, None);
+    assert!(b.contains("reference/picture-1.png") && !b.contains("--screenshot"), "{b}");
+    assert!(!pictures_reminder(&ws, true).contains("screenshot"));
+}
+
+#[test]
+fn a_console_stack_with_no_original_is_checked_by_its_build_not_pictured() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Tally", "Build a word counter", TargetRef::None).unwrap();
+    std::fs::create_dir_all(ws.root.join("reference")).unwrap();
+    std::fs::write(ws.root.join("reference/picture-1.png"), b"png").unwrap();
+    // Something that builds and has no --screenshot option, so the picture check would fail it.
+    std::fs::create_dir_all(ws.app_dir()).unwrap();
+    std::fs::write(ws.app_dir().join("index.html"), "<h1>Tally</h1>").unwrap();
+    let ids = |ws: &Workspace| check_worker(ws, false).run_checks(ws, &AppKind, 1).unwrap().into_iter().map(|c| c.check).collect::<Vec<_>>();
+
+    ws.manifest.stack = "Rust (console)".into();
+    ws.save().unwrap();
+    let b = brief(&ws, "app", false, false, None, false, None);
+    assert!(b.contains(kinds::CONSOLE_BRIEF) && !b.contains("--screenshot"), "{b}");
+    for sees in [true, false] {
+        assert!(!pictures_reminder(&ws, sees).contains("screenshot"), "{sees}");
+    }
+    assert_eq!(ids(&ws), ["build"]);
+
+    ws.manifest.stack = "Rust + egui (eframe)".into();
+    ws.save().unwrap();
+    let b = brief(&ws, "app", false, true, None, false, None);
+    assert!(b.contains("Give the program a `--screenshot") && !b.contains(kinds::CONSOLE_BRIEF), "a windowed app is still pictured: {b}");
+    assert!(pictures_reminder(&ws, true).contains("fresh screenshot"));
+    assert_eq!(ids(&ws), ["build", "app-screenshot"]);
 }
 
 #[test]
@@ -4746,6 +4909,8 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4888,6 +5053,9 @@ fn a_new_project_gets_the_settings_it_started_with() {
     assert_eq!(ws.manifest.builder.as_deref(), Some("Claude"), "the picked builder is written");
     assert!(ws.manifest.generate_assets, "the asset choice is written");
     assert_eq!(ws.manifest.asset_budget_usd, session.settings.assets.budget(), "the budget comes from settings");
+    let limit = ws.manifest.build_budget();
+    assert!(limit.is_some() && limit == session.settings.build.spending_limit(), "the build spending limit comes from settings: {limit:?}");
+    assert_eq!(ws.manifest.limits_to_tell, Some(craft_anything_engine::workspace::LimitsToTell::New), "its first build names its limits first");
     assert_eq!(ws.manifest.request, "A game");
 }
 
@@ -5205,6 +5373,8 @@ fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5263,6 +5433,8 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5332,6 +5504,8 @@ fn the_builders_conversation_travels_with_the_project() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5386,7 +5560,7 @@ fn a_sign_in_that_stopped_working_is_called_that() {
 /// (a fresh lock beside its saved analysis), so the analysis waits until `limit_secs`.
 fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync::mpsc::Receiver<RunEvent>, Workspace, PathBuf) {
     let ws = Workspace::create(d, "Game", "Copy this game", TargetRef::None).unwrap();
-    let launcher = d.join("analyzeHeadless");
+    let launcher = d.join(if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" });
     std::fs::write(&launcher, "").unwrap();
     let program = d.join("game.bin");
     std::fs::write(&program, b"not really a program").unwrap();
@@ -5412,6 +5586,8 @@ fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5508,6 +5684,8 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
             kept_checks: Mutex::default(),
             long_step: Default::default(),
+            spend: Default::default(),
+            gate: None,
             assets: false,
             usage: None,
             self_check: None,
@@ -5558,10 +5736,13 @@ fn the_brief_says_signed_in_only_when_the_capture_was() {
 
 #[test]
 fn a_new_build_stops_before_any_turn_when_its_stacks_program_is_missing() {
-    let err = missing_program_stop("Rust + egui (eframe)", |_| false).unwrap_err();
+    let err = missing_program_stop("Rust + egui (eframe)", |_| false, false).unwrap_err();
     assert!(err.message.contains("cargo") && err.remediation.as_deref().is_some_and(|r| r.contains("rustup.rs")), "{err:?}");
-    assert!(missing_program_stop("Rust + egui (eframe)", |p| p == "cargo").is_ok());
-    assert!(missing_program_stop("Python", |_| false).is_ok(), "a stack with no program of its own isn't checked");
+    // In the Flatpak, installing Rust on the computer wouldn't help, so it says what would.
+    let err = missing_program_stop("Rust + egui (eframe)", |_| false, true).unwrap_err();
+    assert!(err.remediation.as_deref().is_some_and(|r| r.contains("Flatpak") && r.contains(".deb") && !r.contains("rustup.rs")), "{err:?}");
+    assert!(missing_program_stop("Rust + egui (eframe)", |p| p == "cargo", true).is_ok());
+    assert!(missing_program_stop("Python", |_| false, false).is_ok(), "a stack with no program of its own isn't checked");
     // Every stack built with Cargo says so, and how to get it.
     for s in stacks::catalogue().iter().filter(|s| s.name.starts_with("Rust") || s.name == "Bevy") {
         assert_eq!(stacks::missing_program(&s.name, |_| false).map(|(p, from)| (p, !from.is_empty())), Some(("cargo", true)), "{}", s.name);

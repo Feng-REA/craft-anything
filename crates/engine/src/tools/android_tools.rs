@@ -163,7 +163,7 @@ fn android_frameworks_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     // Resource types with entries, from the resource table (file paths may be shortened).
     let mut lims = warn_lims(&warnings);
     let types: Vec<String> = match member(&pkg, "resources.arsc") {
-        Some(Ok(b)) => match arsc::parse(&b, arsc::Limits { max_entries: 1 }) {
+        Some(Ok(b)) => match arsc::parse(&b, arsc::Limits { max_entries: 1, ..arsc::Limits::default() }) {
             Ok(t) => t.packages.iter().flat_map(|p| p.types.iter().filter(|t| t.entry_count > 0).map(|t| t.name.clone())).collect(),
             Err(e) => {
                 lims.push(Limitation::new("resources_unreadable", format!("resources.arsc: {e}")));
@@ -1356,6 +1356,10 @@ fn android_resources_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         Value::Null
     };
     let mut lims = warn_lims(&table.warnings);
+    // The value-budget warning explains omitted values, so it is kept past warn_lims' cap.
+    if let Some(w) = table.warnings.iter().skip(50).find(|w| w.starts_with("resource value budget")) {
+        lims.push(Limitation::new("parse_warning", w.clone()));
+    }
     if !capped.is_empty() {
         lims.push(Limitation::new(
             "strings_capped",
@@ -1393,7 +1397,10 @@ fn android_resources_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         lims.push(Limitation::new("xml_files_capped", "Only the first 16 xml_files were decoded."));
     }
     if table.truncated {
-        lims.push(Limitation::new("truncated", "The table holds more entries than the decoder's limit; later entries are missing."));
+        lims.push(Limitation::new(
+            "truncated",
+            "The table could not be read in full (the entry limit, the 4096-item limit on a bag, the 256-record limit on a library, the value budget or damaged data); some entries or values are missing. parse_warning limitations describe the value budget and damaged-data causes; the three limits leave none.",
+        ));
         cov.status = CoverageStatus::Partial;
     }
     lims.push(Limitation::new("references_unresolved", "Values that point at other resources are shown as @0x… ids; look them up in this table's entries."));

@@ -1,5 +1,8 @@
 //! Sample data for the offscreen snapshot and UI tests: a tiny fake program, a few evidence records
-//! and a conversation. Nothing here touches the disk or the network.
+//! and a conversation. Nothing here touches the network, nor the disk outside a test temp folder.
+//!
+//! For tests and the `snapshot` example only, never the app: a demo engine's folders live in the
+//! engine's test run folder, and making one starts the sweep of ended test processes' folders.
 
 use crate::state::{CenterTab, ChatItem, Fill, RailKind, RightTab, Screen};
 use crate::{CraftApp, TargetInfo};
@@ -99,11 +102,12 @@ fn strings_evidence() -> Option<Evidence> {
 }
 
 /// A unique folder under the system temp folder so demo and UI test sessions never touch the
-/// person's real config directory or collide across calls or parallel test processes.
+/// person's real config directory or collide across calls or parallel test processes. It is
+/// inside this process's own test run folder, which a later test process removes once this one
+/// has ended (only tests and the snapshot tool make demo engines). The folder itself is made
+/// only when something is written there.
 fn isolated_demo_dir(kind: &str) -> PathBuf {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("craft-anything-demo-{kind}-{}-{now}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+    craft_anything_engine::testing::temp_dir().join(kind)
 }
 
 /// An engine with the sample program open and a few findings in the ledger.
@@ -136,6 +140,13 @@ pub fn app(engine: Arc<Engine>) -> CraftApp {
     let store = isolated_demo_dir("app");
     let keys = craft_anything_ai::KeyStore::file_only(store.join("keys.toml"));
     let hub = Arc::new(AiHub::with_stores(engine.clone(), store.join("config.toml"), keys));
+    // An empty language follows this computer's, and a headless app must not read its text from it.
+    {
+        let mut session = engine.session();
+        if session.settings.language.trim().is_empty() {
+            session.settings.language = "en".into();
+        }
+    }
     let mut app = CraftApp::new(engine, hub);
     app.persist = false;
     app.headless = true;
@@ -248,6 +259,9 @@ fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: S
             allowed_actions: Vec::new(),
             last_reply: String::new(),
             asset_budget_usd: craft_anything_engine::workspace::ASSET_BUDGET_USD,
+            build_budget_usd: None,
+            command_limit_minutes: None,
+            limits_to_tell: None,
             generate_assets: false,
             app_in_root: false,
             start_files: Vec::new(),
@@ -342,6 +356,16 @@ pub fn fill_project(app: &mut CraftApp) {
 mod tests {
     use super::*;
     use craft_anything_engine::Settings;
+
+    /// A session with no language set would follow this computer's, so a test's text would change
+    /// with where it runs.
+    #[test]
+    fn a_headless_app_reads_english_when_its_session_sets_no_language() {
+        let mut session = craft_anything_engine::testing::session();
+        session.settings.language.clear();
+        let app = app(Arc::new(craft_anything_engine::Engine::new(session)));
+        assert_eq!(app.settings.language, "en");
+    }
 
     /// Guards that `demo::engine` builds an isolated temp-folder session with
     /// `engines.only_configured`, distinct directories per call, and preserved caller settings.

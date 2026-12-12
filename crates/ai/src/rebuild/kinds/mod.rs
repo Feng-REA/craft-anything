@@ -19,7 +19,7 @@ pub mod website;
 mod website_language;
 
 pub use android::AndroidKind;
-pub use app::{AppKind, RUNS_BRIEF};
+pub use app::{AppKind, CONSOLE_BRIEF, RUNS_BRIEF};
 pub use game::{CreditsCheck, GameKind};
 pub use mechanics::MechanicsCheck;
 pub use runs::RunsCheck;
@@ -89,6 +89,8 @@ pub struct BriefCx<'a> {
     /// The builder can look at pictures (an agent app opens them with its Read tool). One that
     /// can't (the API loop) is never sent to open a screenshot; it's told what to use instead.
     pub sees_pictures: bool,
+    /// The builder's tools run in this app's Flatpak sandbox (not on another computer over SSH).
+    pub sandboxed: bool,
 }
 
 /// The words the app uses for a kind's result.
@@ -137,6 +139,10 @@ pub trait TargetKind: Send + Sync {
     /// The result can't be photographed from outside, so the builder screenshots its own.
     fn self_screenshots(&self) -> bool {
         true
+    }
+    /// This build is pictured with its own `--screenshot` option (an app on a console stack isn't).
+    fn pictured(&self, _ws: &Workspace) -> bool {
+        self.self_screenshots()
     }
     /// How a follow-up tells the builder to rebuild.
     fn rebuild_words(&self) -> &'static str {
