@@ -478,6 +478,17 @@ fn next_check(api_loop: bool) -> &'static str {
     if api_loop { "Craft Anything checks your build after your turn." } else { "Check it with rebuild_check." }
 }
 
+/// A one-line reminder on every later message, so the ticked practices stay in force for the
+/// whole build and not only the first brief (the full guidance is in the first message, which an
+/// agent's session keeps in its history).
+pub(super) fn practices_reminder(m: &craft_anything_engine::workspace::Manifest) -> String {
+    let labels: Vec<&str> = m.practices.iter().filter_map(|id| craft_anything_engine::practices::by_id(id)).map(|p| p.label).collect();
+    if labels.is_empty() {
+        return String::new();
+    }
+    format!("\n\nStill follow the build practices the person chose for this project: {}.", labels.join(", "))
+}
+
 pub(super) fn follow_up(message: &str, kind: &dyn TargetKind, api_loop: bool) -> String {
     let build = kind.rebuild_words();
     let check = next_check(api_loop);
@@ -501,5 +512,11 @@ mod tests {
         assert!(note.contains("Tests first (red–green)"), "{note}");
         assert!(note.contains("Entity–component–system"), "{note}");
         assert!(!note.contains("damaged-id"), "{note}");
+        // Later messages get a one-line reminder, so the practices stay in force all build long.
+        let reminder = practices_reminder(&ws.manifest);
+        assert!(reminder.contains("Tests first (red–green), Entity–component–system"), "{reminder}");
+        assert!(!reminder.contains("damaged-id"), "{reminder}");
+        ws.manifest.practices.clear();
+        assert!(practices_reminder(&ws.manifest).is_empty(), "nothing ticked, no reminder");
     }
 }

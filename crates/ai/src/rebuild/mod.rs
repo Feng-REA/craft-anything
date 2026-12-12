@@ -1157,7 +1157,11 @@ impl Worker {
             sandboxed: craft_anything_platform::in_flatpak() && !study::tools_run_remotely(remote, api_loop),
         };
         // The project's settings as they are now, for an agent that carries on its session.
-        let now = || kind.follow_up_sections(&cx).iter().map(|s| format!("\n\n{s}")).collect::<String>() + &pictures_reminder(ws, sees_pictures);
+        let now = || {
+            kind.follow_up_sections(&cx).iter().map(|s| format!("\n\n{s}")).collect::<String>()
+                + &pictures_reminder(ws, sees_pictures)
+                + &practices_reminder(&ws.manifest)
+        };
         let mut prompt = match &opts.message {
             // An agent with a saved session gets the follow-up; one without (an API loop) starts
             // from the brief with the request added.
