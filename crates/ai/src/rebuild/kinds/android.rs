@@ -203,18 +203,28 @@ pub const ORIGINAL_WALK: &str = "android-walkthrough";
 struct Tally {
     /// Screens the original's walk also has.
     compared: usize,
-    /// Of those, with the same controls (`changed == false`).
+    /// Of those, with complete, readable controls that matched (`changed == false` and both
+    /// `controls_compared` and `controls_complete` are `true`).
     same_controls: usize,
     /// Of those, with the same controls in the same places (`layout_changed != true`).
     alike: usize,
     /// Screens with the same controls whose layout couldn't be compared (`layout_compared == false`).
     layout_unknown: usize,
+    /// Screens whose controls couldn't be read or were incomplete on at least one side
+    /// (`controls_compared != Some(true)` or `controls_complete != Some(true)`).
+    controls_unknown: usize,
 }
 
 fn tally(changes: &[Value]) -> Tally {
     let mut t = Tally::default();
     for c in changes.iter().filter(|c| c.get("original").and_then(Value::as_bool) == Some(true)) {
         t.compared = t.compared.saturating_add(1);
+        let controls_ok =
+            c.get("controls_compared").and_then(Value::as_bool) == Some(true) && c.get("controls_complete").and_then(Value::as_bool) == Some(true);
+        if !controls_ok {
+            t.controls_unknown = t.controls_unknown.saturating_add(1);
+            continue;
+        }
         if c.get("changed").and_then(Value::as_bool) != Some(false) {
             continue;
         }
@@ -417,6 +427,12 @@ fn screen_result(id: &str, round: u32, changes: &[Value], stopped_early: bool, b
     };
     let mut r = CheckResult::new(id, round, true, note);
     r.similarity = Some(likeness(changes));
+    if t.controls_unknown > 0 {
+        r.unknowns.push(format!(
+            "{} screen(s) had missing or incomplete control trees, so their controls and layout couldn't be confirmed identical.",
+            t.controls_unknown
+        ));
+    }
     if t.layout_unknown > 0 {
         r.unknowns.push(format!(
             "{} screen(s) were compared without their layout (a different screen shape, or a screen whose size wasn't known), so they count on their controls alone.",
@@ -615,8 +631,8 @@ mod tests {
     #[test]
     fn screen_differences_are_said_as_things_to_fix() {
         let changes = vec![
-            json!({"index": 0, "original": true, "changed": false}),
-            json!({"index": 1, "original": true, "changed": true, "controls_compared": true, "removed": ["Button \"Save\""], "added": ["Button \"OK\""]}),
+            json!({"index": 0, "original": true, "changed": false, "controls_compared": true, "controls_complete": true}),
+            json!({"index": 1, "original": true, "changed": true, "controls_compared": true, "controls_complete": true, "removed": ["Button \"Save\""], "added": ["Button \"OK\""]}),
             json!({"index": 2, "original": false, "changed": true}),
         ];
         assert!((likeness(&changes) - 50.0).abs() < 1e-9);
@@ -631,12 +647,12 @@ mod tests {
     fn a_control_in_another_place_is_said_from_the_numbers_and_lowers_the_likeness() {
         let save = json!({"control": "Button \"Save\"", "recorded": [0.3, 0.78, 0.7, 0.86], "replayed": [0.1, 0.92, 0.9, 0.99]});
         let changes = vec![
-            json!({"index": 0, "original": true, "changed": false, "layout_compared": true, "layout_changed": false, "controls_moved": 0, "moved": []}),
-            json!({"index": 1, "original": true, "changed": false, "controls_compared": true, "layout_compared": true, "layout_changed": true, "controls_moved": 3, "moved": [save]}),
-            json!({"index": 2, "original": true, "changed": false, "layout_compared": false, "layout_changed": null, "moved": []}),
-            json!({"index": 3, "original": true, "changed": true, "controls_compared": true, "removed": ["Button \"Help\""], "layout_compared": true, "layout_changed": false}),
+            json!({"index": 0, "original": true, "changed": false, "controls_compared": true, "controls_complete": true, "layout_compared": true, "layout_changed": false, "controls_moved": 0, "moved": []}),
+            json!({"index": 1, "original": true, "changed": false, "controls_compared": true, "controls_complete": true, "layout_compared": true, "layout_changed": true, "controls_moved": 3, "moved": [save]}),
+            json!({"index": 2, "original": true, "changed": false, "controls_compared": true, "controls_complete": true, "layout_compared": false, "layout_changed": null, "moved": []}),
+            json!({"index": 3, "original": true, "changed": true, "controls_compared": true, "controls_complete": true, "removed": ["Button \"Help\""], "layout_compared": true, "layout_changed": false}),
         ];
-        assert_eq!(tally(&changes), Tally { compared: 4, same_controls: 3, alike: 2, layout_unknown: 1 });
+        assert_eq!(tally(&changes), Tally { compared: 4, same_controls: 3, alike: 2, layout_unknown: 1, controls_unknown: 0 });
         assert!((likeness(&changes) - 50.0).abs() < 1e-9, "a moved control is not alike; an unknown layout counts on controls");
         let d = differences(&changes);
         assert_eq!(d.len(), 2, "{d:?}");
@@ -663,6 +679,19 @@ mod tests {
         let partial_baseline = screen_result("android-screens", 2, &changes[..1], false, true);
         assert_eq!(partial_baseline.unknowns.len(), 1, "partial baseline walk");
         assert!(partial_baseline.unknowns[0].contains("original's walk ended early"), "{:?}", partial_baseline.unknowns);
+
+        // Screens whose controls could not be read or were incomplete must not count as identical
+        // even when `changed` is false.
+        let unreadable = vec![
+            json!({"index": 0, "original": true, "changed": false, "controls_compared": true, "controls_complete": true, "layout_compared": true, "layout_changed": false}),
+            json!({"index": 1, "original": true, "changed": false, "controls_compared": false, "controls_complete": false, "layout_compared": false, "layout_changed": null}),
+            json!({"index": 2, "original": true, "changed": false, "controls_compared": true, "controls_complete": false, "layout_compared": false, "layout_changed": null}),
+        ];
+        assert_eq!(tally(&unreadable), Tally { compared: 3, same_controls: 1, alike: 1, layout_unknown: 0, controls_unknown: 2 });
+        let ur = screen_result("android-screens", 2, &unreadable, false, false);
+        assert!(ur.note.contains("same controls on 1 of 3 screen(s), same layout on 1 of 3"), "{}", ur.note);
+        assert!((ur.similarity.unwrap() - (100.0 / 3.0)).abs() < 1e-6);
+        assert!(ur.unknowns.iter().any(|u| u.starts_with("2 screen(s) had missing or incomplete control trees")), "{:?}", ur.unknowns);
     }
 
     #[test]

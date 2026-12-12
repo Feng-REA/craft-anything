@@ -661,7 +661,11 @@ fn settings_by_key(oat: &[u8]) -> Vec<(String, String)> {
     let mut settings = Vec::new();
     for key in ["compiler-filter", "dex2oat-cmdline", "classpath", "concurrent-copying", "debuggable", "native-debuggable", "pic", "dex2oat-host"] {
         let pat = [key.as_bytes(), b"\0"].concat();
-        if let Some(at) = window.windows(pat.len()).position(|w| w == pat.as_slice()) {
+        // Match only at the start of the store or right after a NUL byte so shorter keys like
+        // `debuggable` or `classpath` never match inside `native-debuggable` or `bootclasspath`.
+        if let Some(at) =
+            window.windows(pat.len()).enumerate().find_map(|(i, w)| (w == pat.as_slice() && (i == 0 || window.get(i - 1) == Some(&0))).then_some(i))
+        {
             let rest = window.get(at.saturating_add(pat.len())..).unwrap_or_default();
             let value: String = String::from_utf8_lossy(rest.split(|c| *c == 0).next().unwrap_or_default()).chars().take(MAX_VALUE).collect();
             settings.push((key.to_string(), value));
@@ -881,11 +885,13 @@ mod tests {
         elf.extend([0; 60]);
         elf.extend(b"oat\n238\0");
         elf.extend([0; 40]);
-        elf.extend(b"classpath\0PCL[]\0compiler-filter\0speed-profile\0");
+        elf.extend(b"native-debuggable\0true\0debuggable\0false\0bootclasspath\0/sys\0classpath\0PCL[]\0compiler-filter\0speed-profile\0");
         let ArtFile::Oat { version, settings, header, dex_list, header_offset, .. } = parse_oat(&elf).unwrap() else { panic!() };
         assert_eq!((version.as_str(), header_offset, header, dex_list.len()), ("238", 64, None, 0));
         assert!(settings.contains(&("compiler-filter".into(), "speed-profile".into())));
-        assert!(settings.contains(&("classpath".into(), "PCL[]".into())));
+        assert!(settings.contains(&("classpath".into(), "PCL[]".into())), "must not match bootclasspath: {settings:?}");
+        assert!(settings.contains(&("native-debuggable".into(), "true".into())), "{settings:?}");
+        assert!(settings.contains(&("debuggable".into(), "false".into())), "must not match native-debuggable: {settings:?}");
         assert!(parse_oat(b"\x7fELF no header").is_none());
         assert!(parse_oat(b"oat\n238\0").is_none());
         assert!(!known_oat_versions().contains(&"238"));

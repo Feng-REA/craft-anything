@@ -357,14 +357,16 @@ type Bag = (Option<String>, Vec<crate::arsc::BagItem>);
 /// The items of a style, array or plural (`CompoundValue { style = 2; array = 4; plural = 5 }`)
 /// as the binary table lists them: the style's parent, and each item with its name id, text and
 /// type. `None` for any other compound value (attribute and styleable definitions), which has no
-/// items to list here. `budget` counts the items still allowed across the table.
-fn compound_items(compound: &[u8], budget: &mut usize) -> Result<Option<Bag>, FormatError> {
+/// items to list here. `budget` counts the items still allowed across the table, and `truncated` is
+/// set when any item is dropped due to either the per-bag [`MAX_BAG`] cap or the global budget.
+fn compound_items(compound: &[u8], budget: &mut usize, truncated: &mut bool) -> Result<Option<Bag>, FormatError> {
     use crate::arsc::BagItem;
     let cf = fields(compound)?;
     let mut parent = None;
     let mut bag = Vec::new();
-    let mut push = |name: String, it: Option<&[u8]>, budget: &mut usize| -> Result<(), FormatError> {
+    let mut push = |name: String, it: Option<&[u8]>, budget: &mut usize, truncated: &mut bool| -> Result<(), FormatError> {
         if bag.len() >= MAX_BAG || *budget == 0 {
+            *truncated = true;
             return Ok(());
         }
         *budget -= 1;
@@ -397,7 +399,7 @@ fn compound_items(compound: &[u8], budget: &mut usize) -> Result<Option<Bag>, Fo
                 }
                 None => format!("@{:#010x}", 0),
             };
-            push(name, message(&ef, 4), budget)?;
+            push(name, message(&ef, 4), budget, truncated)?;
         }
     } else if let Some(array) = message(&cf, 4) {
         // Array { element = 1 }; Element { source = 1; comment = 2; item = 3 }. The binary table
@@ -405,7 +407,7 @@ fn compound_items(compound: &[u8], budget: &mut usize) -> Result<Option<Bag>, Fo
         for (n, f) in fields(array)? {
             let (1, Field::Bytes(eb)) = (n, f) else { continue };
             let ef = fields(eb)?;
-            push(format!("@{:#010x}", 0), message(&ef, 3), budget)?;
+            push(format!("@{:#010x}", 0), message(&ef, 3), budget, truncated)?;
         }
     } else if let Some(plural) = message(&cf, 5) {
         // Plural { entry = 1 }; Entry { source = 1; comment = 2; arity = 3; item = 4 }. The binary
@@ -422,7 +424,7 @@ fn compound_items(compound: &[u8], budget: &mut usize) -> Result<Option<Bag>, Fo
                 4 => 0x0100_0009,
                 _ => 0x0100_0004,
             };
-            push(format!("@{id:#010x}"), message(&ef, 4), budget)?;
+            push(format!("@{id:#010x}"), message(&ef, 4), budget, truncated)?;
         }
     } else {
         return Ok(None);
@@ -439,6 +441,7 @@ pub fn parse_table(data: &[u8], max_entries: usize) -> Result<crate::arsc::Table
     use crate::arsc::{Entry, Package, Table, TypeInfo};
     let mut t = Table::default();
     let mut bag_budget = MAX_BAG_TOTAL;
+    let mut bag_truncated = false;
     let mut unlisted_compound = false;
     // ResourceTable { source_pool = 1; package = 2 }
     for (n, f) in fields(data)? {
@@ -487,7 +490,7 @@ pub fn parse_table(data: &[u8], max_entries: usize) -> Result<crate::arsc::Table
                                 let (v, r) = item(i)?;
                                 (Some(v), Some(r.type_name()), Some(r))
                             }
-                            (None, Some(c)) => match compound_items(c, &mut bag_budget)? {
+                            (None, Some(c)) => match compound_items(c, &mut bag_budget, &mut bag_truncated)? {
                                 // A style, array or plural: its items, like a binary table's bag.
                                 Some((p, items)) => {
                                     parent = p;
@@ -526,7 +529,7 @@ pub fn parse_table(data: &[u8], max_entries: usize) -> Result<crate::arsc::Table
     if unlisted_compound {
         t.warnings.push("read from a bundle's resources.pb: attribute and styleable definitions are listed without their items".into());
     }
-    if bag_budget == 0 {
+    if bag_truncated {
         t.truncated = true;
         t.warnings.push("read from a bundle's resources.pb: the items of some styles, arrays or plurals were left out (item limit reached)".into());
     }
@@ -745,10 +748,14 @@ mod tests {
 
     #[test]
     fn compound_items_are_capped() {
+        let small = parse_table(&compound_table(2), 100).unwrap();
+        assert!(!small.truncated);
         let t = parse_table(&compound_table(MAX_BAG + 50), 100).unwrap();
         let files = t.entries.iter().find(|e| e.key == "files").unwrap();
         assert_eq!(files.bag.len(), MAX_BAG);
         assert!(t.entries.iter().all(|e| e.bag.len() <= MAX_BAG));
+        assert!(t.truncated, "dropping items at MAX_BAG must mark the table truncated");
+        assert!(t.warnings.iter().any(|w| w.contains("item limit reached")), "{:?}", t.warnings);
     }
 
     #[test]

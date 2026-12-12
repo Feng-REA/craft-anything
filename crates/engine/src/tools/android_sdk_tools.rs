@@ -9,7 +9,7 @@
 use super::native_common::spec;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_engines::android_sdk::{self, BuildTool, FoundBuildTool, Places, RootSource, Sdk};
-use craft_anything_evidence::{Authority, Confidence, Coverage, Environment, EvidenceBuilder, Limitation, Location, Subject, ToolError};
+use craft_anything_evidence::{Authority, Confidence, Coverage, CoverageStatus, Environment, EvidenceBuilder, Limitation, Location, Subject, ToolError};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -114,7 +114,8 @@ fn engines_android_sdk_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
             format!("{} has none of an SDK's folders (platform-tools, build-tools, platforms, cmdline-tools).", given.display()),
         ));
     }
-    if sdk.as_ref().is_some_and(|s| s.truncated) || avds.as_ref().is_some_and(|a| a.truncated) {
+    let truncated = sdk.as_ref().is_some_and(|s| s.truncated) || avds.as_ref().is_some_and(|a| a.truncated);
+    if truncated {
         lims.push(Limitation::new("truncated", format!("A folder had more than {} entries; the lists may be short.", android_sdk::MAX_ENTRIES)));
     }
     if avds.is_none() {
@@ -160,6 +161,10 @@ fn engines_android_sdk_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         host: craft_anything_evidence::host_triple(),
         language_id: None,
     };
+    let mut coverage = Coverage::complete(examined as u64);
+    if truncated {
+        coverage.status = CoverageStatus::Partial;
+    }
     let e = EvidenceBuilder::new(SDK_CHECK_TOOL, Subject { kind: "engine".into(), sha256: None, name: Some("android-sdk".into()) }, env)
         .params(json!({"sdk_root": p.sdk_root, "avd_home": p.avd_home}))
         .authority(Authority::OurRun)
@@ -176,7 +181,7 @@ fn engines_android_sdk_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         .summary(summary)
         .limitations(lims)
         .locations(locations)
-        .coverage(Coverage::complete(examined as u64))
+        .coverage(coverage)
         .build()?;
     Ok(ToolOutput::evidence(e))
 }
@@ -313,5 +318,17 @@ mod tests {
         let v = call(&e, SDK_CHECK_TOOL, json!({}));
         assert_eq!(v["environment"]["clean_room"], true);
         call_err(&e, SDK_CHECK_TOOL, json!({"serial": "emulator-5554"}));
+    }
+
+    #[test]
+    fn truncated_listings_report_partial_coverage() {
+        let avds = tempfile::tempdir().unwrap();
+        for i in 0..=android_sdk::MAX_ENTRIES {
+            fs::write(avds.path().join(format!("Phone_{i:04}.ini")), "target=android-37.0\n").unwrap();
+        }
+        let v = call(&Engine::new(crate::testing::session()), SDK_CHECK_TOOL, json!({"avd_home": avds.path()}));
+        let codes: Vec<&str> = v["limitations"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
+        assert!(codes.contains(&"truncated"), "{codes:?}");
+        assert_eq!(v["coverage"]["status"], "partial", "truncated SDK/AVD check must report partial coverage: {v}");
     }
 }
