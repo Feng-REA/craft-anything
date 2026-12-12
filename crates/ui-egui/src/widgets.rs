@@ -236,9 +236,14 @@ fn menu_item_layout(ui: &mut Ui, selected: bool, text: String, truncate: bool) -
 pub fn action_row(ui: &mut Ui, icon: &str, label: &str, danger: bool) -> Response {
     let t = Tokens::get(ui.ctx());
     let size = ControlSize::Medium;
-    let galley = ui.painter().layout_no_wrap(tr(label), egui::FontId::proportional(size.text()), t.text);
-    let wanted = galley.size().x + size.icon() + theme::space::SM * 3.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(wanted.max(ui.available_width()), size.height()), Sense::click());
+    // As wide as the list and no wider: a label longer than its row (a long translation) ends in
+    // "…". A row that took its whole label widened the project's side panel, and the feed was
+    // drawn over the panel's left edge (#2943).
+    let width = ui.available_width();
+    let room = (width - size.icon() - theme::space::SM * 3.0).max(0.0);
+    let text = RichText::new(tr(label)).font(egui::FontId::proportional(size.text())).color(t.text);
+    let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Truncate), room, egui::FontSelection::Default);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, size.height()), Sense::click());
     let h = hover_t(ui, &resp);
     let fill = if resp.is_pointer_button_down_on() { t.pressed } else { theme::mix(Color32::TRANSPARENT, t.hover, h) };
     ui.painter().rect_filled(rect, t.radius_sm, fill);
