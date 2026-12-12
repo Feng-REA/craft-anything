@@ -588,6 +588,11 @@ pub struct Manifest {
     /// Kept in the project so "Try again" can't restart the count.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub not_working_checks: u32,
+    /// Build practices the person ticked for this project (ids from
+    /// [`crate::practices::PRACTICES`]); the builder is told them in its brief. Unknown ids are
+    /// refused by the tool that sets them, so a damaged file's ids are simply ignored on read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub practices: Vec<String>,
     /// The builder has read the original's code (a decompiled function) in this project, in any run.
     /// Deep mode reminds a builder that hasn't; kept here because every request starts a new run, so
     /// a run-only flag repeated the reminder after each request. An older build drops it when it
@@ -641,6 +646,7 @@ impl Manifest {
             awaiting_check: false,
             not_working_checks: 0,
             decompiled: false,
+            practices: Vec::new(),
         }
     }
 
@@ -676,6 +682,7 @@ impl Manifest {
         self.approvals.clone_from(&other.approvals);
         self.name.clone_from(&other.name);
         self.website_language.clone_from(&other.website_language);
+        self.practices.clone_from(&other.practices);
     }
 }
 

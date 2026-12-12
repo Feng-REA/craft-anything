@@ -148,6 +148,13 @@
       "type": "string",
       "default": ""
     },
+    "practices": {
+      "description": "Build practices the person ticked for this project (ids from\n[`crate::practices::PRACTICES`]); the builder is told them in its brief. Unknown ids are\nrefused by the tool that sets them, so a damaged file's ids are simply ignored on read.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "questions": {
       "description": "What the builder's questions get in this project; none: the app's default\n(`Settings::questions`). The person's, like the budget.",
       "anyOf": [

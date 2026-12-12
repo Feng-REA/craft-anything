@@ -154,6 +154,7 @@ pub fn hero(app: &mut CraftApp, ui: &mut Ui, w: f32) {
             ui.add_space(theme::space::SM);
             suggestions(app, ui);
         }
+        practices_picker(app, ui);
         engine_choices(app, ui);
         ui.add_space(theme::space::LG);
         ui.horizontal(|ui| {
@@ -220,6 +221,7 @@ fn mine(app: &mut CraftApp, ui: &mut Ui, w: f32) {
         step_title(ui, 2, "Say what you want");
         ui.add_space(theme::space::MD);
         let submit = request_box(app, ui, "For example: add a dark mode", Some("Attach pictures (or drop or paste them here)"));
+        practices_picker(app, ui);
         engine_choices(app, ui);
         ui.add_space(theme::space::LG);
         ui.horizontal(|ui| {
@@ -279,6 +281,61 @@ fn request_box(app: &mut CraftApp, ui: &mut Ui, hint: &str, attach: Option<&str>
 }
 
 /// For a game: the engine it's built with, and whether the builder may generate its assets.
+/// The target kind the draft is now: which build practices fit it.
+fn draft_kind(app: &CraftApp, d: &MakeDraft) -> &'static str {
+    if d.mine {
+        "own"
+    } else if is_game(&app.kinds, d) {
+        "game"
+    } else {
+        match resolve_target(d) {
+            TargetRef::Website { .. } => "website",
+            TargetRef::Local { .. } => "app",
+            // Nothing picked yet: offer everything, the person narrows it by what they pick.
+            TargetRef::None => "any",
+        }
+    }
+}
+
+/// The build-practice checklist: ticked practices are saved with the project and told to the
+/// builder. Only the practices that fit the current target are listed — architecture-heavy ones
+/// (SOLID, DDD, MVVM) stay off games, where they don't apply.
+fn practices_picker(app: &mut CraftApp, ui: &mut Ui) {
+    use craft_anything_engine::practices::{self, Practice};
+    let kind = draft_kind(app, &app.state.make);
+    let list: Vec<&Practice> = if kind == "any" { practices::PRACTICES.iter().collect() } else { practices::for_kind(kind) };
+    if list.is_empty() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    ui.add_space(theme::space::MD);
+    egui::CollapsingHeader::new(RichText::new(tr("How should the code be built? (optional)")).font(theme::semibold(theme::BODY)))
+        .id_salt("make-practices")
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(tr("Tick any that fit — the builder follows them. Some don't fit every kind of thing (SOLID is for apps, not games)."))
+                    .size(theme::SMALL)
+                    .color(t.text_dim),
+            );
+            ui.add_space(theme::space::SM);
+            egui::Grid::new("make-practices-grid").num_columns(2).spacing([theme::space::LG, theme::space::SM]).show(ui, |ui| {
+                for p in list {
+                    let mut on = app.state.make.practices.iter().any(|id| id == p.id);
+                    if widgets::toggle(ui, &mut on, p.label).on_hover_text(tr(p.guidance)).changed() {
+                        if on {
+                            app.state.make.practices.push(p.id.to_string());
+                        } else {
+                            app.state.make.practices.retain(|id| id != p.id);
+                        }
+                    }
+                    if ui.available_width() < 200.0 {
+                        ui.end_row();
+                    }
+                }
+            });
+        });
+}
+
 fn engine_choices(app: &mut CraftApp, ui: &mut Ui) {
     if is_game(&app.kinds, &app.state.make) {
         ui.add_space(theme::space::LG);

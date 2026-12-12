@@ -164,6 +164,7 @@ impl CraftApp {
                 build_budget,
                 generate_assets: generate,
                 builder: draft.ai.as_deref(),
+                practices: draft.practices.clone(),
             };
             let fill = |m: &mut craft_anything_engine::workspace::Manifest| fields.fill(m);
             let created = match &draft.folder {

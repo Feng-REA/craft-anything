@@ -25,6 +25,7 @@ pub mod mechanics;
 pub mod outputs;
 pub mod pins;
 pub mod plugins;
+pub mod practices;
 pub mod project;
 pub mod questions;
 pub mod registry;

@@ -171,6 +171,9 @@ pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) ->
     if let Some(note) = start_files_note(m) {
         s.push_str(&format!("\n\n{note}"));
     }
+    if let Some(note) = practices_note(m) {
+        s.push_str(&format!("\n\n{note}"));
+    }
     if cx.sandboxed {
         s.push_str(&format!("\n\n{FLATPAK_NOTE}"));
     }
@@ -178,6 +181,17 @@ pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) ->
         s.push_str(&format!("\n\nThe person also said: \"{e}\""));
     }
     s
+}
+
+/// The build practices the person ticked for this project, as instructions to the builder.
+/// Unknown ids (a damaged craft.json) are left out.
+pub(super) fn practices_note(m: &craft_anything_engine::workspace::Manifest) -> Option<String> {
+    let lines: Vec<String> =
+        m.practices.iter().filter_map(|id| craft_anything_engine::practices::by_id(id)).map(|p| format!("- {} — {}", p.label, p.guidance)).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!("The person asked for these build practices; follow them throughout the build:\n{}", lines.join("\n")))
 }
 
 /// The person's own files, when the project started in a folder that had them: the app to edit
@@ -470,4 +484,22 @@ pub(super) fn follow_up(message: &str, kind: &dyn TargetKind, api_loop: bool) ->
     format!(
         "The person asks: \"{message}\"\n\nIf the message only asks a question, answer it without changing files. Otherwise, make the requested change in app/, then {build}, fix any errors. {check} Reply with 1-3 plain sentences answering the question or saying what changed."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+
+    #[test]
+    fn ticked_practices_reach_the_brief_and_unknown_ids_are_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+        assert!(practices_note(&ws.manifest).is_none(), "nothing ticked, no section");
+        ws.manifest.practices = vec!["tests-first".into(), "ecs".into(), "damaged-id".into()];
+        let note = practices_note(&ws.manifest).unwrap();
+        assert!(note.contains("Tests first (red–green)"), "{note}");
+        assert!(note.contains("Entity–component–system"), "{note}");
+        assert!(!note.contains("damaged-id"), "{note}");
+    }
 }

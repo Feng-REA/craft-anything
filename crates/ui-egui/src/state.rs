@@ -77,6 +77,10 @@ pub struct MakeDraft {
     /// whether the path is a folder (an app can be a folder too).
     #[serde(default)]
     pub game: bool,
+    /// Build practices ticked for the new project (ids from `practices::PRACTICES`), saved in its
+    /// craft.json and told to the builder.
+    #[serde(default)]
+    pub practices: Vec<String>,
 }
 
 impl Default for MakeDraft {
@@ -100,6 +104,7 @@ impl Default for MakeDraft {
             remember_existing: false,
             ai: None,
             game: false,
+            practices: Vec::new(),
         }
     }
 }
