@@ -3,7 +3,7 @@
 //! projects as the sidebar's list (`project_list` already reports each one's status, waiting count
 //! and last activity, so headless sees the same board). Clicking a card opens a live inspector panel
 //! on the right (plan progress, waiting questions, last check, time and cost), with the project's
-//! "Open project" action in it.
+//! "Open project" action in it; the panel's details scroll when they're taller than the window.
 
 use crate::i18n::{tr, trf};
 use crate::make::{ago, project_icon, status_shown};
@@ -194,7 +194,9 @@ fn inspector(app: &mut CraftApp, ui: &mut Ui, root: &std::path::Path, selected: 
     });
     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
     let (label, fg, bg) = status_shown(app, &ws, &t);
-    ui.horizontal(|ui| {
+    let full = ui.max_rect();
+    // The header is fixed at the top: icon, name, and the X and status pill at the right.
+    let header = ui.horizontal(|ui| {
         icons::show(ui, project_icon(m), theme::icon::LG, t.icon);
         ui.add(egui::Label::new(RichText::new(&m.name).font(theme::semibold(theme::CARD))).truncate());
         // The classic X in the top-right corner closes the panel, as in the settings window.
@@ -205,49 +207,69 @@ fn inspector(app: &mut CraftApp, ui: &mut Ui, root: &std::path::Path, selected: 
             widgets::pill(ui, label, fg, bg);
         });
     });
-    ui.add(egui::Label::new(RichText::new(&m.request).size(theme::SMALL).color(t.text_dim)).wrap());
-    if !m.note.is_empty() {
-        ui.label(RichText::new(&m.note).size(theme::SMALL).color(t.text_faint));
-    }
-    ui.add_space(theme::space::MD);
-    ui.separator();
-    ui.add_space(theme::space::SM);
-    if let Some((done, total, doing)) = &detail.plan {
-        ui.horizontal(|ui| {
-            widgets::caption(ui, "Plan");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                widgets::caption(ui, &trf("{n} of {total} steps", &[("n", &done.to_string()), ("total", &total.to_string())]));
-            });
+    // Reserve the footer (the "Open project" action) first, so the details scroll in whatever
+    // height is left, however tall the content is — the same split the first-run screens use.
+    let header_bottom = header.response.rect.bottom().max(full.top());
+    let footer_h = (theme::space::LG + theme::ControlSize::Medium.height()).min(full.height());
+    let body_bottom = (full.bottom() - footer_h).max(header_bottom);
+    let body = egui::Rect::from_min_max(egui::pos2(full.left(), header_bottom), egui::pos2(full.right(), body_bottom));
+    let mut body_ui = ui.new_child(egui::UiBuilder::new().id_salt("board-inspector-body").max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
+    body_ui.set_clip_rect(ui.clip_rect().intersect(body));
+    egui::ScrollArea::vertical()
+        .id_salt("board-inspector-details")
+        .auto_shrink([false, false])
+        .max_height(body.height())
+        .min_scrolled_height(0.0)
+        .show(&mut body_ui, |ui| {
+            ui.set_width(body.width());
+            ui.add(egui::Label::new(RichText::new(&m.request).size(theme::SMALL).color(t.text_dim)).wrap());
+            if !m.note.is_empty() {
+                ui.label(RichText::new(&m.note).size(theme::SMALL).color(t.text_faint));
+            }
+            ui.add_space(theme::space::MD);
+            ui.separator();
+            ui.add_space(theme::space::SM);
+            if let Some((done, total, doing)) = &detail.plan {
+                ui.horizontal(|ui| {
+                    widgets::caption(ui, "Plan");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        widgets::caption(ui, &trf("{n} of {total} steps", &[("n", &done.to_string()), ("total", &total.to_string())]));
+                    });
+                });
+                ui.add(widgets::ProgressBar::new(Some(*done as f32 / *total as f32)).size(Vec2::new(ui.available_width(), 8.0)));
+                if !doing.is_empty() {
+                    ui.label(RichText::new(doing).size(theme::SMALL).color(t.text_dim));
+                }
+            } else {
+                widgets::caption(ui, "Plan");
+                ui.label(RichText::new(tr("No plan yet.")).size(theme::SMALL).color(t.text_faint));
+            }
+            ui.add_space(theme::space::MD);
+            widgets::stat_row(ui, "Builder", m.builder.as_deref().unwrap_or("Automatic"));
+            if detail.questions > 0 {
+                widgets::stat_row(ui, "Waiting", &trf("{n} questions waiting", &[("n", &detail.questions.to_string())]));
+            }
+            if detail.approvals > 0 {
+                widgets::stat_row(ui, "Waiting", &trf("{n} approvals waiting", &[("n", &detail.approvals.to_string())]));
+            }
+            if let Some((passed, note)) = &detail.check {
+                let r = widgets::stat_row(ui, "Last check", if *passed { "Passed" } else { "Didn't pass" });
+                if !note.is_empty() {
+                    r.on_hover_text(note);
+                }
+            }
+            if detail.has_usage {
+                widgets::stat_row(ui, "Worked", &detail.worked);
+                widgets::stat_row(ui, "AI cost", &detail.cost);
+            }
+            widgets::stat_row(ui, "Updated", &ago(m.updated_ms));
+            ui.add_space(theme::space::LG);
         });
-        ui.add(widgets::ProgressBar::new(Some(*done as f32 / *total as f32)).size(Vec2::new(ui.available_width(), 8.0)));
-        if !doing.is_empty() {
-            ui.label(RichText::new(doing).size(theme::SMALL).color(t.text_dim));
-        }
-    } else {
-        widgets::caption(ui, "Plan");
-        ui.label(RichText::new(tr("No plan yet.")).size(theme::SMALL).color(t.text_faint));
-    }
-    ui.add_space(theme::space::MD);
-    widgets::stat_row(ui, "Builder", m.builder.as_deref().unwrap_or("Automatic"));
-    if detail.questions > 0 {
-        widgets::stat_row(ui, "Waiting", &trf("{n} questions waiting", &[("n", &detail.questions.to_string())]));
-    }
-    if detail.approvals > 0 {
-        widgets::stat_row(ui, "Waiting", &trf("{n} approvals waiting", &[("n", &detail.approvals.to_string())]));
-    }
-    if let Some((passed, note)) = &detail.check {
-        let r = widgets::stat_row(ui, "Last check", if *passed { "Passed" } else { "Didn't pass" });
-        if !note.is_empty() {
-            r.on_hover_text(note);
-        }
-    }
-    if detail.has_usage {
-        widgets::stat_row(ui, "Worked", &detail.worked);
-        widgets::stat_row(ui, "AI cost", &detail.cost);
-    }
-    widgets::stat_row(ui, "Updated", &ago(m.updated_ms));
-    ui.add_space(theme::space::LG);
-    if ui.add(widgets::Button::new(widgets::ButtonKind::Primary, "Open project").wide()).clicked() {
+    // The footer is fixed at the bottom: the action to open the project.
+    let footer = egui::Rect::from_min_max(egui::pos2(full.left(), body_bottom), full.max);
+    let mut footer_ui = ui.new_child(egui::UiBuilder::new().id_salt("board-inspector-footer").max_rect(footer).layout(egui::Layout::top_down(egui::Align::Min)));
+    footer_ui.add_space(theme::space::LG);
+    if footer_ui.add(widgets::Button::new(widgets::ButtonKind::Primary, "Open project").wide()).clicked() {
         app.open_workspace(ws);
         *selected = None;
     }
@@ -421,5 +443,50 @@ mod tests {
         let app = h.into_state();
         assert_eq!(app.state.screen, Screen::Project);
         assert_eq!(app.workspace.as_ref().map(|w| w.manifest.name.as_str()), Some("Snake"));
+    }
+
+    /// The inspector's details scroll when they're taller than the panel: the footer's "Open
+    /// project" stays put and the details move on a wheel scroll over the panel.
+    #[test]
+    fn the_inspector_scrolls_when_its_details_overflow() {
+        use crate::state::Screen;
+        use egui_kittest::kittest::Queryable;
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        crate::demo::fill_projects(&mut app);
+        // A long request wraps tall, so the details overflow the window.
+        app.projects[0].manifest.request = "Recreate this website, every page of it. ".repeat(40);
+        app.state.screen = Screen::Board;
+        let mut initialized = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1600.0, 700.0)).build_ui_state(
+            |ui, app: &mut CraftApp| {
+                if !initialized {
+                    CraftApp::setup_context(ui.ctx());
+                    ui.ctx().request_repaint();
+                    initialized = true;
+                }
+                show(app, ui);
+            },
+            app,
+        );
+        h.run();
+        h.get_by_role_and_label(egui::Role::Button, "example.com, Interrupted").click();
+        h.run();
+        let updated = h.get_by_label("Updated").rect();
+        let open = h.get_by_role_and_label(egui::Role::Button, "Open project").rect();
+        assert!(updated.top() > 700.0, "the details overflow the window: {updated:?}");
+        // Wheel over the panel, which is docked on the right.
+        h.hover_at(egui::pos2(1600.0 - INSPECTOR_W / 2.0, 300.0));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -30.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(10);
+        let updated_after = h.get_by_label("Updated").rect();
+        let open_after = h.get_by_role_and_label(egui::Role::Button, "Open project").rect();
+        assert!(updated_after.top() < updated.top(), "the details scrolled: {updated:?} -> {updated_after:?}");
+        assert_eq!(open, open_after, "the footer action stays put while the details scroll");
     }
 }
