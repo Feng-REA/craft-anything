@@ -603,10 +603,20 @@ impl CraftApp {
             if matches!(e, RunEvent::Ask(_)) {
                 self.asking.insert(root.clone());
                 self.attention = true;
+                self.notices.push(trf("{name}: the builder has a question for you.", &[("name", &folder_name(root))]));
             }
             let clock = self.usage.entry(root.clone()).or_default();
             match e {
-                RunEvent::Finished { .. } => {
+                RunEvent::Finished { ok, paused, .. } => {
+                    // Not one the person paused: they're here.
+                    if !paused {
+                        let name = folder_name(root);
+                        self.notices.push(if *ok {
+                            trf("{name}: the work is done.", &[("name", &name)])
+                        } else {
+                            trf("{name}: the build stopped and needs you.", &[("name", &name)])
+                        });
+                    }
                     self.asking.remove(root);
                     clock.saved_again(root, false);
                     finished.push(root.clone());
@@ -1377,6 +1387,11 @@ fn current_step(app: &CraftApp, ws: &Workspace) -> Option<(Step, bool)> {
 }
 
 // ---- screen -----------------------------------------------------------------------------------
+
+/// A project's folder name, to say which one a notification is about.
+fn folder_name(root: &std::path::Path) -> String {
+    root.file_name().map_or_else(|| "Craft Anything".into(), |n| n.to_string_lossy().into_owned())
+}
 
 /// The side panel's width, and the room the screen needs to keep it beside the feed.
 const SIDE_W: f32 = 300.0;
