@@ -268,6 +268,13 @@ impl Updates {
         }
     }
 
+    /// Esc: close the window, unless an update is installing. Whether it closed.
+    pub fn dismiss(&mut self) -> bool {
+        let closes = self.open && !self.installing;
+        self.open &= !closes;
+        closes
+    }
+
     /// The newer release the last check found, for Home's notice, until the person says "Later".
     pub fn offered(&self) -> Option<&Release> {
         self.release.as_ref().filter(|_| !self.later)
@@ -635,6 +642,33 @@ mod tests {
         harness.run_steps(3);
         assert!(harness.query_by_label_contains("is available (you have").is_none(), "Later hides the notice for the session");
         assert!(harness.query_by_label("Get it").is_none());
+    }
+
+    #[test]
+    fn esc_closes_the_update_window_after_settings_over_it_but_not_while_installing() {
+        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 900.0)).with_max_steps(32).build_eframe(|cc| {
+            crate::CraftApp::setup_context(&cc.egui_ctx);
+            let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+            app.state.settings_open = true;
+            app.updates.checked(Ok(None));
+            app.updates.open = true;
+            app
+        });
+        harness.run_steps(3);
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+        assert!(!harness.state().state.settings_open, "Settings, drawn over the update window, closes first");
+        assert!(harness.state().updates.open, "and only Settings");
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+        assert!(!harness.state().updates.open, "the next Esc closes the update window");
+
+        harness.state_mut().updates.open = true;
+        harness.state_mut().updates.installing = true;
+        harness.run_steps(3);
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+        assert!(harness.state().updates.open, "an update that is installing keeps its window");
     }
 
     #[test]

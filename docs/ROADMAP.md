@@ -2924,6 +2924,9 @@ Gaps found while using the app for real projects.
       window state (last project, unsent Make request and chat text) to the per-user `app.ron`,
       shared with the installed app and every other copy (#2893). Save it in that config dir
       — claimed: justinjohn0306, branch bugfix/r2.9-portable-ui-state
+- [x] Esc closes the Check for Updates window, after Settings or a dialog drawn over it; only the
+      mouse could close it (#2957). An update that is installing keeps it open
+      — claimed: justinjohn0306, branch bugfix/r2.9-esc-update-window
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress

@@ -2736,7 +2736,7 @@ impl CraftApp {
     }
 
     /// Keys that work on every screen: Ctrl/⌘ K for the palette, and Esc to close what's on top
-    /// (the palette, a dialog, Settings) or go back home.
+    /// (the palette, a dialog, Settings, the update window) or go back home.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let (palette, esc) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::K), i.key_pressed(egui::Key::Escape)));
         if palette {
@@ -2771,6 +2771,8 @@ impl CraftApp {
                 home::dismiss(self);
             } else if self.state.settings_open {
                 self.state.settings_open = false;
+            } else if self.updates.dismiss() {
+                // After the dialogs and Settings: they are Modals, drawn over the update window.
             } else if !matches!(self.state.screen, Screen::Home | Screen::Workbench) && !self.text_was_focused {
                 // Back to Home, unless Esc was meant for a text field. egui has already let go of
                 // the field's focus this frame, so ask the last one; the field keeps its text,
