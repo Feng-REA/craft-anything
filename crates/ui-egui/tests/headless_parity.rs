@@ -183,6 +183,7 @@ const ACTIONS: &[Action] = &[
 const PLUMBING: &[(&str, &str)] = &[
     ("read_plan_at_start", "asks for the plan's limits when the desktop app opens, to show them"),
     ("poll_plan_at_start", "takes that answer in"),
+    ("observe_plan", "files news of a plan's limits under its account"),
     ("approval_set", "shows the project_approvals_set result for set_approval"),
     ("load_asked", "loads kept questions for open_workspace and ask_about_build"),
     ("question_done", "shows the rebuild_question_ask result for ask_about_build"),

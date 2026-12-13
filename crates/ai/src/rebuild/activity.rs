@@ -577,7 +577,7 @@ mod tests {
     fn news_of_the_plan_never_cuts_what_the_builder_is_saying() {
         let a = Activity::new(Vec::new());
         a.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "Looking ".into() }));
-        a.record(&RunEvent::Agent(AgentEvent::PlanUse { limits: Vec::new(), complete: false }));
+        a.record(&RunEvent::Agent(AgentEvent::PlanUse { limits: Vec::new(), complete: false, account: None }));
         a.record(&RunEvent::Agent(AgentEvent::ModelInUse { model: "claude-opus-5".into() }));
         a.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "at it.\n".into() }));
         assert!(a.lines_in(0..9).iter().any(|l| l.text == "Looking at it."), "{:?}", a.lines_in(0..9));

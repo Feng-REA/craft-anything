@@ -422,7 +422,7 @@ mod tests {
     #[test]
     fn news_of_the_plan_never_cuts_a_reply() {
         let mut log = RawLog::new("Claude");
-        log.record(&[delta("Let me "), AgentEvent::PlanUse { limits: Vec::new(), complete: false }, delta("look.")]);
+        log.record(&[delta("Let me "), AgentEvent::PlanUse { limits: Vec::new(), complete: false, account: None }, delta("look.")]);
         assert!(texts(&log).contains(&(RawKind::Received, "Let me look.".into())), "{:?}", texts(&log));
     }
 

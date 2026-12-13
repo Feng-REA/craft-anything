@@ -205,6 +205,28 @@ pub fn now(config: &crate::BackendConfig, options: &crate::BackendOptions) -> Op
     ask(adapter.as_ref(), program, &Arc::default())
 }
 
+/// The account an agent runs on, as far as its setup says: the folder that holds its sign-in and
+/// the program chosen for it. News of a plan carries the one it was asked with, so a change in
+/// Settings afterwards can't file it under another account.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PlanAccount {
+    pub folder: Option<String>,
+    pub command: Option<String>,
+}
+
+impl PlanAccount {
+    pub fn of(options: &crate::BackendOptions) -> PlanAccount {
+        PlanAccount { folder: options.config_dir.clone(), command: options.command.clone() }
+    }
+
+    /// Say that a report in `event` is about this account.
+    pub(super) fn stamp(&self, event: &mut AgentEvent) {
+        if let AgentEvent::PlanUse { account, .. } = event {
+            *account = Some(self.clone());
+        }
+    }
+}
+
 /// Asks for the plan's use while a turn works, and stops when it's dropped (the turn ended).
 #[derive(Default)]
 pub(super) struct Watch {
@@ -219,18 +241,24 @@ impl Drop for Watch {
 
 impl Watch {
     /// What starts the asking, once, from the thread that reads the agent's output.
-    pub(super) fn starter(&self, adapter: Arc<dyn AgentAdapter>, program: String, tx: Sender<AgentEvent>) -> impl Fn() + Send + Sync + 'static {
-        let waiting = craft_anything_platform::sync::Mutex::new(Some((adapter, program, tx)));
+    pub(super) fn starter(
+        &self,
+        adapter: Arc<dyn AgentAdapter>,
+        program: String,
+        account: PlanAccount,
+        tx: Sender<AgentEvent>,
+    ) -> impl Fn() + Send + Sync + 'static {
+        let waiting = craft_anything_platform::sync::Mutex::new(Some((adapter, program, account, tx)));
         let finished = self.finished.clone();
         move || {
-            let Some((adapter, program, tx)) = waiting.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
+            let Some((adapter, program, account, tx)) = waiting.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
             let finished = finished.clone();
-            let _ = std::thread::Builder::new().name("plan-use".into()).spawn(move || watch(adapter.as_ref(), &program, &finished, &tx));
+            let _ = std::thread::Builder::new().name("plan-use".into()).spawn(move || watch(adapter.as_ref(), &program, &account, &finished, &tx));
         }
     }
 }
 
-fn watch(adapter: &dyn AgentAdapter, program: &str, finished: &Arc<AtomicBool>, tx: &Sender<AgentEvent>) {
+fn watch(adapter: &dyn AgentAdapter, program: &str, account: &PlanAccount, finished: &Arc<AtomicBool>, tx: &Sender<AgentEvent>) {
     let mut said: Option<Vec<PlanLimit>> = None;
     let mut missed = 0;
     while !finished.load(Ordering::SeqCst) && missed < GIVE_UP_AFTER {
@@ -238,7 +266,9 @@ fn watch(adapter: &dyn AgentAdapter, program: &str, finished: &Arc<AtomicBool>, 
             None => missed += 1,
             Some(limits) => {
                 missed = 0;
-                if said.as_ref() != Some(&limits) && tx.send(AgentEvent::PlanUse { limits: limits.clone(), complete: true }).is_err() {
+                let mut news = AgentEvent::PlanUse { limits: limits.clone(), complete: true, account: None };
+                account.stamp(&mut news);
+                if said.as_ref() != Some(&limits) && tx.send(news).is_err() {
                     return;
                 }
                 said = Some(limits);

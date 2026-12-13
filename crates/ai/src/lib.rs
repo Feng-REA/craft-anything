@@ -35,7 +35,7 @@ pub mod window;
 pub use agent::FULL_TOOLS_BUDGET;
 pub use billing::{Billing, SignIn, billing_of};
 pub use cli_agents::models::{AgentModel, ModelContext};
-pub use cli_agents::plan::{PlanLimit, model_words};
+pub use cli_agents::plan::{PlanAccount, PlanLimit, model_words};
 pub use config::{AiConfig, BackendEntry, BackendOptions, Price, ToolList};
 pub use detect::first_chat_model;
 pub use failure::{FailureKind, TurnFailure};
@@ -522,6 +522,9 @@ pub enum AgentEvent {
     PlanUse {
         limits: Vec<PlanLimit>,
         complete: bool,
+        /// Kept in the app only: it names a folder on this computer.
+        #[serde(skip)]
+        account: Option<PlanAccount>,
     },
     /// Text for the raw stream only ([`raw`]), already redacted: what a tool gave the agent in
     /// full, or the summary that replaced older context. Nothing else shows it.

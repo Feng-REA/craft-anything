@@ -29,7 +29,7 @@ impl NowUsing {
     pub fn observe(&mut self, e: &AgentEvent) {
         match e {
             AgentEvent::ModelInUse { model } => self.model = Some(model.clone()),
-            AgentEvent::PlanUse { limits, complete } => {
+            AgentEvent::PlanUse { limits, complete, .. } => {
                 craft_anything_ai::cli_agents::plan::merge(&mut self.limits, limits, *complete);
                 self.complete |= *complete;
             }
@@ -385,12 +385,12 @@ mod tests {
     fn news_of_one_limit_keeps_the_others_from_the_start_report() {
         let limit = |kind: &str, used_percent| craft_anything_ai::PlanLimit { kind: kind.into(), scope: None, used_percent, resets_at: None };
         let mut plan = NowUsing::default();
-        plan.observe(&AgentEvent::PlanUse { limits: vec![limit("session", 50.0)], complete: false });
+        plan.observe(&AgentEvent::PlanUse { limits: vec![limit("session", 50.0)], complete: false, account: None });
         plan.observe_start(vec![limit("session", 40.0), limit("weekly_all", 20.0)]);
         assert_eq!(plan.limits, [limit("session", 50.0), limit("weekly_all", 20.0)]);
         // A full report that came first is newer as a whole.
         let mut plan = NowUsing::default();
-        plan.observe(&AgentEvent::PlanUse { limits: vec![limit("session", 60.0)], complete: true });
+        plan.observe(&AgentEvent::PlanUse { limits: vec![limit("session", 60.0)], complete: true, account: None });
         plan.observe_start(vec![limit("weekly_all", 20.0)]);
         assert_eq!(plan.limits, [limit("session", 60.0)]);
     }
@@ -410,7 +410,7 @@ mod tests {
         let work = craft_anything_ai::BackendOptions { config_dir: Some("~/work".into()), ..Default::default() };
         app.backend_options.insert("Work".into(), work);
         let limit = craft_anything_ai::PlanLimit { kind: "session".into(), scope: None, used_percent: 42.0, resets_at: None };
-        app.plans.entry((None, None)).or_default().limits = vec![limit];
+        app.plans.entry(Default::default()).or_default().limits = vec![limit];
         assert!(!app.plan_for(Some("Mine")).limits.is_empty());
         assert!(app.plan_for(Some("Work")).limits.is_empty(), "another account's figures");
     }
@@ -439,6 +439,7 @@ mod tests {
         using.observe(&AgentEvent::PlanUse {
             limits: vec![limit("session", 42.0, Some(now + 7_200)), limit("weekly_all", 12.0, Some(now - 1))],
             complete: true,
+            account: None,
         });
         let h = Harness::builder().build_ui(move |ui| {
             theme::install_fonts(ui.ctx());

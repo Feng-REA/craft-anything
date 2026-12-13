@@ -633,7 +633,7 @@ impl AgentAdapter for ClaudeCode {
                     p.plan_limit = Some((kind, info.and_then(|i| i.get("resetsAt")).and_then(Value::as_u64)));
                 }
                 // Near a limit it also says how much is used.
-                out.extend(info.and_then(plan::from_event).map(|limit| AgentEvent::PlanUse { limits: vec![limit], complete: false }));
+                out.extend(info.and_then(plan::from_event).map(|limit| AgentEvent::PlanUse { limits: vec![limit], complete: false, account: None }));
             }
             "assistant" => {
                 if let Some(code) = v.get("error").and_then(Value::as_str) {

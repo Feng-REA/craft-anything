@@ -49,7 +49,7 @@ pub mod usage;
 pub mod widgets;
 pub mod workbench;
 
-use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendOptions, Conversation, Detected};
+use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendOptions, Conversation, Detected, PlanAccount};
 use craft_anything_engine::evidence::{ErrorCode, Evidence, ToolError, Unknown};
 use craft_anything_engine::tools::site_sign_in::{self, SIGN_IN_TOOL, SIGN_OUT_TOOL};
 use craft_anything_engine::{CallOptions, Caller, Consent, Engine, Mode, Settings, TargetKind, ToolOutput, clean_room};
@@ -529,9 +529,6 @@ pub enum RendererSetAside {
     NotRecorded,
 }
 
-/// A Claude Code account on this computer: the folder and the program its AI is set up with.
-pub type Account = (Option<String>, Option<String>);
-
 pub struct CraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates: updates::Updates,
@@ -642,16 +639,14 @@ pub struct CraftApp {
     /// The same for the chat.
     pub chat_using: usage::NowUsing,
     /// Each account's plan limits, as last reported.
-    pub plans: std::collections::BTreeMap<Account, usage::NowUsing>,
-    plan_at_start: Option<std::sync::mpsc::Receiver<(Account, Vec<craft_anything_ai::PlanLimit>)>>,
+    pub plans: std::collections::BTreeMap<PlanAccount, usage::NowUsing>,
+    plan_at_start: Option<std::sync::mpsc::Receiver<(PlanAccount, Vec<craft_anything_ai::PlanLimit>)>>,
     /// Set until the AIs are known, and so whose plans to read.
     plan_wanted: Option<egui::Context>,
-    /// The account each project's build was started on.
-    run_accounts: std::collections::BTreeMap<PathBuf, Account>,
-    /// The account the chat's last message was sent on.
-    chat_account: Option<Account>,
     /// The answer being worked on reported an error.
     chat_failed: bool,
+    /// The person stopped the answer being worked on.
+    chat_stopped: bool,
     /// Effort choices still being saved, by job, with their AI.
     effort_saves: std::collections::BTreeMap<u64, String>,
     /// The project shown on the Project screen.
@@ -859,9 +854,8 @@ impl CraftApp {
             plans: Default::default(),
             plan_at_start: None,
             plan_wanted: None,
-            run_accounts: Default::default(),
-            chat_account: None,
             chat_failed: false,
+            chat_stopped: false,
             effort_saves: Default::default(),
             workspace: None,
             conversation_jobs: Default::default(),
@@ -1875,6 +1869,8 @@ impl CraftApp {
             match started {
                 Ok(c) => {
                     self.conversation = Some(c);
+                    self.chat_failed = false;
+                    self.chat_stopped = false;
                     self.chat_using = usage::NowUsing::default();
                     self.conversation_detaches = detach_workspace;
                 }
@@ -1897,14 +1893,7 @@ impl CraftApp {
                 None => sent,
             };
             self.raw.record_sent(&raw_view::console_agent(self.state.backend.as_deref()), &sent);
-            let idle = !c.is_busy();
             c.send(&sent);
-            // The answer's news is about the account it was sent on. A send turned down (still
-            // answering) leaves the running one's.
-            if idle {
-                self.chat_account = self.account_of(self.state.backend.as_deref());
-                self.chat_failed = false;
-            }
             return;
         }
         if self.view.active.is_none() {
@@ -1922,6 +1911,7 @@ impl CraftApp {
     /// downloads and other jobs carry on.
     pub fn stop(&mut self) {
         if let Some(c) = self.conversation.as_mut() {
+            self.chat_stopped |= c.is_busy();
             c.stop();
         }
         for id in &self.chat_jobs {
@@ -1972,13 +1962,18 @@ impl CraftApp {
     }
 
     /// Whose plan the AI called `ai` runs on; `None` when it isn't Claude Code on this computer.
-    fn account_of(&self, ai: Option<&str>) -> Option<Account> {
+    fn account_of(&self, ai: Option<&str>) -> Option<PlanAccount> {
         let b = self.backends.iter().find(|b| Some(b.name.as_str()) == ai)?;
-        if !builders::is_claude_code(b) || b.ssh_host.as_deref().is_some_and(|h| !h.is_empty()) {
-            return None;
+        let here = b.ssh_host.as_deref().is_none_or(str::is_empty);
+        let options = self.backend_options.get(&b.name).cloned().unwrap_or_default();
+        (here && builders::is_claude_code(b)).then(|| PlanAccount::of(&options))
+    }
+
+    /// File news of a plan under the account it says it is about.
+    fn observe_plan(&mut self, e: &AgentEvent) {
+        if let AgentEvent::PlanUse { account: Some(account), .. } = e {
+            self.plans.entry(account.clone()).or_default().observe(e);
         }
-        let o = self.backend_options.get(&b.name);
-        Some((o.and_then(|o| o.config_dir.clone()), o.and_then(|o| o.command.clone())))
     }
 
     /// The plan limits to show beside the AI called `ai`: its own account's, or none.
@@ -1997,9 +1992,7 @@ impl CraftApp {
         for e in events {
             chat::apply_event(&mut self.state.chat, e.clone());
             self.chat_using.observe(&e);
-            if let Some(account) = &self.chat_account {
-                self.plans.entry(account.clone()).or_default().observe(&e);
-            }
+            self.observe_plan(&e);
             match e {
                 // A chat answer's tool may have saved or forgotten a sign-in, and no job ends for it.
                 AgentEvent::ToolFinished { .. } => {
@@ -2010,11 +2003,11 @@ impl CraftApp {
                     self.view_dirty = true;
                     // Here, not from "busy" between two frames: a short answer can begin and end in one.
                     // A turn ends this way whatever happened, so an error in it is told apart.
-                    self.notices.push(if std::mem::take(&mut self.chat_failed) {
-                        i18n::tr("The answer ended with an error.")
-                    } else {
-                        i18n::tr("The answer is ready.")
-                    });
+                    let failed = std::mem::take(&mut self.chat_failed);
+                    // Nothing to say about one the person stopped: they're here.
+                    if !std::mem::take(&mut self.chat_stopped) {
+                        self.notices.push(if failed { i18n::tr("The answer ended with an error.") } else { i18n::tr("The answer is ready.") });
+                    }
                     self.session_usage.tokens_incomplete |= tokens_unknown;
                     self.session_usage.add_turn(input_tokens, output_tokens, cost_usd, cost_is_estimate);
                     let cost = cost_usd.map(|c| format!(", ${c:.4}")).unwrap_or_default();
@@ -3887,17 +3880,18 @@ mod backend_snapshot_tests {
 mod notice_tests {
     use super::*;
 
-    struct Answer(Vec<AgentEvent>);
+    /// Each poll hands out the next batch.
+    struct Answer(Vec<Vec<AgentEvent>>);
 
     impl Conversation for Answer {
         fn send(&mut self, _text: &str) {}
         fn poll(&mut self) -> Vec<AgentEvent> {
-            std::mem::take(&mut self.0)
+            if self.0.is_empty() { Vec::new() } else { self.0.remove(0) }
         }
         fn answer_consent(&mut self, _call_id: &str, _allow: bool) {}
         fn stop(&mut self) {}
         fn is_busy(&self) -> bool {
-            false
+            !self.0.is_empty()
         }
     }
 
@@ -3907,12 +3901,39 @@ mod notice_tests {
             AgentEvent::TurnDone { backend: "x".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false, cost_usd: None, cost_is_estimate: false };
         let failed = AgentEvent::Error { message: "it didn't start".into(), remediation: None, log: None };
         let mut app = demo::app(demo::engine(Mode::Beginner, true));
-        app.conversation = Some(Box::new(Answer(vec![done.clone()])));
+        app.conversation = Some(Box::new(Answer(vec![vec![done.clone()]])));
         app.poll_conversation();
         let ready = std::mem::take(&mut app.notices);
-        app.conversation = Some(Box::new(Answer(vec![failed, done])));
+        // The error and the end of its turn arrive apart, with the next message sent between.
+        app.conversation = Some(Box::new(Answer(vec![vec![failed], vec![done]])));
+        app.poll_conversation();
+        app.send("again", false);
         app.poll_conversation();
         assert_eq!((ready.len(), app.notices.len()), (1, 1));
         assert_ne!(ready, app.notices);
+    }
+
+    #[test]
+    fn a_stopped_answer_is_not_announced() {
+        let done =
+            AgentEvent::TurnDone { backend: "x".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false, cost_usd: None, cost_is_estimate: false };
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.conversation = Some(Box::new(Answer(vec![vec![done]])));
+        app.stop();
+        app.poll_conversation();
+        assert!(app.notices.is_empty(), "{:?}", app.notices);
+    }
+
+    /// An answer or a build that was queued, or outlived a change in Settings, still reports the
+    /// account it ran on.
+    #[test]
+    fn news_of_a_plan_is_filed_under_the_account_it_names() {
+        let old = PlanAccount { folder: Some("~/old".into()), command: None };
+        let limit = craft_anything_ai::PlanLimit { kind: "session".into(), scope: None, used_percent: 42.0, resets_at: None };
+        let news = AgentEvent::PlanUse { limits: vec![limit], complete: true, account: Some(old.clone()) };
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.conversation = Some(Box::new(Answer(vec![vec![news]])));
+        app.poll_conversation();
+        assert_eq!(app.plans.keys().collect::<Vec<_>>(), [&old]);
     }
 }

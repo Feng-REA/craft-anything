@@ -249,12 +249,6 @@ impl CraftApp {
             self.last_run.remove(&ws.root);
             // Another builder may answer this time: its own first words say which model it is.
             self.now_using.remove(&ws.root);
-            // Whose plan the build's news is about, as set up now: Settings may change while it runs.
-            let ai = self.resolve_builder(opts.backend.as_deref().or(ws.manifest.builder.as_deref()));
-            match self.account_of(ai.as_deref()) {
-                Some(account) => self.run_accounts.insert(ws.root.clone(), account),
-                None => self.run_accounts.remove(&ws.root),
-            };
         }
         self.runs.start(&self.hub, ws, opts)
     }
@@ -615,9 +609,7 @@ impl CraftApp {
             }
             if let RunEvent::Agent(said @ (AgentEvent::ModelInUse { .. } | AgentEvent::PlanUse { .. })) = e {
                 self.now_using.entry(root.clone()).or_default().observe(said);
-                if let Some(account) = self.run_accounts.get(root) {
-                    self.plans.entry(account.clone()).or_default().observe(said);
-                }
+                self.observe_plan(said);
             }
             let clock = self.usage.entry(root.clone()).or_default();
             match e {

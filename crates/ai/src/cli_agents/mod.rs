@@ -1515,7 +1515,9 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     // How much of the plan is used, asked while the turn works. Not over SSH, where it would be
     // one more connection each time, nor for a question, whose answer is all that's shown.
     let plan_watch = plan::Watch::default();
-    let watch_plan = (remote.is_none() && !spec.question).then(|| plan_watch.starter(adapter.clone(), program.clone(), tx.clone()));
+    // Whose plan this run's news is about: the one it was set up with. Another computer's isn't kept.
+    let account = remote.is_none().then(|| plan::PlanAccount::of(&spec.options));
+    let watch_plan = account.clone().filter(|_| !spec.question).map(|a| plan_watch.starter(adapter.clone(), program.clone(), a, tx.clone()));
     // Set once the stream's own terminal event is parsed, so the process is stopped `RESULT_GRACE`
     // after rather than whenever it happens to exit (its own shutdown hooks aren't ours to wait on).
     let result_seen: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
@@ -1569,7 +1571,10 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                     *seen = Some(std::time::Instant::now());
                 }
             }
-            for e in events {
+            for mut e in events {
+                if let Some(account) = &account {
+                    account.stamp(&mut e);
+                }
                 let _ = tx2.send(e);
             }
         })
