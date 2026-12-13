@@ -148,6 +148,7 @@ fn chinese_startup_language_menu_and_saved_selection() {
     builder_replacement_notices(temp.path());
     rtl_main_screens_at_smallest_window(temp.path());
     ltr_screens_and_wrapped_label_unchanged(temp.path());
+    live_ltr_rtl_ltr_transition_on_single_context(temp.path());
 }
 
 /// Run alongside the other locale checks in this test, never concurrently with them.
@@ -533,4 +534,45 @@ fn ltr_screens_and_wrapped_label_unchanged(dir: &Path) {
     settings_after_rtl.run_steps(3);
     assert_eq!(text_shapes(&settings_after_rtl), settings_before, "LTR Settings shapes changed after RTL");
     drop(settings_after_rtl);
+}
+
+/// Exercise a live `en -> he (RTL) -> en (LTR)` transition on a single `CraftApp` + `egui::Context`
+/// so `CraftApp::update`'s font/style reset is verified directly rather than only fresh startups.
+fn live_ltr_rtl_ltr_transition_on_single_context(dir: &Path) {
+    let mut live = smallest_harness(&dir.join("live-transition-settings"), None, |app| {
+        demo::fill_projects(app);
+        app.state.settings_open = true;
+    });
+    live.run_steps(3);
+    assert!(!i18n::is_rtl());
+    assert!(!live.ctx.global_style().right_to_left);
+    for key in ["Settings", "General", "Plugins", "Language"] {
+        assert!(live.get_all_by_label(key).next().is_some(), "expected English control {key:?}");
+    }
+    let before_shapes = text_shapes(&live);
+
+    // Switch live to Hebrew (RTL) on the same harness.
+    craft_anything_ui_egui::testing::set_custom_catalog("he", MINI_HE_CATALOG);
+    live.run_steps(3);
+    assert!(i18n::is_rtl());
+    assert!(live.ctx.global_style().right_to_left, "expected live transition to enable Style::right_to_left");
+    for key in ["Settings", "General", "Plugins", "Language"] {
+        let translated = i18n::tr(key);
+        assert!(live.get_all_by_label(&translated).next().is_some(), "expected Hebrew control {translated:?}");
+    }
+    assert!(
+        text_shapes(&live).iter().any(|(text, _)| text.contains("הגדרות") || text.contains("שפה")),
+        "expected visible Hebrew text shapes after live RTL switch"
+    );
+
+    // Switch live back to English (LTR) on the same harness.
+    i18n::set_language("en");
+    live.run_steps(3);
+    assert!(!i18n::is_rtl());
+    assert!(!live.ctx.global_style().right_to_left, "expected live transition back to disable Style::right_to_left");
+    for key in ["Settings", "General", "Plugins", "Language"] {
+        assert!(live.get_all_by_label(key).next().is_some(), "expected restored English control {key:?}");
+    }
+    assert!(live.query_all_by_label("הגדרות").next().is_none());
+    assert_eq!(text_shapes(&live), before_shapes, "live LTR -> RTL -> LTR transition altered Settings text shapes");
 }
