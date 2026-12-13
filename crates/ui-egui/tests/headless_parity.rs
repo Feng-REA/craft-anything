@@ -62,6 +62,7 @@ const ACTIONS: &[Action] = &[
     a("set_agent_program",   "run an agent app from a program it isn't found as", Cli("ai program <name> <path>")),
     a("set_agent_folder",    "keep Claude Code's sign-in in another folder (another account)", Cli("ai folder <name> <path>")),
     a("refresh_projects",    "list the projects",                              Tool(&["project_list"])),
+    a("Board",               "see every project in columns by status (R2.13)",  Tool(&["project_list"])),
     a("remember_project",    "keep a project in a picked folder in the list",  Tool(&["rebuild_start"])),
     a("add_project_folder",  "list projects from another folder too",          Tool(&["settings_set"])),
     a("remove_project_folder", "stop listing a folder's projects",             Tool(&["settings_set"])),

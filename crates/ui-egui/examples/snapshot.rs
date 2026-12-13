@@ -252,6 +252,15 @@ fn main() {
             a
         });
     }
+    // The Board (R2.13): the demo projects in their status columns.
+    if want("beginner-board") {
+        render(&out, "beginner-board", w, h, scale, || {
+            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            demo::fill_projects(&mut a);
+            a.state.screen = Screen::Board;
+            a
+        });
+    }
     if want("project") {
         render(&out, "project", w, h, scale, || {
             let mut a = demo::app(demo::engine(Mode::Beginner, true));

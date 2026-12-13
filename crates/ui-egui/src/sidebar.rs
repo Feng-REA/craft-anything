@@ -60,6 +60,10 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             app.state.screen = Screen::Workbench;
             app.ensure_rail_loaded();
         }
+        // Every project in columns by where it stands (R2.13).
+        if row(ui, "workflow", "Board", None, app.state.screen == Screen::Board).clicked() {
+            app.state.screen = Screen::Board;
+        }
         section_gap(ui, fold, 18.0);
         // Pinned builds, between the screens and the projects, to open in one click.
         crate::pins::section(app, ui, fold);

@@ -9,6 +9,7 @@
 
 pub mod activity_box;
 pub mod approvals;
+pub mod board;
 pub mod builders;
 pub mod chat;
 pub mod demo;
@@ -2608,6 +2609,7 @@ impl CraftApp {
                     Screen::Ask => chat::ask_screen(self, ui),
                     Screen::Project => project::show(self, ui),
                     Screen::GameFiles => game_files::show(self, ui),
+                    Screen::Board => board::show(self, ui),
                 })
             });
         } else {

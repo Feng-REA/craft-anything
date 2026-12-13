@@ -214,3 +214,9 @@ Get it
 Later
 Check quietly
 When the app opens, check quietly for a newer Craft Anything and say so on Home. The check uses the ArtCraft release catalog or GitHub. These servers can see your public IP address and other connection metadata. No answer is fine.
+Board
+In progress
+Every project, grouped by where it stands.
+Nothing made yet.
+What you make shows up here, grouped by where it stands.
+Nothing here.
