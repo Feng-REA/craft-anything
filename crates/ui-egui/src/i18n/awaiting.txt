@@ -212,11 +212,6 @@ Weekly limit ({name})
 {limit}: {n}% used, resets in {time}
 Used from your next message. A build already running keeps the one it started with.
 Used from your next new chat.
-The answer is ready.
-The answer ended with an error.
-{name}: the builder has a question for you.
-{name}: the work is done.
-{name}: the build stopped and needs you.
 {n} days
 Plan limits
 Effort

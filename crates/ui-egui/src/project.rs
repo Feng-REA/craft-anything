@@ -605,7 +605,6 @@ impl CraftApp {
             if matches!(e, RunEvent::Ask(_)) {
                 self.asking.insert(root.clone());
                 self.attention = true;
-                self.notices.push(trf("{name}: the builder has a question for you.", &[("name", &folder_name(root))]));
             }
             if let RunEvent::Agent(said @ (AgentEvent::ModelInUse { .. } | AgentEvent::PlanUse { .. })) = e {
                 self.now_using.entry(root.clone()).or_default().observe(said);
@@ -613,16 +612,7 @@ impl CraftApp {
             }
             let clock = self.usage.entry(root.clone()).or_default();
             match e {
-                RunEvent::Finished { ok, paused, .. } => {
-                    // Not one the person paused: they're here.
-                    if !paused {
-                        let name = folder_name(root);
-                        self.notices.push(if *ok {
-                            trf("{name}: the work is done.", &[("name", &name)])
-                        } else {
-                            trf("{name}: the build stopped and needs you.", &[("name", &name)])
-                        });
-                    }
+                RunEvent::Finished { .. } => {
                     self.asking.remove(root);
                     clock.saved_again(root, false);
                     finished.push(root.clone());
@@ -1237,12 +1227,9 @@ fn minutes_words(minutes: u64) -> String {
 /// to it is being saved (`saving`) it can't be opened, so the last choice is the one saved.
 fn limit_choice(ui: &mut Ui, label: &str, id: &str, selected: String, saving: bool, add: impl FnOnce(&mut Ui)) {
     let t = Tokens::get(ui.ctx());
-    // Under its label and cut to the panel: a longer choice (another language's) would widen the
-    // panel, which then slides under the feed (#2943).
-    ui.vertical(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let name = ui.label(RichText::new(tr(label)).color(t.text));
-        let width = ui.available_width();
-        let r = ui.add_enabled_ui(!saving, |ui| widgets::combo(ui, widgets::dropdown(id), width, selected, add).response).inner;
+        let r = ui.add_enabled_ui(!saving, |ui| widgets::dropdown(id).selected_text(selected).show_ui(ui, add).response).inner;
         r.labelled_by(name.id).on_disabled_hover_text(tr("Saving the last change…"));
     });
 }
@@ -1383,11 +1370,6 @@ fn asset_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     if widgets::link(ui, &trf("Raise the budget by {amount}", &[("amount", &step)])).clicked() {
         app.raise_asset_budget();
     }
-}
-
-/// A project's folder name, to say which one a notification is about.
-fn folder_name(root: &std::path::Path) -> String {
-    root.file_name().map_or_else(|| "Craft Anything".into(), |n| n.to_string_lossy().into_owned())
 }
 
 /// Which step is current, from the feed and the project's status, and whether it's being worked
@@ -3026,46 +3008,6 @@ mod tests {
         h.run();
         assert!(!control(&h, "Command time limit"), "free again once saved");
         assert_eq!(h.state().workspace.as_ref().and_then(|w| w.manifest.command_limit_minutes), Some(480), "and the saved value is shown");
-    }
-
-    /// The side panel keeps to its width: a command time limit taken from Settings is long, and
-    /// beside its label it pushed the panel under the feed.
-    #[test]
-    fn the_side_panels_limits_stay_within_its_width() {
-        use egui_kittest::kittest::Queryable;
-        let d = tempfile::tempdir().unwrap();
-        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
-        let app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
-        let mut initialized = false;
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(SIDE_W, 600.0)).build_ui_state(
-            move |ui, app: &mut CraftApp| {
-                if initialized {
-                    // As wide as the panel is inside its margins. Compared with that number: egui
-                    // widens a Ui's own limit to whatever overflows it.
-                    let width = SIDE_W - theme::pad::ROOMY.sum().x;
-                    ui.set_max_width(width);
-                    // In its card, as the panel shows it.
-                    let t = Tokens::get(ui.ctx());
-                    widgets::card(&t).inner_margin(theme::pad::ROW).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        limits_card(app, ui, &ws);
-                    });
-                    // An action longer than the panel, as some languages make them.
-                    widgets::card(&t).inner_margin(theme::pad::TIGHT).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        widgets::action_row(ui, "paperclip", "Aggiungi tutte le immagini dell'originale che hai", false);
-                    });
-                    assert!(ui.min_rect().width() <= width + 0.5, "{} wider than {width}", ui.min_rect().width());
-                } else {
-                    CraftApp::setup_context(ui.ctx());
-                    ui.ctx().request_repaint();
-                    initialized = true;
-                }
-            },
-            app,
-        );
-        h.run();
-        h.get_by_label("Command time limit");
     }
 
     #[test]
