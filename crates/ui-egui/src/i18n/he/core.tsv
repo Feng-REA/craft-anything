@@ -260,7 +260,7 @@ Close	סגירה
 Close a Frida session	סגירת הפעלת Frida
 Close a GDB session	סגירת הפעלת GDB
 Close a Rizin debug session	סגירת הפעלת ניפוי שגיאות ב-Rizin
-Close a pinned build	סגירת בנייה מוצמדת
+Close a pinned build	סגירת גרסה מוצמדת
 Close it	סגירה
 Close it first.	יש לסגור זאת קודם.
 Close the website	סגירת האתר
@@ -501,7 +501,7 @@ Half of this computer's memory, up to {gb} GB.	מחצית מזיכרון המח�
 Here's a first look:	הנה מבט ראשון:
 Here's what I found on that page:	הנה מה שמצאתי בדף הזה:
 Hex	Hex
-Hide pinned builds	הסתרת בניות מוצמדות
+Hide pinned builds	הסתרת גרסאות מוצמדות
 Hide the answer	הסתרת התשובה
 Hide the console	הסתרת הקונסולה
 High	גבוה
@@ -621,33 +621,33 @@ Light copy: shares big files with the project	עותק קל: משתף קבצים
 Likeness	דמיון
 Line up code and behaviour	להתאים בין הקוד להתנהגות
 Line up source with the bundle	להתאים את המקור ל-bundle
-List Electron pages	להציג רשימת דפי Electron
-List JEB units	להציג רשימת יחידות JEB
-List JS runtime targets	להציג רשימת יעדי זמן ריצה של JS
+List Electron pages	הצגת רשימת דפי Electron
+List JEB units	הצגת רשימת יחידות JEB
+List JS runtime targets	הצגת רשימת יעדי זמן ריצה של JS
 List a Unity assets file	לפרט את תוכן קובץ ה-assets של Unity
 List a Unity bundle	לפרט את תוכן ה-bundle של Unity
-List a game's archives	להציג רשימת ארכיונים של משחק
-List a node's event listeners	להציג רשימת מאזיני אירועים של צומת
-List an AI's models	להציג רשימת מודלים של AI
+List a game's archives	הצגת רשימת ארכיונים של משחק
+List a node's event listeners	הצגת רשימת מאזיני אירועים של צומת
+List an AI's models	הצגת רשימת מודלים של AI
 List an Unreal IoStore container	לפרט את תוכן קונטיינר ה-IoStore של Unreal
 List an Unreal pak	לפרט את תוכן קובץ ה-pak של Unreal
-List bookmarks	להציג רשימת סימניות
-List browser pages	להציג רשימת דפי דפדפן
-List documents	להציג רשימת מסמכים
-List engines	להציג רשימת מנועים
-List functions	להציג רשימת פונקציות
-List names	להציג רשימת שמות
-List open targets	להציג רשימת יעדים פתוחים
-List pinned builds	להציג רשימת בניות מוצמדות
-List plugins	להציג רשימת תוספים
-List project files	להציג רשימת קובצי פרויקט
-List projects	להציג רשימת פרויקטים
-List questions about a build	להציג רשימת שאלות על בנייה
-List radio decoders	להציג רשימת מפענחי רדיו
-List segments	להציג רשימת מקטעים
-List shared Cutter sessions	להציג רשימת הפעלות Cutter משותפות
-List strings	להציג רשימת מחרוזות
-Live: the project's latest build	פעיל: הבנייה העדכנית של הפרויקט
+List bookmarks	הצגת רשימת סימניות
+List browser pages	הצגת רשימת דפי דפדפן
+List documents	הצגת רשימת מסמכים
+List engines	הצגת רשימת מנועים
+List functions	הצגת רשימת פונקציות
+List names	הצגת רשימת שמות
+List open targets	הצגת רשימת יעדים פתוחים
+List pinned builds	הצגת רשימת הגרסאות המוצמדות
+List plugins	הצגת רשימת תוספים
+List project files	הצגת רשימת קובצי פרויקט
+List projects	הצגת רשימת פרויקטים
+List questions about a build	הצגת רשימת שאלות על בנייה
+List radio decoders	הצגת רשימת מפענחי רדיו
+List segments	הצגת רשימת מקטעים
+List shared Cutter sessions	הצגת רשימת הפעלות Cutter משותפות
+List strings	הצגת רשימת מחרוזות
+Live: the project's latest build	פעיל: הגרסה העדכנית של הפרויקט
 Load a picture	לטעון תמונה
 Load a screenshot	טעינת צילום מסך
 Load model options	לטעון אפשרויות מודל
@@ -686,7 +686,7 @@ Map a page's module graph	למפות את גרף המודולים של דף
 Map an Android app	למפות אפליקציית Android
 Map an Apple app	למפות אפליקציית Apple
 Markdown	Markdown
-Match functions between two builds	להתאים פונקציות בין שתי בניות
+Match functions between two builds	התאמת פונקציות בין שתי בניות
 Match my pictures	להתאים לתמונות שלי
 Match static code to what ran	להתאים קוד סטטי למה שרץ
 Maximise	הגדלה
@@ -774,23 +774,23 @@ Open "Show me the proof" to see the exact code we found, and how sure we are.	י
 Open Ghidra's release page	פתיחת דף הגרסאות של Ghidra
 Open Unity Hub	פתיחת Unity Hub
 Open a calculator app and find the code behind one button.	פתיחת אפליקציית מחשבון ומציאת הקוד שמאחורי כפתור אחד.
-Open a file in JEB	לפתוח קובץ ב-JEB
+Open a file in JEB	פתיחת קובץ ב-JEB
 Open a file or drop one here.	יש לפתוח קובץ או לגרור אחד לכאן.
 Open a file…	פתיחת קובץ…
-Open a folder or app bundle	לפתוח תיקייה או חבילת אפליקציה
+Open a folder or app bundle	פתיחת תיקייה או חבילת אפליקציה
 Open a folder or app bundle…	פתיחת תיקייה או חבילת אפליקציה…
 Open a folder…	פתיחת תיקייה…
-Open a pinned build	לפתוח בנייה מוצמדת
-Open a project's folder	לפתוח את תיקיית הפרויקט
-Open a website	לפתוח אתר אינטרנט
-Open an app or file	לפתוח אפליקציה או קובץ
-Open an engine's app	לפתוח אפליקציה של מנוע
+Open a pinned build	פתיחת גרסה מוצמדת
+Open a project's folder	פתיחת תיקיית הפרויקט
+Open a website	פתיחת אתר אינטרנט
+Open an app or file	פתיחת אפליקציה או קובץ
+Open an engine's app	פתיחת אפליקציה של מנוע
 Open another copy	פתיחת עותק נוסף
 Open another target	פתיחת יעד אחר
 Open files, folders or apps; you can have several open at once.	פתיחת קבצים, תיקיות או אפליקציות; אפשר להחזיק כמה פתוחים בו-זמנית.
 Open folder	פתיחת תיקייה
 Open in the workbench	פתיחה בסביבת העבודה
-Open it	לפתוח
+Open it	פתיחה
 Open log	פתיחת יומן
 Open one of the files inside it to see its bytes.	פתיחת אחד הקבצים שבתוכו כדי לראות את הבתים שלו.
 Open questions	שאלות פתוחות
@@ -845,14 +845,14 @@ Pictures	תמונות
 Pictures can't be saved from IoStore containers yet; you can see what's inside.	עדיין אי אפשר לשמור תמונות מתוך קונטיינרים של IoStore; אפשר לראות מה יש בפנים.
 Pictures of the original	תמונות של המקור
 Pieces of text stored inside a program, like messages, web addresses or file names.	קטעי טקסט השמורים בתוך תוכנית, כמו הודעות, כתובות אינטרנט או שמות קבצים.
-Pin a build	להצמיד בנייה
-Pin a project's build	להצמיד בנייה של פרויקט
+Pin a build	הצמדת גרסה
+Pin a project's build	הצמדת גרסת הפרויקט
 Pin it	הצמדה
 Pin name	שם ההצמדה
 Pin removed.	ההצמדה הוסרה.
-Pin this build	הצמדת בנייה זו
-Pinned	מוצמד
-Pinned builds	בניות מוצמדות
+Pin this build	הצמדת גרסה זו
+Pinned	גרסאות מוצמדות
+Pinned builds	גרסאות מוצמדות
 Pinned: {name}. Open it from the sidebar any time.	הגרסה הוצמדה: {name}. אפשר לפתוח אותה מסרגל הצד בכל עת.
 Plain words, big buttons, and I'll explain everything.	מילים פשוטות, כפתורים גדולים, ואני אסביר הכול.
 Plain words, short sentences, and every technical word explained.	מילים פשוטות, משפטים קצרים, וכל מונח טכני מוסבר.
@@ -870,7 +870,7 @@ Plugins add tools Craft Anything offers as its own: MCP servers (a command or an
 Plugins added here always ask before each call.	תוספים שנוספו כאן תמיד מבקשים אישור לפני כל קריאה.
 Plugins read. Their new tools are offered from the next start.	התוספים נקראו. הכלים החדשים שלהם יוצעו מההפעלה הבאה.
 Preserving software that's no longer supported.	שימור תוכנה שכבר אינה נתמכת.
-Preview a project's website	להציג תצוגה מקדימה של אתר הפרויקט
+Preview a project's website	תצוגה מקדימה של אתר הפרויקט
 Preview the website	תצוגה מקדימה של האתר
 Previous address	הכתובת הקודמת
 Program: found automatically	תוכנית: נמצאה אוטומטית
@@ -898,7 +898,7 @@ Read bytes	לקרוא בתים
 Read comment	לקרוא הערה
 Read inline comment	לקרוא הערה בשורה
 Read its tools	קריאת הכלים שלו
-Read pinned builds	קריאת בניות מוצמדות
+Read pinned builds	קריאת רשימת הגרסאות המוצמדות
 Read projects	קריאת פרויקטים
 Read the journal	קריאת היומן
 Read the plugin's tools	קריאת הכלים של התוסף
@@ -924,7 +924,7 @@ Reload	טעינה מחדש
 Remember permission	שמירת הרשאה
 Remove	הסרה
 Remove a pin	הסרת הצמדה
-Remove a pinned build	הסרת בנייה מוצמדת
+Remove a pinned build	הסרת גרסה מוצמדת
 Remove a plugin	הסרת תוסף
 Remove an AI	הסרת AI
 Remove an app	הסרת אפליקציה
@@ -936,7 +936,7 @@ Remove {name}	הסרת {name}
 Remove {name}?	להסיר את {name}?
 Remove…	הסרה…
 Rename	שינוי שם
-Rename a pinned build	שינוי שם בנייה מוצמדת
+Rename a pinned build	שינוי שם של גרסה מוצמדת
 Rename a project	שינוי שם פרויקט
 Rename the pin	שינוי שם ההצמדה
 Rename the project	שינוי שם הפרויקט
@@ -1024,7 +1024,7 @@ Show folder	הצגת תיקייה
 Show me everything	הצגת הכול
 Show me the proof	הצגת הראיות
 Show model options	הצגת אפשרויות מודל
-Show pinned builds	הצגת בניות מוצמדות
+Show pinned builds	הצגת גרסאות מוצמדות
 Show settings	הצגת הגדרות
 Show the answer	הצגת התשובה
 Show the console	הצגת המסוף
@@ -1062,7 +1062,7 @@ Starting…	הפעלה…
 Starting… it opens in its own window.	הפעלה… נפתח בחלון משלו.
 Still working. Bigger jobs can take a few minutes.	עדיין עובד. משימות גדולות יותר עשויות להימשך כמה דקות.
 Stop	עצירה
-Stop a pinned build	עצירת בנייה מוצמדת
+Stop a pinned build	עצירת גרסה מוצמדת
 Stop a rebuild	עצירת בנייה מחדש
 Stop a stand-in backend	עצירת צד-שרת חלופי
 Stop generated assets	עצירת נכסים מיוצרים
@@ -1332,7 +1332,7 @@ name, e.g. Studio box	שם, למשל Studio box
 number	מספר
 objdump output	פלט objdump
 or start with /btw to just ask	או להתחיל ב-/btw כדי רק לשאול
-pinned builds couldn't be read: {}	לא ניתן היה לקרוא בניות מוצמדות: {}
+pinned builds couldn't be read: {}	לא ניתן היה לקרוא גרסאות מוצמדות: {}
 say how to use the files there	יש לציין איך להשתמש בקבצים שם
 scene	סצנה
 scenes	סצנות
