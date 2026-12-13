@@ -646,8 +646,12 @@ pub struct CraftApp {
     plan_at_start: Option<std::sync::mpsc::Receiver<(Account, Vec<craft_anything_ai::PlanLimit>)>>,
     /// Set until the AIs are known, and so whose plans to read.
     plan_wanted: Option<egui::Context>,
-    /// The AI each project's build was started with.
-    run_ai: std::collections::BTreeMap<PathBuf, String>,
+    /// The account each project's build was started on.
+    run_accounts: std::collections::BTreeMap<PathBuf, Account>,
+    /// The account the chat's last message was sent on.
+    chat_account: Option<Account>,
+    /// The answer being worked on reported an error.
+    chat_failed: bool,
     /// Effort choices still being saved, by job, with their AI.
     effort_saves: std::collections::BTreeMap<u64, String>,
     /// The project shown on the Project screen.
@@ -855,7 +859,9 @@ impl CraftApp {
             plans: Default::default(),
             plan_at_start: None,
             plan_wanted: None,
-            run_ai: Default::default(),
+            run_accounts: Default::default(),
+            chat_account: None,
+            chat_failed: false,
             effort_saves: Default::default(),
             workspace: None,
             conversation_jobs: Default::default(),
@@ -1891,7 +1897,14 @@ impl CraftApp {
                 None => sent,
             };
             self.raw.record_sent(&raw_view::console_agent(self.state.backend.as_deref()), &sent);
+            let idle = !c.is_busy();
             c.send(&sent);
+            // The answer's news is about the account it was sent on. A send turned down (still
+            // answering) leaves the running one's.
+            if idle {
+                self.chat_account = self.account_of(self.state.backend.as_deref());
+                self.chat_failed = false;
+            }
             return;
         }
         if self.view.active.is_none() {
@@ -1954,11 +1967,7 @@ impl CraftApp {
             self.plan_at_start = started.ok().map(|_| rx);
         }
         while let Some((account, limits)) = self.plan_at_start.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            let plan = self.plans.entry(account).or_default();
-            // Anything an agent has said meanwhile is newer.
-            if plan.limits.is_empty() {
-                plan.limits = limits;
-            }
+            self.plans.entry(account).or_default().observe_start(limits);
         }
     }
 
@@ -1975,7 +1984,7 @@ impl CraftApp {
     /// The plan limits to show beside the AI called `ai`: its own account's, or none.
     pub(crate) fn plan_for(&self, ai: Option<&str>) -> usage::NowUsing {
         let limits = self.account_of(ai).and_then(|a| self.plans.get(&a)).map(|p| p.limits.clone()).unwrap_or_default();
-        usage::NowUsing { model: None, limits }
+        usage::NowUsing { limits, ..Default::default() }
     }
 
     fn poll_conversation(&mut self) {
@@ -1988,8 +1997,8 @@ impl CraftApp {
         for e in events {
             chat::apply_event(&mut self.state.chat, e.clone());
             self.chat_using.observe(&e);
-            if let Some(account) = self.account_of(self.state.backend.as_deref()) {
-                self.plans.entry(account).or_default().observe(&e);
+            if let Some(account) = &self.chat_account {
+                self.plans.entry(account.clone()).or_default().observe(&e);
             }
             match e {
                 // A chat answer's tool may have saved or forgotten a sign-in, and no job ends for it.
@@ -2000,14 +2009,22 @@ impl CraftApp {
                 AgentEvent::TurnDone { backend, input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate } => {
                     self.view_dirty = true;
                     // Here, not from "busy" between two frames: a short answer can begin and end in one.
-                    self.notices.push(i18n::tr("The answer is ready."));
+                    // A turn ends this way whatever happened, so an error in it is told apart.
+                    self.notices.push(if std::mem::take(&mut self.chat_failed) {
+                        i18n::tr("The answer ended with an error.")
+                    } else {
+                        i18n::tr("The answer is ready.")
+                    });
                     self.session_usage.tokens_incomplete |= tokens_unknown;
                     self.session_usage.add_turn(input_tokens, output_tokens, cost_usd, cost_is_estimate);
                     let cost = cost_usd.map(|c| format!(", ${c:.4}")).unwrap_or_default();
                     let usage = if tokens_unknown { "token count unknown".into() } else { format!("{input_tokens} in / {output_tokens} out") };
                     self.log(false, format!("{backend}: {usage}{cost}"));
                 }
-                AgentEvent::Error { message, .. } => self.log(true, message),
+                AgentEvent::Error { message, .. } => {
+                    self.chat_failed = true;
+                    self.log(true, message);
+                }
                 _ => {}
             }
         }
@@ -3863,5 +3880,39 @@ mod backend_snapshot_tests {
             app2.state.chat.iter().any(|item| matches!(item, ChatItem::User(t) if t == "First workbench")),
             "switching conversation mode must not clear existing chat history"
         );
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    struct Answer(Vec<AgentEvent>);
+
+    impl Conversation for Answer {
+        fn send(&mut self, _text: &str) {}
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            std::mem::take(&mut self.0)
+        }
+        fn answer_consent(&mut self, _call_id: &str, _allow: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_turn_with_an_error_is_not_announced_as_ready() {
+        let done =
+            AgentEvent::TurnDone { backend: "x".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false, cost_usd: None, cost_is_estimate: false };
+        let failed = AgentEvent::Error { message: "it didn't start".into(), remediation: None, log: None };
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.conversation = Some(Box::new(Answer(vec![done.clone()])));
+        app.poll_conversation();
+        let ready = std::mem::take(&mut app.notices);
+        app.conversation = Some(Box::new(Answer(vec![failed, done])));
+        app.poll_conversation();
+        assert_eq!((ready.len(), app.notices.len()), (1, 1));
+        assert_ne!(ready, app.notices);
     }
 }

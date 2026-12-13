@@ -105,7 +105,7 @@ pub(crate) struct ModelBar {
 impl ModelBar {
     pub(crate) fn show(&mut self, ui: &mut Ui) {
         let Some(b) = &self.claude else {
-            crate::usage::NowUsing { model: self.reported.clone(), limits: Vec::new() }.show(ui);
+            crate::usage::NowUsing { model: self.reported.clone(), ..Default::default() }.show(ui);
             return;
         };
         let own = craft_anything_ai::anthropic::CLAUDE_CODE_DEFAULT;

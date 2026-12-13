@@ -21,14 +21,29 @@ pub struct NowUsing {
     /// The model's own id.
     pub model: Option<String>,
     pub limits: Vec<PlanLimit>,
+    /// A report of every limit has come in, not only news of one.
+    pub complete: bool,
 }
 
 impl NowUsing {
     pub fn observe(&mut self, e: &AgentEvent) {
         match e {
             AgentEvent::ModelInUse { model } => self.model = Some(model.clone()),
-            AgentEvent::PlanUse { limits, complete } => craft_anything_ai::cli_agents::plan::merge(&mut self.limits, limits, *complete),
+            AgentEvent::PlanUse { limits, complete } => {
+                craft_anything_ai::cli_agents::plan::merge(&mut self.limits, limits, *complete);
+                self.complete |= *complete;
+            }
             _ => {}
+        }
+    }
+
+    /// Take in the report asked for when the app opened. What an agent has said since is newer: a
+    /// full report stands, and news of single limits goes on top of this one.
+    pub fn observe_start(&mut self, limits: Vec<PlanLimit>) {
+        if !self.complete {
+            let newer = std::mem::replace(&mut self.limits, limits);
+            craft_anything_ai::cli_agents::plan::merge(&mut self.limits, &newer, false);
+            self.complete = true;
         }
     }
 
@@ -365,6 +380,20 @@ pub fn explain(u: &ProjectUsage, counts: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn news_of_one_limit_keeps_the_others_from_the_start_report() {
+        let limit = |kind: &str, used_percent| craft_anything_ai::PlanLimit { kind: kind.into(), scope: None, used_percent, resets_at: None };
+        let mut plan = NowUsing::default();
+        plan.observe(&AgentEvent::PlanUse { limits: vec![limit("session", 50.0)], complete: false });
+        plan.observe_start(vec![limit("session", 40.0), limit("weekly_all", 20.0)]);
+        assert_eq!(plan.limits, [limit("session", 50.0), limit("weekly_all", 20.0)]);
+        // A full report that came first is newer as a whole.
+        let mut plan = NowUsing::default();
+        plan.observe(&AgentEvent::PlanUse { limits: vec![limit("session", 60.0)], complete: true });
+        plan.observe_start(vec![limit("weekly_all", 20.0)]);
+        assert_eq!(plan.limits, [limit("session", 60.0)]);
+    }
 
     #[test]
     fn an_ai_shows_only_its_own_accounts_limits() {
