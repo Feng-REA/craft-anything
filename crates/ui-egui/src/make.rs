@@ -318,7 +318,11 @@ fn practices_picker(app: &mut CraftApp, ui: &mut Ui) {
                     .color(t.text_dim),
             );
             ui.add_space(theme::space::SM);
-            egui::Grid::new("make-practices-grid").num_columns(2).spacing([theme::space::LG, theme::space::SM]).show(ui, |ui| {
+            // Flowed, not fixed columns: every row fills the width, so no dead space is left on
+            // the right. Each toggle is a 24 px-high row target with its label beside it, a
+            // visible focus ring, and its state in the accessibility tree (not colour alone).
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::space::LG, theme::space::SM);
                 for p in list {
                     let mut on = app.state.make.practices.iter().any(|id| id == p.id);
                     if widgets::toggle(ui, &mut on, p.label).on_hover_text(tr(p.guidance)).changed() {
@@ -327,9 +331,6 @@ fn practices_picker(app: &mut CraftApp, ui: &mut Ui) {
                         } else {
                             app.state.make.practices.retain(|id| id != p.id);
                         }
-                    }
-                    if ui.available_width() < 200.0 {
-                        ui.end_row();
                     }
                 }
             });
