@@ -268,6 +268,13 @@ impl Updates {
         }
     }
 
+    /// Esc: close the window, unless an update is installing. Whether it closed.
+    pub fn dismiss(&mut self) -> bool {
+        let closes = self.open && !self.installing;
+        self.open &= !closes;
+        closes
+    }
+
     /// The newer release the last check found, for Home's notice, until the person says "Later".
     pub fn offered(&self) -> Option<&Release> {
         self.release.as_ref().filter(|_| !self.later)
@@ -370,18 +377,15 @@ mod tests {
             // Home is offered nothing.
             let mut at_start = Updates::default();
             at_start.check_at_start();
+            // The pin answers at once, so the frame that starts the check may already take its
+            // answer (#2960): draw until the worker is done rather than expect it still running.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             draw(&mut at_start, true, false);
-            let reply = at_start
-                .worker
-                .as_ref()
-                .expect("start check worker")
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .expect("pin check finishes without network");
-            let (tx, rx) = channel();
-            tx.send(reply).expect("receiver");
-            at_start.worker = Some(rx);
-            draw(&mut at_start, true, false);
-            assert!(at_start.message.contains("ArtCraft Launcher"));
+            while at_start.worker.is_some() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                draw(&mut at_start, true, false);
+            }
+            assert!(at_start.message.contains("ArtCraft Launcher"), "pin check finishes without network: {}", at_start.message);
             assert!(at_start.offered().is_none());
             assert!(!at_start.open, "a check nobody asked for opens no window");
             #[cfg(target_os = "linux")]
@@ -635,6 +639,33 @@ mod tests {
         harness.run_steps(3);
         assert!(harness.query_by_label_contains("is available (you have").is_none(), "Later hides the notice for the session");
         assert!(harness.query_by_label("Get it").is_none());
+    }
+
+    #[test]
+    fn esc_closes_the_update_window_after_settings_over_it_but_not_while_installing() {
+        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 900.0)).with_max_steps(32).build_eframe(|cc| {
+            crate::CraftApp::setup_context(&cc.egui_ctx);
+            let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+            app.state.settings_open = true;
+            app.updates.checked(Ok(None));
+            app.updates.open = true;
+            app
+        });
+        harness.run_steps(3);
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+        assert!(!harness.state().state.settings_open, "Settings, drawn over the update window, closes first");
+        assert!(harness.state().updates.open, "and only Settings");
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+        assert!(!harness.state().updates.open, "the next Esc closes the update window");
+
+        harness.state_mut().updates.open = true;
+        harness.state_mut().updates.installing = true;
+        harness.run_steps(3);
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+        assert!(harness.state().updates.open, "an update that is installing keeps its window");
     }
 
     #[test]

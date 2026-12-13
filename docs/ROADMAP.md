@@ -523,8 +523,12 @@ Every round spends the person's money or quota. One that can't do anything shoul
       the run's tokens, and a cost only where it can be attributed. The app adds up the run's
       `TurnDone` events (`usage::RunTally`) and shows a cost only when every turn reported its
       own; otherwise tokens only, saying why — PR #2236
-- [ ] The Try again line is kept in memory only: after a restart the error card has no line, and
-      the CLI and MCP see each turn's `TurnDone` but no run total
+- [x] The Try again line is kept in memory only: after a restart the error card has no line, and
+      the CLI and MCP see each turn's `TurnDone` but no run total — `usage.json` version 4 keeps
+      `last_run` with the attempt id it belongs to; the build run's agent turns (the builder's and
+      any extractor's) add to it, a question does not, a
+      new attempt clears it and gets a new id, the app reads it after a restart, and `project_show`
+      exposes it — PR #2820
 - [x] **decision** A spending limit on builds (#399): a model that changes code without ever
       running a build isn't caught by the stops above. Decided: each project gets a spending
       limit for builds billed to an API key, on by default at $10. Subscription and local-model
@@ -1685,6 +1689,10 @@ Owner: open · Status: in progress
       approve that tool in Codex's own `config.toml` instead, and keep the setup hint for the tools
       setup approves (`AGENT_APP_PREAPPROVED_TOOLS`)
       — claimed: FuryNocturn, branch bugfix/r2.2-codex-blocked-tool-hint
+- [ ] Codex (#1867): a Codex build refused `build_command_run`, so it couldn't run `npm install`
+      or any build command and stopped with the build unchecked. Approve it on Codex's side for
+      builds only; Craft Anything's own approval still judges each command, as for other builders
+      — claimed: justinjohn0306, branch bugfix/r2.2-codex-build-commands
 - [x] Codex's approval guidance now adds the tool inside the inline `tools` table setup writes;
       the dotted-table form failed with "cannot extend value of type inline table with a dotted
       key" (#1867). A config-shape regression keeps the hint and the generated table valid.
@@ -2125,6 +2133,17 @@ Owner: open · Status: in progress
       first (`export_png` panics without it), then exit, and say that `root_ui()` widgets aren't in
       that picture
       — claimed: justinjohn0306, branch bugfix/r2.7-macroquad-screenshot
+- [x] On Linux a Unity build's check never passed: the steps ask for `Build/Game.x86_64`, but
+      `is_program` only took files with no extension, so the player was never found (#2898).
+      A program with the exec bit may now end in `.x86_64` too
+      — claimed: justinjohn0306, branch bugfix/r2.7-linux-unity-player
+- [x] `--build-with rust` (the Rust game default) built a console request as a macroquad game, and a
+      console request with no `--build-with` got a windowed egui app: only a Deep look at a target
+      could pick "Rust (console)" (#2920). A console or app request now gets that stack of an engine
+      id's toolchain (Unity, Unreal and Godot keep theirs; a request naming no kind keeps the
+      game default), and the app kind takes "console program", "command line", "CLI" and "terminal
+      app" requests as console ones
+      — claimed: justinjohn0306, branch bugfix/r2.7-build-with-rust-console
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
@@ -2909,10 +2928,16 @@ Gaps found while using the app for real projects.
 - [ ] The local builder's core tool list (`LOCAL_BUILDER_CORE`, `crates/ai/src/agent.rs`) names
       `rebuild_words`, `assets_spent` and `assets_note`, which are functions, not tools. Drop them,
       and test that every name in the list is a registered tool (found reviewing #503)
+- [ ] One build lock per project across processes: a CLI `rebuild` start must not clear a desktop
+      run's saved `last_run` tally, and two processes must not build one project at once. Needed by
+      R2.11 and by R5.3's Try again line (review of #2820)
 - [ ] A portable copy (`portable.txt`) or one run with `CRAFT_ANYTHING_CONFIG_DIR` saves its
       window state (last project, unsent Make request and chat text) to the per-user `app.ron`,
       shared with the installed app and every other copy (#2893). Save it in that config dir
       — claimed: justinjohn0306, branch bugfix/r2.9-portable-ui-state
+- [x] Esc closes the Check for Updates window, after Settings or a dialog drawn over it; only the
+      mouse could close it (#2957). An update that is installing keeps it open
+      — claimed: justinjohn0306, branch bugfix/r2.9-esc-update-window
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress

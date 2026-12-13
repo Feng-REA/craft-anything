@@ -15,7 +15,7 @@ is `crates/engine/src/versioned.rs`.
 | `<project>/transcript.json` | `ai::context` (the API builder's conversation) | `TRANSCRIPT_VERSION` = 2 (`{version, deep, history}`; a version-1 transcript counts as Deep) | read as before; one without `deep` is resumed only in Deep | skipped when resuming (see [Newer files](#newer-files)) |
 | `<project>/app/mechanics.json` | `engine::mechanics` (written by the builder, read by `MechanicsCheck`) | `MECHANICS_VERSION` = 1 (`version`; missing = 1) | — | the check fails and says so |
 | `<project>/checks/round-N/self-test.json` | `engine::self_test` (written by the built game's `--self-test`, read by `SelfTestCheck`) | 1 (`version`; missing = 1) | — | the check fails and says so |
-| `<project>/usage.json` | `engine::workspace` (`ProjectUsage`; written by builds and questions) | `USAGE_VERSION` = 2 (`version`; missing = 0; 2 adds `restarted`, so a build that reads up to 1 refuses a restarted record instead of saving it without the mark) | brought forward, saved as current; a version-1 record without `restarted` migrates as `false`, one that has it keeps it; absent `tokens_incomplete` means no missing token counts were recorded | read as far as its fields are known, never written over |
+| `<project>/usage.json` | `engine::workspace` (`ProjectUsage`; written by builds and questions) | `USAGE_VERSION` = 4 (`version`; missing = 0; 4 adds the build attempt a `last_run` tally belongs to (`last_run.attempt`) and `last_attempt`, so a build that reads up to 3 refuses it instead of saving the tally without its attempt; 3 adds `last_run`, the latest build run's tally, so a build that reads up to 2 refuses it instead of saving it without the run; 2 adds `restarted`, so a build that reads up to 1 refuses a restarted record instead of saving it without the mark) | brought forward, saved as current; a version-1 record without `restarted` migrates as `false`, one that has it keeps it; an older record has no `last_run`, and one from before version 4 has attempt id 0, which no live run matches; absent `tokens_incomplete` means no missing token counts were recorded | read as far as its fields are known, never written over |
 | `<project>/inbox/spending-holds.json` | `ai::rebuild::ledger` (written only under the OS lock on `<project>/inbox/spending.lock`, by builds' own agent loops) | `LEDGER_VERSION` = 1 (`{version, holds}`; each hold has `id`, `owner` (the build run), `pid`, `at_ms`, `usd`, `settled` and `unknown`) | — (an absent file holds nothing) | unreadable, malformed and newer ledgers are left as they are, and a build with a spending limit stops and asks before its next request |
 | `<project>/questions.json` | `engine::questions` (`AskedQuestion`, written by `rebuild_question_ask`) | `QUESTIONS_VERSION` = 1 (`{version, items}`) | read as before | read as far as its fields are known |
 | `<project>/pinned/<n>/pin.json` | `engine::pins` (`Pin`) | `PIN_VERSION` = 3 (`version`; missing = 1, any other value that is not a whole number is refused; 2 records the selected program for a copied direct launch; 3 marks a website's pin, `site`) | brought forward | read as far as its fields are known, never written over (renaming is refused) |
@@ -200,6 +200,26 @@ copies exclude it, and ordinary deletion removes it with the other records. A ro
 lock identity is guaranteed during normal feed operations only;
 coordinating concurrent project deletion, recreation and copying with these identities remains
 the separate project-lifecycle change.
+
+Every save of `usage.json` takes the OS lock on `inbox/usage.lock` (waiting up to two seconds,
+as `craft.json`'s save does) across its read, change and replacement. The lock serializes
+individual saves, so a writer in another process that takes the same lock can't lose the change
+it makes. It doesn't protect who owns the latest run's tally: when the lock is free, another
+attempt using the same lock can clear or replace `last_run` — a direct start clears it before it
+can be refused, and a new run replaces it with its first turn — and the next save follows what is
+there. Coordinating which process owns a project's run is the separate R2.9 build lock. The
+guarantee also holds only when every writer participates: an older Craft Anything, or another
+program that replaces the file without this lock, can still lose a concurrent change, so stop
+older instances before relying on it. A question's reported cost is saved the same way, with up
+to three tries at the lock; when it still can't be saved, the answer is returned with
+`usage_not_kept` saying why, so a short total is known rather than silently wrong.
+
+A reset that sets an unreadable record aside starts the new record's attempt id at the highest
+of the ids the old record and its set-aside predecessor showed and the current time, so a live
+tally from before the reset normally can't match a new attempt. The time is a fallback, not a
+uniqueness guarantee: an unreadable old record gives no ids back, and a clock that moves
+backwards can reuse an earlier id, in which case the UI can keep an earlier live tally when the
+project is reopened.
 
 ### The spending ledger
 
