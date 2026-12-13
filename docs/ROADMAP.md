@@ -2127,9 +2127,10 @@ Owner: open · Status: in progress
       — claimed: justinjohn0306, branch bugfix/r2.7-macroquad-screenshot
 - [x] `--build-with rust` (the Rust game default) built a console request as a macroquad game, and a
       console request with no `--build-with` got a windowed egui app: only a Deep look at a target
-      could pick "Rust (console)" (#2920). A console request now gets the console stack of an
-      engine id's toolchain (Unity, Unreal and Godot keep theirs), and the app kind takes "console
-      program", "command line", "CLI" and "terminal app" requests as console ones
+      could pick "Rust (console)" (#2920). A console or app request now gets that stack of an engine
+      id's toolchain (Unity, Unreal and Godot keep theirs; a request naming no kind keeps the
+      game default), and the app kind takes "console program", "command line", "CLI" and "terminal
+      app" requests as console ones
       — claimed: justinjohn0306, branch bugfix/r2.7-build-with-rust-console
 
 ### R2.8 Clean room means clean room

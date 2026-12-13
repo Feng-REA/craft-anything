@@ -19,8 +19,8 @@ pub enum Place<'a> {
 
 /// A stack picked by name for `--build-with` / `build_with` (an engine id or a stack's full name).
 /// An engine id is its game default, except that a request about `target` asking for a console
-/// program gets the console stack of the same toolchain: `rust` makes it "Rust (console)" (#2920).
-/// A windowed Rust build is recorded from what it wrote, after the build.
+/// program or an app gets that stack of the same toolchain: `rust` makes them "Rust (console)" and
+/// "Rust + egui (eframe)" (#2920). A request that names no kind keeps the game default.
 pub fn build_with(name: &str, request: &str, target: &TargetRef) -> Result<&'static stacks::Stack, ToolError> {
     let stack = stacks::resolve(name).ok_or_else(|| {
         let known = stacks::catalogue().iter().map(|s| s.engine.clone().unwrap_or_else(|| s.name.clone())).collect::<Vec<_>>().join(", ");
@@ -29,9 +29,12 @@ pub fn build_with(name: &str, request: &str, target: &TargetRef) -> Result<&'sta
     if stack.name.eq_ignore_ascii_case(name.trim()) {
         return Ok(stack);
     }
+    let Some((kind, chosen)) = KindRegistry::built_in().choose(request, target, false) else { return Ok(stack) };
+    // The app kind is also the fallback for a request that names no kind, so it needs the word.
+    let says_app = kind.id() == "app" && [" app ", " apps ", " application ", " desktop "].iter().any(|w| stacks::words(request).contains(w));
+    let asked = stacks::get(chosen).filter(|s| stacks::is_console(&s.name) || says_app);
     // Unity, Unreal and Godot list no toolchain, so an empty list never matches.
-    let console = KindRegistry::built_in().choose(request, target, false).and_then(|(_, s)| stacks::get(s)).filter(|s| stacks::is_console(&s.name));
-    Ok(console.filter(|s| !stack.toolchains.is_empty() && s.toolchains == stack.toolchains).unwrap_or(stack))
+    Ok(asked.filter(|s| !stack.toolchains.is_empty() && s.toolchains == stack.toolchains).unwrap_or(stack))
 }
 
 /// The stack a project starts with. One edited in place keeps what its files are built with,
