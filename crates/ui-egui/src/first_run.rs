@@ -249,7 +249,7 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
 
 /// The builds' limits, stored as the Settings defaults (Settings → Builds has the same two rows).
 /// The spending limit counts only builds billed to an API key, so it is offered only for such a
-/// builder, or a coding agent that may use one (then checked between its turns, as the step says);
+/// builder, or a coding agent that may use one; the step explains whether its turns can be capped.
 /// for another the step says its builds aren't counted, never that a limit holds them.
 fn limits(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
@@ -299,15 +299,19 @@ fn limits(app: &mut CraftApp, ui: &mut Ui) {
                             }
                         },
                     );
-                    // A coding agent counts only when it uses a key, and is checked between its turns (R5.3).
+                    // A coding agent counts only when it uses a key (R5.3).
                     if billing == Some(craft_anything_ai::Billing::AgentSignIn) {
-                        limit_note(
-                            ui,
-                            crate::i18n::trf(
-                                "{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit.",
-                                &[("builder", &c.name)],
-                            ),
-                        );
+                        let supports_cap = craft_anything_ai::cli_agents::adapter_for(&c.model).budget_args(1.0).is_some();
+                        let keys = &[("builder", c.name.as_str())];
+                        let remote = c.ssh_host.as_deref().is_some_and(|host| !host.trim().is_empty());
+                        let note = if remote {
+                            crate::i18n::trf("The spending limit does not apply to {builder}'s builds over SSH.", keys)
+                        } else if supports_cap {
+                            crate::i18n::trf("{builder}'s builds count only when it uses an API key. With a spending limit set, each turn is given the remaining project budget.", keys)
+                        } else {
+                            crate::i18n::trf("{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit.", keys)
+                        };
+                        limit_note(ui, note);
                     }
                 }
                 Some(c) => limit_note(
@@ -584,24 +588,25 @@ mod tests {
     }
 
     /// Only builds billed to an API key count against a spending limit, so Limits offers one only
-    /// for such a builder or a coding agent that may use one (saying one of its turns may go over),
+    /// for such a builder or a coding agent that may use one, explaining how the agent is limited,
     /// says the others' builds aren't counted, and follows a builder changed after the step was visited.
     #[test]
     fn limits_offer_a_spending_limit_only_for_a_builder_billed_to_an_api_key() {
         let mut h = guide(FirstRunStep::Limits, egui::vec2(900.0, 900.0), 1.0);
-        let builder = |kind, base_url: Option<&str>| BackendConfig {
+        let builder = |kind, model: &str, base_url: Option<&str>| BackendConfig {
             name: "Fixture builder".to_owned(),
             kind,
-            model: "fixture-model".to_owned(),
+            model: model.to_owned(),
             base_url: base_url.map(str::to_owned),
             ssh_host: None,
             enabled: true,
         };
         let local = Some("http://127.0.0.1:11434/v1");
-        for (config, keyed) in [
-            (builder(BackendKind::AgentCli, None), true),
-            (builder(BackendKind::Anthropic, None), true),
-            (builder(BackendKind::OpenaiCompatible, local), false),
+        for (config, keyed, capped, warns) in [
+            (builder(BackendKind::AgentCli, "claude-code", None), true, true, false),
+            (builder(BackendKind::AgentCli, "codex", None), true, false, true),
+            (builder(BackendKind::Anthropic, "fixture-model", None), true, false, false),
+            (builder(BackendKind::OpenaiCompatible, "fixture-model", local), false, false, false),
         ] {
             let kind = config.kind;
             let app = h.state_mut();
@@ -614,8 +619,29 @@ mod tests {
             assert_eq!(offered, keyed, "{kind:?}");
             assert_eq!(not_counted, !keyed, "{kind:?}: a builder with no spending limit is told so, never shown one");
             let may_go_over = h.query_by_label_contains("one turn may go over").is_some();
-            assert_eq!(may_go_over, kind == BackendKind::AgentCli, "{kind:?}: only an agent checked between its turns says so");
+            let shows_cap = h.query_by_label_contains("each turn is given the remaining project budget").is_some();
+            assert_eq!(may_go_over, warns, "{kind:?}: only an agent checked between its turns says so");
+            assert_eq!(shows_cap, capped, "{kind:?}: only an agent that can cap its turns says so");
         }
+    }
+
+    #[test]
+    fn limits_do_not_promise_a_cap_to_an_ssh_builder() {
+        let mut h = guide(FirstRunStep::Limits, egui::vec2(900.0, 900.0), 1.0);
+        let app = h.state_mut();
+        app.detected = Some(Vec::new());
+        app.backends = vec![BackendConfig {
+            name: "Remote builder".into(),
+            kind: BackendKind::AgentCli,
+            model: "claude-code".into(),
+            base_url: None,
+            ssh_host: Some("fixture.invalid".into()),
+            enabled: true,
+        }];
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("does not apply to Remote builder's builds over SSH").is_some());
+        assert!(h.query_by_label_contains("given the remaining project budget").is_none());
+        assert!(h.query_by_label_contains("one turn may go over").is_none());
     }
 
     #[test]

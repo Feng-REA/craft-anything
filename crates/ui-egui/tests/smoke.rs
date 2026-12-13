@@ -5929,6 +5929,20 @@ fn comfy_server() -> String {
     url
 }
 
+#[test]
+fn builds_settings_distinguish_agents_that_can_cap_each_turn() {
+    let mut h = harness(|| {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.state.settings_open = true;
+        app.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Builds;
+        app
+    });
+    h.run_steps(3);
+    h.get_by_label("Spending limit for new projects");
+    h.query_by_label_contains("that accepts a budget gets what's left of the project limit for each turn").expect("Settings describes capped turns");
+    h.query_by_label_contains("Other agents are checked between turns, so a turn may go over").expect("Settings describes uncapped turns");
+}
+
 /// A number box on Builds is as tall as the buttons, drop-downs and fields beside it, and every
 /// one of them is the same width, so the column lines up.
 #[test]

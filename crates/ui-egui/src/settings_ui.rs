@@ -1597,7 +1597,7 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
     row(
         ui,
         "Spending limit for new projects",
-        "A build stops and asks once API keys were billed this much for it. Only builds billed to an API key count. A coding agent on an API key is checked between its turns, so one turn may go over; one run over SSH isn't checked. Each project keeps its own once created.",
+        "A build stops and asks once API keys were billed this much for it. Only builds billed to an API key count. An agent on an API key that accepts a budget gets what's left of the project limit for each turn. Other agents are checked between turns, so a turn may go over. Runs over SSH aren't checked. Each project keeps its own once created.",
         |ui| {
             let mut on = b.spending_limit_usd.is_some();
             if widgets::toggle(ui, &mut on, "Stop at a limit").changed() {
