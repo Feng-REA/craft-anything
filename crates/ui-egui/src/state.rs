@@ -81,6 +81,10 @@ pub struct MakeDraft {
     /// craft.json and told to the builder.
     #[serde(default)]
     pub practices: Vec<String>,
+    /// Companion ArtCraft apps ticked for the new project (ids from `companions::COMPANIONS`),
+    /// saved in its craft.json and told to the builder.
+    #[serde(default)]
+    pub companion_tools: Vec<String>,
 }
 
 impl Default for MakeDraft {
@@ -105,6 +109,7 @@ impl Default for MakeDraft {
             ai: None,
             game: false,
             practices: Vec::new(),
+            companion_tools: Vec::new(),
         }
     }
 }

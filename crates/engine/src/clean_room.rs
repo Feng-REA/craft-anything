@@ -66,6 +66,8 @@ pub const TOOLS: &[&str] = &[
     "project_questions_set",
     "project_practices_list",
     "project_practices_set",
+    "project_companions_list",
+    "project_companions_set",
     "project_approvals_set",
     "project_builder_set",
     "project_build_finish",

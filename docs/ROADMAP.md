@@ -1337,6 +1337,14 @@ Owner: open · Status: in progress
       `project_practices_set` / listed with `project_practices_list`
       — claimed: alexanderpino, branch feature/r5.8-build-practices
 
+### R5.9 Companion-tools checklist on Make
+Owner: open · Status: in progress
+- [ ] Ticked ArtCraft companion apps ("Tools to use": PhotoCraft, VectorCraft, SoundCraft…) on the
+      Make screen, each shown greyed out with where to get it when its app isn't installed —
+      saved in the project's `craft.json` and told to the builder in its brief; set headless with
+      `project_companions_set` / listed with `project_companions_list` (depends on R5.8)
+      — claimed: alexanderpino, branch feature/r5.9-companion-tools
+
 ---
 
 ## M1 Extensibility

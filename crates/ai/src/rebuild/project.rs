@@ -58,6 +58,9 @@ pub struct NewProjectFields<'a> {
     /// Build practices the person ticked (ids from `practices::PRACTICES`); told to the builder in
     /// its brief. Empty: none.
     pub practices: Vec<String>,
+    /// Companion ArtCraft apps the person lets the builder use (ids from
+    /// `companions::COMPANIONS`); told to the builder in its brief. Empty: none.
+    pub companion_tools: Vec<String>,
 }
 
 impl NewProjectFields<'_> {
@@ -70,6 +73,7 @@ impl NewProjectFields<'_> {
         m.generate_assets = self.generate_assets;
         m.builder = self.builder.map(str::to_string);
         m.practices = self.practices.clone();
+        m.companion_tools = self.companion_tools.clone();
         // Its first build names the limits it will use first (R5.3).
         m.limits_to_tell = Some(craft_anything_engine::workspace::LimitsToTell::New);
     }
@@ -105,6 +109,7 @@ pub fn new_project(
         generate_assets,
         builder,
         practices: Vec::new(),
+        companion_tools: Vec::new(),
     };
     let fill = |m: &mut Manifest| fields.fill(m);
     Ok(match place {

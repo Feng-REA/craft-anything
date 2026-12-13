@@ -155,6 +155,7 @@ pub fn hero(app: &mut CraftApp, ui: &mut Ui, w: f32) {
             suggestions(app, ui);
         }
         practices_picker(app, ui);
+        companions_picker(app, ui);
         engine_choices(app, ui);
         ui.add_space(theme::space::LG);
         ui.horizontal(|ui| {
@@ -222,6 +223,7 @@ fn mine(app: &mut CraftApp, ui: &mut Ui, w: f32) {
         ui.add_space(theme::space::MD);
         let submit = request_box(app, ui, "For example: add a dark mode", Some("Attach pictures (or drop or paste them here)"));
         practices_picker(app, ui);
+        companions_picker(app, ui);
         engine_choices(app, ui);
         ui.add_space(theme::space::LG);
         ui.horizontal(|ui| {
@@ -330,6 +332,64 @@ fn practices_picker(app: &mut CraftApp, ui: &mut Ui) {
                             app.state.make.practices.push(p.id.to_string());
                         } else {
                             app.state.make.practices.retain(|id| id != p.id);
+                        }
+                    }
+                }
+            });
+        });
+}
+
+/// The companion-tools checklist ("Tools to use"): ticked ArtCraft apps are saved with the
+/// project and told to the builder. Apps that aren't installed are greyed out and say where to
+/// get them; the install check probes PATH and is cached for a short while, not every frame.
+fn companions_picker(app: &mut CraftApp, ui: &mut Ui) {
+    use craft_anything_engine::companions;
+    let t = Tokens::get(ui.ctx());
+    let cache_id = egui::Id::unique("make-companions-installed");
+    ui.add_space(theme::space::MD);
+    egui::CollapsingHeader::new(RichText::new(tr("Tools to use (optional)")).font(theme::semibold(theme::BODY)))
+        .id_salt("make-companions")
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(tr(
+                        "Tick the ArtCraft apps the builder may call on. Ones that aren't installed are greyed out — get them with the ArtCraft Launcher and they light up.",
+                    ))
+                    .size(theme::SMALL)
+                    .color(t.text_dim),
+                );
+                if widgets::link_sized(ui, &tr("Recheck"), theme::SMALL).clicked() {
+                    ui.ctx().data_mut(|d| d.remove::<(f64, Vec<bool>)>(cache_id));
+                }
+            });
+            ui.add_space(theme::space::SM);
+            // Probed on PATH and cached in the context for 30 s, so an open panel doesn't rescan
+            // PATH every frame ("Recheck" above clears the cache).
+            let now = ui.ctx().input(|i| i.time);
+            let states: Vec<bool> = ui.ctx().data_mut(|d| match d.get_temp::<(f64, Vec<bool>)>(cache_id) {
+                Some((at, v)) if now - at < 30.0 => v,
+                _ => {
+                    let v: Vec<bool> = companions::COMPANIONS.iter().map(companions::is_installed).collect();
+                    d.insert_temp(cache_id, (now, v.clone()));
+                    v
+                }
+            });
+            // Flowed, not fixed columns, like the practices above: no dead space on the right.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(theme::space::LG, theme::space::SM);
+                for (c, installed) in companions::COMPANIONS.iter().zip(&states) {
+                    let mut on = app.state.make.companion_tools.iter().any(|id| id == c.id);
+                    let r = widgets::toggle_with(ui, &mut on, c.name, *installed);
+                    let r = if *installed {
+                        r.on_hover_text(tr(c.blurb))
+                    } else {
+                        r.on_disabled_hover_text(format!("{}: {}", tr("Not installed"), c.get))
+                    };
+                    if r.changed() {
+                        if on {
+                            app.state.make.companion_tools.push(c.id.to_string());
+                        } else {
+                            app.state.make.companion_tools.retain(|id| id != c.id);
                         }
                     }
                 }

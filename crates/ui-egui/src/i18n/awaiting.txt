@@ -218,3 +218,8 @@ How should the code be built? (optional)
 Tick any that fit — the builder follows them. Some don't fit every kind of thing (SOLID is for apps, not games).
 List build practices
 Set a project's build practices
+Tools to use (optional)
+Tick the ArtCraft apps the builder may call on. Ones that aren't installed are greyed out — get them with the ArtCraft Launcher and they light up.
+Recheck
+List companion tools
+Set a project's companion tools

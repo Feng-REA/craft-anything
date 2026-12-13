@@ -98,7 +98,7 @@ pub const GHIDRA_STOPPED: &str = "ghidra-stopped";
 pub const GHIDRA_STOP_LOCK: &str = "ghidra-stop.lock";
 
 /// The current `craft.json` format version. Bumping it means appending a step to [`MANIFEST_STEPS`].
-pub const MANIFEST_VERSION: u32 = 11;
+pub const MANIFEST_VERSION: u32 = 12;
 
 /// The steps that bring an older `craft.json` forward; step `i` goes from version `i` to `i + 1`.
 const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
@@ -113,6 +113,7 @@ const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
     manifest_v8_to_v9,
     manifest_v9_to_v10,
     manifest_v10_to_v11,
+    manifest_v11_to_v12,
 ];
 const _: () = assert!(MANIFEST_STEPS.len() == MANIFEST_VERSION as usize, "one step per craft.json version");
 
@@ -206,6 +207,17 @@ fn manifest_v10_to_v11(doc: &mut Value) -> Result<(), String> {
     let obj = doc.as_object_mut().ok_or("the manifest isn't a JSON object")?;
     if !obj.contains_key("practices") {
         obj.insert("practices".into(), Value::Array(Vec::new()));
+    }
+    Ok(())
+}
+
+/// Version 12 adds the companion apps the person lets the builder use (`companion_tools`). A
+/// project from before it has none, so the step fills an empty list; a value an early build of
+/// this change already wrote is kept.
+fn manifest_v11_to_v12(doc: &mut Value) -> Result<(), String> {
+    let obj = doc.as_object_mut().ok_or("the manifest isn't a JSON object")?;
+    if !obj.contains_key("companion_tools") {
+        obj.insert("companion_tools".into(), Value::Array(Vec::new()));
     }
     Ok(())
 }
@@ -605,6 +617,11 @@ pub struct Manifest {
     /// refused by the tool that sets them, so a damaged file's ids are simply ignored on read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub practices: Vec<String>,
+    /// Companion ArtCraft apps the person lets the builder use (ids from
+    /// [`crate::companions::COMPANIONS`]); the builder is told them in its brief. Unknown ids are
+    /// refused by the tool that sets them, so a damaged file's ids are simply ignored on read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companion_tools: Vec<String>,
     /// The builder has read the original's code (a decompiled function) in this project, in any run.
     /// Deep mode reminds a builder that hasn't; kept here because every request starts a new run, so
     /// a run-only flag repeated the reminder after each request. An older build drops it when it
@@ -659,6 +676,7 @@ impl Manifest {
             not_working_checks: 0,
             decompiled: false,
             practices: Vec::new(),
+            companion_tools: Vec::new(),
         }
     }
 
@@ -695,6 +713,7 @@ impl Manifest {
         self.name.clone_from(&other.name);
         self.website_language.clone_from(&other.website_language);
         self.practices.clone_from(&other.practices);
+        self.companion_tools.clone_from(&other.companion_tools);
     }
 }
 
@@ -3186,6 +3205,16 @@ mod tests {
         let ws = Workspace::open(dir.path()).unwrap();
         assert!(ws.manifest.practices.is_empty());
         assert_eq!(ws.manifest.command_limit_minutes, Some(30), "its other fields intact");
+    }
+
+    /// R5.9: a project from before version 12 opens with no companion tools allowed.
+    #[test]
+    fn a_version_11_project_opens_with_no_companion_tools() {
+        let mut old: Value = serde_json::from_slice(MANIFEST_V0.as_bytes()).unwrap();
+        old["version"] = 11.into();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(Workspace::open(dir.path()).unwrap().manifest.companion_tools.is_empty());
     }
 
     /// R5.3: a project from before version 10 opens owing the card that says its limits changed,

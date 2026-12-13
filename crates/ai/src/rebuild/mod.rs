@@ -920,7 +920,7 @@ impl Worker {
         questions.extend(extra);
         let context = just_asked(&questions);
         let texts: Vec<String> = notes.into_iter().map(|n| n.text).collect();
-        Ok(Some((context + &added_prompt(&texts) + &pictures_reminder(ws, sees_pictures) + &practices_reminder(&ws.manifest), questions)))
+        Ok(Some((context + &added_prompt(&texts) + &pictures_reminder(ws, sees_pictures) + &standing_reminder(&ws.manifest), questions)))
     }
 
     /// Decides an ACP builder's permission requests with the same policy Claude Code's approval
@@ -1160,7 +1160,7 @@ impl Worker {
         let now = || {
             kind.follow_up_sections(&cx).iter().map(|s| format!("\n\n{s}")).collect::<String>()
                 + &pictures_reminder(ws, sees_pictures)
-                + &practices_reminder(&ws.manifest)
+                + &standing_reminder(&ws.manifest)
         };
         let mut prompt = match &opts.message {
             // An agent with a saved session gets the follow-up; one without (an API loop) starts
@@ -1911,7 +1911,7 @@ impl Worker {
                         "The builder's earlier conversation isn't on this computer, or has grown too long to continue. Starting a new one from what the project already has…",
                     )
                     .map_err(|e| self.give_back_taken(ws, e))?;
-                    prompt = f + &taken_prompt(&self.taken_in_turn) + &practices_reminder(&ws.manifest);
+                    prompt = f + &taken_prompt(&self.taken_in_turn) + &standing_reminder(&ws.manifest);
                     self.refresh_agent_cap(ws)?;
                     retry = false;
                 }

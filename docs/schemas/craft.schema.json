@@ -104,6 +104,13 @@
       "format": "uint32",
       "minimum": 0
     },
+    "companion_tools": {
+      "description": "Companion ArtCraft apps the person lets the builder use (ids from\n[`crate::companions::COMPANIONS`]); the builder is told them in its brief. Unknown ids are\nrefused by the tool that sets them, so a damaged file's ids are simply ignored on read.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "created_ms": {
       "type": "integer",
       "format": "uint64",

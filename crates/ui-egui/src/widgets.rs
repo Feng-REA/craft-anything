@@ -86,29 +86,44 @@ pub fn field<'t>(ui: &Ui, text: &'t mut dyn egui::TextBuffer, hint: &str) -> egu
 
 /// A switch with a label, in place of a checkbox. Flips `on` when clicked.
 pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    toggle_with(ui, on, label, true)
+}
+
+/// [`toggle`], but drawn greyed out and not clickable when `enabled` is false (an option that
+/// isn't available right now); hover then explains why via `.on_disabled_hover_text` on the
+/// returned response.
+pub fn toggle_with(ui: &mut Ui, on: &mut bool, label: &str, enabled: bool) -> Response {
     let t = Tokens::get(ui.ctx());
+    let text = if enabled { t.text } else { t.text_dim };
     // The label wraps to the room left, so a long one can't push a narrow panel wider.
     let wrap = (ui.available_width() - 42.0).max(80.0);
-    let g = (!label.is_empty()).then(|| ui.painter().layout(tr(label), egui::FontId::proportional(theme::SMALL), t.text, wrap));
+    let g = (!label.is_empty()).then(|| ui.painter().layout(tr(label), egui::FontId::proportional(theme::SMALL), text, wrap));
     let w = 32.0 + g.as_ref().map_or(0.0, |g| g.size().x + 10.0);
     let h = g.as_ref().map_or(ControlSize::Small.height(), |g| g.size().y.max(ControlSize::Small.height()));
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-    if resp.clicked() {
+    if enabled && resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
     let how = ui.ctx().animate_bool_with_time(resp.id, *on, 0.12);
     let sw = egui::Rect::from_min_size(egui::pos2(rect.left(), rect.top() + 3.0), Vec2::new(32.0, 18.0));
-    ui.painter().rect(sw, 9.0, theme::mix(t.field, t.accent, how), Stroke::new(1.0, theme::mix(t.field_border, t.accent, how)), egui::StrokeKind::Inside);
-    let knob = egui::pos2(egui::lerp(sw.left() + 9.0..=sw.right() - 9.0, how), sw.center().y);
-    ui.painter().circle_filled(knob, 6.0, theme::mix(t.text_dim, t.on_accent, how));
+    let (track, border, knob_col) = if enabled {
+        (theme::mix(t.field, t.accent, how), theme::mix(t.field_border, t.accent, how), theme::mix(t.text_dim, t.on_accent, how))
+    } else {
+        (t.field, t.field_border, t.text_faint)
+    };
+    ui.painter().rect(sw, 9.0, track, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    let knob_pos = egui::pos2(egui::lerp(sw.left() + 9.0..=sw.right() - 9.0, how), sw.center().y);
+    ui.painter().circle_filled(knob_pos, 6.0, knob_col);
     if let Some(g) = g {
-        ui.painter().galley(egui::pos2(sw.right() + 10.0, rect.center().y - g.size().y / 2.0), g, t.text);
+        ui.painter().galley(egui::pos2(sw.right() + 10.0, rect.center().y - g.size().y / 2.0), g, text);
     }
-    focus_ring(ui, &resp, sw);
+    if enabled {
+        focus_ring(ui, &resp, sw);
+    }
     let state = *on;
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, state, tr(label)));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, state, tr(label)));
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
 
 /// Every dropdown field: egui's combo box with our arrow, and a list whose rows are

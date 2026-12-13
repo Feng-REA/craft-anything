@@ -272,6 +272,7 @@ fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: S
             not_working_checks: 0,
             decompiled: false,
             practices: Vec::new(),
+            companion_tools: Vec::new(),
             website_language: None,
         },
     }

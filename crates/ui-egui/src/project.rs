@@ -165,15 +165,19 @@ impl CraftApp {
                 generate_assets: generate,
                 builder: draft.ai.as_deref(),
                 practices: draft.practices.clone(),
+                companion_tools: draft.companion_tools.clone(),
             };
             let fill = |m: &mut craft_anything_engine::workspace::Manifest| fields.fill(m);
             let created = match &draft.folder {
                 // An attached project keeps the fields the person set there, but the practices
-                // ticked on Make now apply to it too.
+                // and companion tools ticked on Make now apply to it too.
                 Some(folder) if attached => {
                     let mut ws = Workspace::open(folder).map_err(|e| e.for_people())?;
                     if !fields.practices.is_empty() {
                         ws.set_person(|m| m.practices = fields.practices.clone()).map_err(|e| e.for_people())?;
+                    }
+                    if !fields.companion_tools.is_empty() {
+                        ws.set_person(|m| m.companion_tools = fields.companion_tools.clone()).map_err(|e| e.for_people())?;
                     }
                     Ok(ws)
                 }
