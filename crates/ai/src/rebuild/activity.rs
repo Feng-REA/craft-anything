@@ -193,8 +193,10 @@ impl Activity {
         if let RunEvent::Agent(AgentEvent::TextDelta { text }) = e {
             state.said.push_str(text);
             take_full_lines(&mut state.said, &mut new);
-        } else if !matches!(e, RunEvent::Agent(AgentEvent::Output { .. } | AgentEvent::Raw { .. })) {
-            // Anything else ends what it was saying.
+        } else if !matches!(e, RunEvent::Agent(AgentEvent::Output { .. } | AgentEvent::Raw { .. } | AgentEvent::ModelInUse { .. } | AgentEvent::PlanUse { .. }))
+        {
+            // Anything else ends what it was saying. News of the model and the plan comes in at any
+            // moment, and a secret cut in two there would not be recognised.
             let rest = std::mem::take(&mut state.said);
             let rest = rest.trim();
             if !rest.is_empty() {
@@ -569,6 +571,16 @@ mod tests {
         }));
         assert!(a.now().current.is_none());
         assert!(!a.lines_in(0..9).iter().any(|l| l.text.contains('$') || l.text.contains("9.0")), "no cost it can't attribute");
+    }
+
+    #[test]
+    fn news_of_the_plan_never_cuts_what_the_builder_is_saying() {
+        let a = Activity::new(Vec::new());
+        a.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "Looking ".into() }));
+        a.record(&RunEvent::Agent(AgentEvent::PlanUse { limits: Vec::new(), complete: false }));
+        a.record(&RunEvent::Agent(AgentEvent::ModelInUse { model: "claude-opus-5".into() }));
+        a.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "at it.\n".into() }));
+        assert!(a.lines_in(0..9).iter().any(|l| l.text == "Looking at it."), "{:?}", a.lines_in(0..9));
     }
 
     #[test]

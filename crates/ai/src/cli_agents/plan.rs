@@ -193,10 +193,11 @@ pub(super) fn ask(adapter: &dyn AgentAdapter, program: &str, finished: &Arc<Atom
 
 /// The plan's use as Claude Code on this computer reports it now, outside any turn. `None`: it
 /// isn't installed, is too old to say, or has no plan.
-pub fn now() -> Option<Vec<PlanLimit>> {
-    let program = super::find_program("claude")?;
-    let program = program.to_str()?;
-    let adapter = super::adapters::AgentAdapters::built_in().for_agent("claude-code");
+pub fn now(config: &crate::BackendConfig, options: &crate::BackendOptions) -> Option<Vec<PlanLimit>> {
+    let program = super::program_of(config, options).ok()?;
+    let program = program.as_str();
+    // In the AI's own folder, so the answer is about its account.
+    let adapter = super::adapters::AgentAdapters::built_in().for_backend("claude-code", options);
     let version = adapter.process(program).args(["--version"]).timeout(ANSWER_WITHIN).stdout_cap(4096).run().ok()?;
     if !reports(&serde_json::json!({"claude_code_version": version.stdout_text().trim()})) {
         return None;

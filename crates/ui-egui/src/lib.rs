@@ -529,6 +529,9 @@ pub enum RendererSetAside {
     NotRecorded,
 }
 
+/// A Claude Code account on this computer: the folder and the program its AI is set up with.
+pub type Account = (Option<String>, Option<String>);
+
 pub struct CraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates: updates::Updates,
@@ -638,9 +641,15 @@ pub struct CraftApp {
     pub now_using: std::collections::HashMap<PathBuf, usage::NowUsing>,
     /// The same for the chat.
     pub chat_using: usage::NowUsing,
-    /// The plan's limits as last heard from anywhere: they belong to the account, not to one box.
-    pub plan: usage::NowUsing,
-    plan_at_start: Option<std::sync::mpsc::Receiver<Vec<craft_anything_ai::PlanLimit>>>,
+    /// Each account's plan limits, as last reported.
+    pub plans: std::collections::BTreeMap<Account, usage::NowUsing>,
+    plan_at_start: Option<std::sync::mpsc::Receiver<(Account, Vec<craft_anything_ai::PlanLimit>)>>,
+    /// Set until the AIs are known, and so whose plans to read.
+    plan_wanted: Option<egui::Context>,
+    /// The AI each project's build was started with.
+    run_ai: std::collections::BTreeMap<PathBuf, String>,
+    /// Effort choices still being saved, by job, with their AI.
+    effort_saves: std::collections::BTreeMap<u64, String>,
     /// The project shown on the Project screen.
     pub workspace: Option<craft_anything_engine::workspace::Workspace>,
     /// Conversation reads and answer writes never wait for the filesystem while drawing.
@@ -739,11 +748,10 @@ pub struct CraftApp {
     pub pausing: std::collections::HashSet<PathBuf>,
     /// A build asked something since the last frame: the taskbar flashes if the window is behind.
     attention: bool,
-    /// Work ended or a question came in: what to tell the person, if they're elsewhere.
-    notice: Option<String>,
+    /// What to say in a system notification, one line each, at the next tick.
+    notices: Vec<String>,
     /// Show that as a system notification too. The desktop app turns it on; tests don't.
     pub system_notices: bool,
-    chat_was_busy: bool,
     /// Jobs whose result goes into the conversation (a first look, an answer without an AI):
     /// what the Ask screen waits on and its Stop cancels.
     chat_jobs: Vec<u64>,
@@ -844,8 +852,11 @@ impl CraftApp {
             last_run: Default::default(),
             now_using: Default::default(),
             chat_using: Default::default(),
-            plan: Default::default(),
+            plans: Default::default(),
             plan_at_start: None,
+            plan_wanted: None,
+            run_ai: Default::default(),
+            effort_saves: Default::default(),
             workspace: None,
             conversation_jobs: Default::default(),
             projects: Vec::new(),
@@ -888,9 +899,8 @@ impl CraftApp {
             pending_consent: Default::default(),
             next_consent: 1,
             attention: false,
-            notice: None,
+            notices: Vec::new(),
             system_notices: false,
-            chat_was_busy: false,
             view_dirty: true,
             last_view: None,
             applied_theme: None,
@@ -1915,37 +1925,57 @@ impl CraftApp {
         self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() || self.runs.any_busy()
     }
 
-    /// Ask Claude Code how much of the plan is used, so it shows before the first message. No
-    /// message goes to a model. The desktop app calls this once; tests don't.
+    /// Read the plan's limits once the AIs are known, so they show before the first turn.
     pub fn read_plan_at_start(&mut self, ctx: &egui::Context) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let ctx = ctx.clone();
-        let started = std::thread::Builder::new().name("plan-at-start".into()).spawn(move || {
-            if let Some(limits) = craft_anything_ai::cli_agents::plan::now()
-                && tx.send(limits).is_ok()
-            {
-                ctx.request_repaint();
-            }
-        });
-        self.plan_at_start = started.ok().map(|_| rx);
+        self.plan_wanted = Some(ctx.clone());
     }
 
+    /// Ask each account a local Claude Code AI is signed in to, then take the answers in.
     fn poll_plan_at_start(&mut self) {
-        if let Some(limits) = self.plan_at_start.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            // Anything an agent has said meanwhile is newer.
-            if self.plan.limits.is_empty() {
-                self.plan.limits = limits;
+        if !self.backends.is_empty()
+            && let Some(ctx) = self.plan_wanted.take()
+        {
+            let mut accounts = std::collections::BTreeMap::new();
+            for b in &self.backends {
+                if let Some(account) = self.account_of(Some(&b.name)) {
+                    accounts.entry(account).or_insert_with(|| (b.clone(), self.backend_options.get(&b.name).cloned().unwrap_or_default()));
+                }
             }
-            self.plan_at_start = None;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let started = std::thread::Builder::new().name("plan-at-start".into()).spawn(move || {
+                for (account, (config, options)) in accounts {
+                    if let Some(limits) = craft_anything_ai::cli_agents::plan::now(&config, &options)
+                        && tx.send((account, limits)).is_ok()
+                    {
+                        ctx.request_repaint();
+                    }
+                }
+            });
+            self.plan_at_start = started.ok().map(|_| rx);
+        }
+        while let Some((account, limits)) = self.plan_at_start.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            let plan = self.plans.entry(account).or_default();
+            // Anything an agent has said meanwhile is newer.
+            if plan.limits.is_empty() {
+                plan.limits = limits;
+            }
         }
     }
 
-    /// The plan's limits to show beside a prompt box answered by the AI called `ai`: known ones
-    /// when that AI is Claude Code on this computer, else none.
+    /// Whose plan the AI called `ai` runs on; `None` when it isn't Claude Code on this computer.
+    fn account_of(&self, ai: Option<&str>) -> Option<Account> {
+        let b = self.backends.iter().find(|b| Some(b.name.as_str()) == ai)?;
+        if !builders::is_claude_code(b) || b.ssh_host.as_deref().is_some_and(|h| !h.is_empty()) {
+            return None;
+        }
+        let o = self.backend_options.get(&b.name);
+        Some((o.and_then(|o| o.config_dir.clone()), o.and_then(|o| o.command.clone())))
+    }
+
+    /// The plan limits to show beside the AI called `ai`: its own account's, or none.
     pub(crate) fn plan_for(&self, ai: Option<&str>) -> usage::NowUsing {
-        let on_plan =
-            self.backends.iter().any(|b| Some(b.name.as_str()) == ai && builders::is_claude_code(b) && b.ssh_host.as_deref().is_none_or(str::is_empty));
-        usage::NowUsing { model: None, limits: if on_plan { self.plan.limits.clone() } else { Vec::new() } }
+        let limits = self.account_of(ai).and_then(|a| self.plans.get(&a)).map(|p| p.limits.clone()).unwrap_or_default();
+        usage::NowUsing { model: None, limits }
     }
 
     fn poll_conversation(&mut self) {
@@ -1958,7 +1988,9 @@ impl CraftApp {
         for e in events {
             chat::apply_event(&mut self.state.chat, e.clone());
             self.chat_using.observe(&e);
-            self.plan.observe(&e);
+            if let Some(account) = self.account_of(self.state.backend.as_deref()) {
+                self.plans.entry(account).or_default().observe(&e);
+            }
             match e {
                 // A chat answer's tool may have saved or forgotten a sign-in, and no job ends for it.
                 AgentEvent::ToolFinished { .. } => {
@@ -1967,6 +1999,8 @@ impl CraftApp {
                 }
                 AgentEvent::TurnDone { backend, input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate } => {
                     self.view_dirty = true;
+                    // Here, not from "busy" between two frames: a short answer can begin and end in one.
+                    self.notices.push(i18n::tr("The answer is ready."));
                     self.session_usage.tokens_incomplete |= tokens_unknown;
                     self.session_usage.add_turn(input_tokens, output_tokens, cost_usd, cost_is_estimate);
                     let cost = cost_usd.map(|c| format!(", ${c:.4}")).unwrap_or_default();
@@ -2097,6 +2131,7 @@ impl CraftApp {
     fn handle_done(&mut self, done: jobs::Finished<Done>) {
         let job = done.job;
         let checked_agent = self.agent_connection_jobs.remove(&job);
+        self.effort_saves.remove(&job);
         let model_save = self.model_save_jobs.iter().find_map(|(name, id)| (*id == job).then(|| name.clone()));
         if let Some(name) = &model_save {
             self.model_save_jobs.remove(name);
@@ -2575,17 +2610,14 @@ impl CraftApp {
         }
         self.read_facts(ctx);
         self.flush_settings(ctx);
-        let chat_busy = self.conversation.as_ref().is_some_and(|c| c.is_busy());
-        if std::mem::replace(&mut self.chat_was_busy, chat_busy) && !chat_busy {
-            self.notice = Some(i18n::tr("The answer is ready."));
-        }
         // Work ended or a question came while the window is behind others: flash it in the taskbar,
         // and say what happened.
-        let (asked, notice) = (std::mem::take(&mut self.attention), self.notice.take());
-        if (asked || notice.is_some()) && !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+        let (asked, mut notices) = (std::mem::take(&mut self.attention), std::mem::take(&mut self.notices));
+        if (asked || !notices.is_empty()) && !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
-            if let Some(words) = notice.filter(|_| self.system_notices) {
-                craft_anything_platform::notify::show(words);
+            notices.dedup();
+            if self.system_notices && !notices.is_empty() {
+                craft_anything_platform::notify::show(notices.join("\n"));
             }
         }
         self.refresh_view();

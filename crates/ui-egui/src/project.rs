@@ -249,6 +249,10 @@ impl CraftApp {
             self.last_run.remove(&ws.root);
             // Another builder may answer this time: its own first words say which model it is.
             self.now_using.remove(&ws.root);
+            // Whose plan the build's news is about.
+            if let Some(ai) = self.resolve_builder(opts.backend.as_deref().or(ws.manifest.builder.as_deref())) {
+                self.run_ai.insert(ws.root.clone(), ai);
+            }
         }
         self.runs.start(&self.hub, ws, opts)
     }
@@ -605,11 +609,13 @@ impl CraftApp {
             if matches!(e, RunEvent::Ask(_)) {
                 self.asking.insert(root.clone());
                 self.attention = true;
-                self.notice = Some(trf("{name}: the builder has a question for you.", &[("name", &folder_name(root))]));
+                self.notices.push(trf("{name}: the builder has a question for you.", &[("name", &folder_name(root))]));
             }
             if let RunEvent::Agent(said @ (AgentEvent::ModelInUse { .. } | AgentEvent::PlanUse { .. })) = e {
                 self.now_using.entry(root.clone()).or_default().observe(said);
-                self.plan.observe(said);
+                if let Some(account) = self.account_of(self.run_ai.get(root).map(String::as_str)) {
+                    self.plans.entry(account).or_default().observe(said);
+                }
             }
             let clock = self.usage.entry(root.clone()).or_default();
             match e {
@@ -617,7 +623,7 @@ impl CraftApp {
                     // Not one the person paused: they're here.
                     if !paused {
                         let name = folder_name(root);
-                        self.notice = Some(if *ok {
+                        self.notices.push(if *ok {
                             trf("{name}: the work is done.", &[("name", &name)])
                         } else {
                             trf("{name}: the build stopped and needs you.", &[("name", &name)])
@@ -1237,11 +1243,12 @@ fn minutes_words(minutes: u64) -> String {
 /// to it is being saved (`saving`) it can't be opened, so the last choice is the one saved.
 fn limit_choice(ui: &mut Ui, label: &str, id: &str, selected: String, saving: bool, add: impl FnOnce(&mut Ui)) {
     let t = Tokens::get(ui.ctx());
-    // Under its label, not beside it: beside, a long choice is wider than the side panel, which
-    // then slides under the feed.
+    // Under its label and cut to the panel: a longer choice (another language's) would widen the
+    // panel, which then slides under the feed (#2943).
     ui.vertical(|ui| {
         let name = ui.label(RichText::new(tr(label)).color(t.text));
-        let r = ui.add_enabled_ui(!saving, |ui| widgets::dropdown(id).selected_text(selected).show_ui(ui, add).response).inner;
+        let width = ui.available_width();
+        let r = ui.add_enabled_ui(!saving, |ui| widgets::combo(ui, widgets::dropdown(id), width, selected, add).response).inner;
         r.labelled_by(name.id).on_disabled_hover_text(tr("Saving the last change…"));
     });
 }
@@ -2593,7 +2600,8 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
         if out.stop {
             app.pause();
         }
-        if out.send {
+        // Held in the box while a model just picked is saved, so the message gets that one.
+        if out.send && !app.saving_ai(builder.as_deref()) {
             // /approvals changes a choice and sends nothing.
             match crate::approvals::command_in(&app.state.project_input) {
                 Some(Ok((kind, choice))) => {
@@ -3047,6 +3055,11 @@ mod tests {
                     widgets::card(&t).inner_margin(theme::pad::ROW).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         limits_card(app, ui, &ws);
+                    });
+                    // An action longer than the panel, as some languages make them.
+                    widgets::card(&t).inner_margin(theme::pad::TIGHT).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        widgets::action_row(ui, "paperclip", "Aggiungi tutte le immagini dell'originale che hai", false);
                     });
                     assert!(ui.min_rect().width() <= width + 0.5, "{} wider than {width}", ui.min_rect().width());
                 } else {

@@ -181,7 +181,7 @@ const ACTIONS: &[Action] = &[
 /// `CraftApp` methods that aren't person-facing actions: callbacks, polling, drawing, helpers.
 #[rustfmt::skip]
 const PLUMBING: &[(&str, &str)] = &[
-    ("read_plan_at_start", "reads the plan's limits when the desktop app opens, to show them"),
+    ("read_plan_at_start", "asks for the plan's limits when the desktop app opens, to show them"),
     ("poll_plan_at_start", "takes that answer in"),
     ("approval_set", "shows the project_approvals_set result for set_approval"),
     ("load_asked", "loads kept questions for open_workspace and ask_about_build"),

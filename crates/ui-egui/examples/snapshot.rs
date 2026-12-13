@@ -267,7 +267,7 @@ fn main() {
                     |kind: &str, used_percent, left| craft_anything_ai::PlanLimit { kind: kind.into(), scope: None, used_percent, resets_at: Some(now + left) };
                 let limits = vec![limit("session", 84.0, 7_800), limit("weekly_all", 31.0, 4 * 86_400)];
                 a.now_using.insert(root, craft_anything_ui_egui::usage::NowUsing { model: Some("claude-opus-5-5".into()), limits: Vec::new() });
-                a.plan.limits = limits;
+                a.plans.entry(Default::default()).or_default().limits = limits;
                 a.backends = vec![craft_anything_ai::BackendConfig {
                     name: "Claude Code".into(),
                     kind: craft_anything_ai::BackendKind::AgentCli,

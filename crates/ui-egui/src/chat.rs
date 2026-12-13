@@ -383,7 +383,7 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, dense: bool) {
         }
         // One answer at a time; a turned-off choice keeps the question for after recovery too.
         // Enter can request a send even when the prompt box's Send button is hidden.
-        if out.send && !answering && !disabled {
+        if out.send && !answering && !disabled && !app.saving_ai(app.state.backend.as_deref()) {
             let text = std::mem::take(&mut app.state.input);
             app.send(&text, !dense);
         }

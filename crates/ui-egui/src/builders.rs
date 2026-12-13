@@ -96,6 +96,8 @@ pub(crate) struct ModelBar {
     effort: Option<craft_anything_ai::Effort>,
     reported: Option<String>,
     applies: String,
+    /// The last choice is still being saved: no other until it's in, so they can't swap places.
+    saving: bool,
     model_chosen: Option<&'static str>,
     effort_chosen: Option<craft_anything_ai::Effort>,
 }
@@ -117,25 +119,33 @@ impl ModelBar {
         if ui.available_size_before_wrap().x < 240.0 {
             ui.end_row();
         }
-        let response = widgets::dropdown(("composer-model", &b.name)).selected_text(shown(&self.picked)).show_ui(ui, |ui| {
-            for m in std::iter::once(own).chain(craft_anything_ai::anthropic::MODELS.iter().copied()) {
-                if widgets::menu_item(ui, m == self.picked, shown(m)).clicked() && m != self.picked {
-                    self.model_chosen = Some(m);
-                }
-            }
-        });
+        let response = ui
+            .add_enabled_ui(!self.saving, |ui| {
+                widgets::dropdown(("composer-model", &b.name)).selected_text(shown(&self.picked)).show_ui(ui, |ui| {
+                    for m in std::iter::once(own).chain(craft_anything_ai::anthropic::MODELS.iter().copied()) {
+                        if widgets::menu_item(ui, m == self.picked, shown(m)).clicked() && m != self.picked {
+                            self.model_chosen = Some(m);
+                        }
+                    }
+                })
+            })
+            .inner;
         widgets::named(response.response, "Model").on_hover_text(&self.applies);
         let level = self.effort.map_or_else(String::new, |e| e.title().to_string());
         if ui.available_size_before_wrap().x < 120.0 {
             ui.end_row();
         }
-        let response = widgets::dropdown(("composer-effort", &b.name)).selected_text(level).show_ui(ui, |ui| {
-            for &e in craft_anything_ai::effort_levels(b) {
-                if widgets::menu_item(ui, self.effort == Some(e), e.title()).clicked() && self.effort != Some(e) {
-                    self.effort_chosen = Some(e);
-                }
-            }
-        });
+        let response = ui
+            .add_enabled_ui(!self.saving, |ui| {
+                widgets::dropdown(("composer-effort", &b.name)).selected_text(level).show_ui(ui, |ui| {
+                    for &e in craft_anything_ai::effort_levels(b) {
+                        if widgets::menu_item(ui, self.effort == Some(e), e.title()).clicked() && self.effort != Some(e) {
+                            self.effort_chosen = Some(e);
+                        }
+                    }
+                })
+            })
+            .inner;
         widgets::named(response.response, "Effort").on_hover_text(&self.applies);
     }
 }
@@ -361,10 +371,12 @@ impl CraftApp {
     /// How hard an AI thinks from now on (`None`: its usual level).
     pub fn set_effort(&mut self, name: &str, effort: Option<craft_anything_ai::Effort>) {
         let (hub, name) = (self.hub.clone(), name.to_string());
-        self.jobs.spawn(tr("Change how hard an AI thinks"), false, move |_| {
+        let backend = name.clone();
+        let job = self.jobs.spawn(tr("Change how hard an AI thinks"), false, move |_| {
             hub.set_effort(&name, effort).map_err(|e| e.message)?;
             Ok(crate::backends(&hub))
         });
+        self.effort_saves.insert(job, backend);
     }
 
     /// The model controls for a prompt box answered by the AI called `ai`. `reported` is the model
@@ -374,16 +386,21 @@ impl CraftApp {
         let options = claude.as_ref().and_then(|b| self.backend_options.get(&b.name));
         let picked = options.and_then(|o| o.cli_model.clone()).unwrap_or_else(|| craft_anything_ai::anthropic::CLAUDE_CODE_DEFAULT.to_string());
         let effort = claude.as_ref().and_then(|b| craft_anything_ai::effort_in_use(b, options));
-        ModelBar { claude, picked, effort, reported, applies, model_chosen: None, effort_chosen: None }
+        let saving = self.saving_ai(ai);
+        ModelBar { claude, picked, effort, reported, applies, saving, model_chosen: None, effort_chosen: None }
+    }
+
+    /// A model or effort picked for the AI called `ai` isn't saved yet: a message sent now could
+    /// still be answered with the old one.
+    pub(crate) fn saving_ai(&self, ai: Option<&str>) -> bool {
+        ai.is_some_and(|name| self.model_save_jobs.contains_key(name) || self.effort_saves.values().any(|n| n == name))
     }
 
     /// Save what was picked in a [`ModelBar`], as Settings → AI saves it.
     pub(crate) fn save_model_bar(&mut self, bar: ModelBar) {
         let Some(b) = bar.claude else { return };
+        // What running chats and builds said about their model stays: a change reaches them later.
         if let Some(m) = bar.model_chosen {
-            // What was said before is about the other model.
-            self.chat_using.model = None;
-            self.now_using.clear();
             self.set_model(&b.name, m);
         }
         if let Some(e) = bar.effort_chosen {

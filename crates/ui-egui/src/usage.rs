@@ -367,6 +367,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_ai_shows_only_its_own_accounts_limits() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let claude = |name: &str| craft_anything_ai::BackendConfig {
+            name: name.into(),
+            kind: craft_anything_ai::BackendKind::AgentCli,
+            model: "claude-code".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
+        app.backends = vec![claude("Mine"), claude("Work")];
+        let work = craft_anything_ai::BackendOptions { config_dir: Some("~/work".into()), ..Default::default() };
+        app.backend_options.insert("Work".into(), work);
+        let limit = craft_anything_ai::PlanLimit { kind: "session".into(), scope: None, used_percent: 42.0, resets_at: None };
+        app.plans.entry((None, None)).or_default().limits = vec![limit];
+        assert!(!app.plan_for(Some("Mine")).limits.is_empty());
+        assert!(app.plan_for(Some("Work")).limits.is_empty(), "another account's figures");
+    }
+
+    #[test]
     fn a_projects_clock_adds_the_running_time_to_what_was_saved() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = ProjectClock::load(dir.path());
