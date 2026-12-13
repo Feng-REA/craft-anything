@@ -38,10 +38,14 @@ impl NowUsing {
     }
 
     /// Take in the report asked for when the app opened. What an agent has said since is newer: a
-    /// full report stands, and news of single limits goes on top of this one.
+    /// full report stands, and news of single limits goes on top of this one, unless its limit has
+    /// started again since.
     pub fn observe_start(&mut self, limits: Vec<PlanLimit>) {
         if !self.complete {
-            let newer = std::mem::replace(&mut self.limits, limits);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let over = |l: &PlanLimit| l.resets_at.is_some_and(|at| at <= now);
+            let mut newer = std::mem::replace(&mut self.limits, limits);
+            newer.retain(|n| !over(n) || !self.limits.iter().any(|l| l.kind == n.kind && l.scope == n.scope && !over(l)));
             craft_anything_ai::cli_agents::plan::merge(&mut self.limits, &newer, false);
             self.complete = true;
         }
@@ -414,6 +418,16 @@ mod tests {
         plan.observe(&AgentEvent::PlanUse { limits: vec![limit("session", 60.0)], complete: true, account: None });
         plan.observe_start(vec![limit("weekly_all", 20.0)]);
         assert_eq!(plan.limits, [limit("session", 60.0)]);
+    }
+
+    #[test]
+    fn news_from_before_a_reset_does_not_replace_the_limit_that_started_since() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let limit = |used_percent, resets_at| PlanLimit { kind: "session".into(), scope: None, used_percent, resets_at: Some(resets_at) };
+        let mut plan = NowUsing::default();
+        plan.observe(&AgentEvent::PlanUse { limits: vec![limit(99.0, now - 60)], complete: false, account: None });
+        plan.observe_start(vec![limit(3.0, now + 3600)]);
+        assert_eq!(plan.limits, [limit(3.0, now + 3600)]);
     }
 
     #[test]
