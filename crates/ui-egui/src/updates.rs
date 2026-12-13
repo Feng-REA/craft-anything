@@ -377,18 +377,15 @@ mod tests {
             // Home is offered nothing.
             let mut at_start = Updates::default();
             at_start.check_at_start();
+            // The pin answers at once, so the frame that starts the check may already take its
+            // answer (#2960): draw until the worker is done rather than expect it still running.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             draw(&mut at_start, true, false);
-            let reply = at_start
-                .worker
-                .as_ref()
-                .expect("start check worker")
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .expect("pin check finishes without network");
-            let (tx, rx) = channel();
-            tx.send(reply).expect("receiver");
-            at_start.worker = Some(rx);
-            draw(&mut at_start, true, false);
-            assert!(at_start.message.contains("ArtCraft Launcher"));
+            while at_start.worker.is_some() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                draw(&mut at_start, true, false);
+            }
+            assert!(at_start.message.contains("ArtCraft Launcher"), "pin check finishes without network: {}", at_start.message);
             assert!(at_start.offered().is_none());
             assert!(!at_start.open, "a check nobody asked for opens no window");
             #[cfg(target_os = "linux")]
