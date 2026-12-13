@@ -3028,7 +3028,8 @@ Owner: open · Status: in progress
       — claimed: alexanderpino, branch feature/r2.13-projects-board
 - [ ] Clicking a card opens a live inspector panel on the right: plan progress (reloaded once a
       second while open, so a running build updates), waiting questions/approvals, last check,
-      worked time and AI cost, and the "Open project" action
+      worked time and AI cost, and the "Open project" action; the classic X in its top-right corner
+      (or Esc) closes it
       — claimed: alexanderpino, branch feature/r2.13-projects-board
 
 ---

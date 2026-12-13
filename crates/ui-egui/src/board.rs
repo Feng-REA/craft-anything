@@ -98,8 +98,8 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     let projects: Vec<Workspace> = app.projects.clone();
     let refs: Vec<&Workspace> = projects.iter().collect();
     let columns = group(app, &t, &refs);
-    // The clicked card's inspector, docked on the right; Esc closes it, and it closes itself if
-    // the project is gone from the list.
+    // The clicked card's inspector, docked on the right; its X (or Esc) closes it, and it closes
+    // itself if the project is gone from the list.
     let mut selected: Option<PathBuf> = ui.ctx().data_mut(|d| d.get_temp(egui::Id::unique(SELECTED_ID)));
     if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
         selected = None;
@@ -197,7 +197,11 @@ fn inspector(app: &mut CraftApp, ui: &mut Ui, root: &std::path::Path, selected: 
     ui.horizontal(|ui| {
         icons::show(ui, project_icon(m), theme::icon::LG, t.icon);
         ui.add(egui::Label::new(RichText::new(&m.name).font(theme::semibold(theme::CARD))).truncate());
+        // The classic X in the top-right corner closes the panel, as in the settings window.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icons::button(ui, "x", theme::ControlSize::Small, false, "Close").clicked() {
+                *selected = None;
+            }
             widgets::pill(ui, label, fg, bg);
         });
     });
@@ -243,15 +247,10 @@ fn inspector(app: &mut CraftApp, ui: &mut Ui, root: &std::path::Path, selected: 
     }
     widgets::stat_row(ui, "Updated", &ago(m.updated_ms));
     ui.add_space(theme::space::LG);
-    ui.horizontal(|ui| {
-        if widgets::primary(ui, "Open project").clicked() {
-            app.open_workspace(ws);
-            *selected = None;
-        }
-        if widgets::secondary(ui, None, "Close").clicked() {
-            *selected = None;
-        }
-    });
+    if ui.add(widgets::Button::new(widgets::ButtonKind::Primary, "Open project").wide()).clicked() {
+        app.open_workspace(ws);
+        *selected = None;
+    }
 }
 
 /// One column: a caption with the status's name and a count, then its cards.
