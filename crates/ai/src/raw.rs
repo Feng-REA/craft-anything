@@ -249,6 +249,11 @@ impl RawLog {
             AgentEvent::PlanUpdated { steps } => {
                 self.push(RawKind::Note, None, None, &scrub_json(&serde_json::json!({"checklist": steps})));
             }
+            AgentEvent::ModelInUse { .. } | AgentEvent::PlanUse { .. } => {
+                if let Some((_, text)) = crate::rebuild::activity::agent_line(e) {
+                    self.push(RawKind::Note, None, None, &text);
+                }
+            }
             AgentEvent::ToolStarted { call_id, tool, input } => {
                 let text = scrub_json(input);
                 self.push(RawKind::ToolCall, Some(tool.clone()), Some(call_id.clone()), &text);

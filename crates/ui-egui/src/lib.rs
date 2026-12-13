@@ -634,6 +634,13 @@ pub struct CraftApp {
     pub session_usage: craft_anything_engine::workspace::ProjectUsage,
     /// What each project's latest run has used so far, shown beside Try again when it fails.
     last_run: std::collections::HashMap<PathBuf, usage::RunTally>,
+    /// The model each project's builder uses and its plan's limits, as its latest run said.
+    pub now_using: std::collections::HashMap<PathBuf, usage::NowUsing>,
+    /// The same for the chat.
+    pub chat_using: usage::NowUsing,
+    /// The plan's limits as last heard from anywhere: they belong to the account, not to one box.
+    pub plan: usage::NowUsing,
+    plan_at_start: Option<std::sync::mpsc::Receiver<Vec<craft_anything_ai::PlanLimit>>>,
     /// The project shown on the Project screen.
     pub workspace: Option<craft_anything_engine::workspace::Workspace>,
     /// Conversation reads and answer writes never wait for the filesystem while drawing.
@@ -732,6 +739,11 @@ pub struct CraftApp {
     pub pausing: std::collections::HashSet<PathBuf>,
     /// A build asked something since the last frame: the taskbar flashes if the window is behind.
     attention: bool,
+    /// Work ended or a question came in: what to tell the person, if they're elsewhere.
+    notice: Option<String>,
+    /// Show that as a system notification too. The desktop app turns it on; tests don't.
+    pub system_notices: bool,
+    chat_was_busy: bool,
     /// Jobs whose result goes into the conversation (a first look, an answer without an AI):
     /// what the Ask screen waits on and its Stop cancels.
     chat_jobs: Vec<u64>,
@@ -830,6 +842,10 @@ impl CraftApp {
             usage: Default::default(),
             session_usage: Default::default(),
             last_run: Default::default(),
+            now_using: Default::default(),
+            chat_using: Default::default(),
+            plan: Default::default(),
+            plan_at_start: None,
             workspace: None,
             conversation_jobs: Default::default(),
             projects: Vec::new(),
@@ -872,6 +888,9 @@ impl CraftApp {
             pending_consent: Default::default(),
             next_consent: 1,
             attention: false,
+            notice: None,
+            system_notices: false,
+            chat_was_busy: false,
             view_dirty: true,
             last_view: None,
             applied_theme: None,
@@ -1840,6 +1859,7 @@ impl CraftApp {
             match started {
                 Ok(c) => {
                     self.conversation = Some(c);
+                    self.chat_using = usage::NowUsing::default();
                     self.conversation_detaches = detach_workspace;
                 }
                 // The AI that was picked didn't start (it may be turned off), so the error is the
@@ -1895,6 +1915,39 @@ impl CraftApp {
         self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() || self.runs.any_busy()
     }
 
+    /// Ask Claude Code how much of the plan is used, so it shows before the first message. No
+    /// message goes to a model. The desktop app calls this once; tests don't.
+    pub fn read_plan_at_start(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let started = std::thread::Builder::new().name("plan-at-start".into()).spawn(move || {
+            if let Some(limits) = craft_anything_ai::cli_agents::plan::now()
+                && tx.send(limits).is_ok()
+            {
+                ctx.request_repaint();
+            }
+        });
+        self.plan_at_start = started.ok().map(|_| rx);
+    }
+
+    fn poll_plan_at_start(&mut self) {
+        if let Some(limits) = self.plan_at_start.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            // Anything an agent has said meanwhile is newer.
+            if self.plan.limits.is_empty() {
+                self.plan.limits = limits;
+            }
+            self.plan_at_start = None;
+        }
+    }
+
+    /// The plan's limits to show beside a prompt box answered by the AI called `ai`: known ones
+    /// when that AI is Claude Code on this computer, else none.
+    pub(crate) fn plan_for(&self, ai: Option<&str>) -> usage::NowUsing {
+        let on_plan =
+            self.backends.iter().any(|b| Some(b.name.as_str()) == ai && builders::is_claude_code(b) && b.ssh_host.as_deref().is_none_or(str::is_empty));
+        usage::NowUsing { model: None, limits: if on_plan { self.plan.limits.clone() } else { Vec::new() } }
+    }
+
     fn poll_conversation(&mut self) {
         let Some(c) = self.conversation.as_mut() else { return };
         let events = c.poll();
@@ -1904,6 +1957,8 @@ impl CraftApp {
         self.raw.record(&raw_view::console_agent(self.state.backend.as_deref()), &events);
         for e in events {
             chat::apply_event(&mut self.state.chat, e.clone());
+            self.chat_using.observe(&e);
+            self.plan.observe(&e);
             match e {
                 // A chat answer's tool may have saved or forgotten a sign-in, and no job ends for it.
                 AgentEvent::ToolFinished { .. } => {
@@ -2504,6 +2559,7 @@ impl CraftApp {
             ctx.open_url(egui::OpenUrl::new_tab(url));
         }
         guard("conversation", || self.poll_conversation());
+        self.poll_plan_at_start();
         guard("rebuild", || self.poll_run());
         guard("pins", || self.poll_pins(ctx));
         // Back from another window: projects may have been added, moved or removed meanwhile.
@@ -2519,9 +2575,18 @@ impl CraftApp {
         }
         self.read_facts(ctx);
         self.flush_settings(ctx);
-        // A build asked something while the window is behind others: flash it in the taskbar.
-        if std::mem::take(&mut self.attention) && !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+        let chat_busy = self.conversation.as_ref().is_some_and(|c| c.is_busy());
+        if std::mem::replace(&mut self.chat_was_busy, chat_busy) && !chat_busy {
+            self.notice = Some(i18n::tr("The answer is ready."));
+        }
+        // Work ended or a question came while the window is behind others: flash it in the taskbar,
+        // and say what happened.
+        let (asked, notice) = (std::mem::take(&mut self.attention), self.notice.take());
+        if (asked || notice.is_some()) && !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            if let Some(words) = notice.filter(|_| self.system_notices) {
+                craft_anything_platform::notify::show(words);
+            }
         }
         self.refresh_view();
         // A busy session needs another snapshot attempt even when the workbench is empty.

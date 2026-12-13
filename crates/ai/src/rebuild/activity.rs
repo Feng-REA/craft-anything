@@ -218,7 +218,9 @@ impl Activity {
             RunEvent::Agent(a) => match a {
                 // The raw stream's own text (#547): not a line of the activity log.
                 AgentEvent::TextDelta { .. } | AgentEvent::Raw { .. } => {}
-                AgentEvent::Status { .. } | AgentEvent::Output { .. } => new.extend(agent_line(a)),
+                AgentEvent::Status { .. } | AgentEvent::Output { .. } | AgentEvent::ModelInUse { .. } | AgentEvent::PlanUse { .. } => {
+                    new.extend(agent_line(a));
+                }
                 AgentEvent::PlanUpdated { .. } => new.push((LineKind::Note, "Updated its checklist".into())),
                 AgentEvent::ToolStarted { tool, .. } if tool == "TodoWrite" => new.push((LineKind::Note, "Updated its checklist".into())),
                 AgentEvent::ToolStarted { tool, .. } if tool == "build_checklist" => {}
@@ -307,6 +309,10 @@ pub fn agent_line(e: &AgentEvent) -> Option<(LineKind, String)> {
     match e {
         AgentEvent::Status { text } => Some((LineKind::Note, text.clone())),
         AgentEvent::Output { text } => Some((LineKind::Output, text.clone())),
+        AgentEvent::ModelInUse { model } => Some((LineKind::Note, format!("Model: {}", crate::model_words(model)))),
+        AgentEvent::PlanUse { limits, .. } if !limits.is_empty() => {
+            Some((LineKind::Note, format!("Plan: {}", limits.iter().map(crate::PlanLimit::words).collect::<Vec<_>>().join(", "))))
+        }
         // A cost isn't said here: a resumed agent's figure can't be tied to one turn.
         AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, .. } => {
             let usage = if *tokens_unknown { "token count unknown".into() } else { format!("{input_tokens} tokens in, {output_tokens} out") };
