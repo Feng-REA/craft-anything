@@ -116,6 +116,72 @@ pub const PRACTICES: &[Practice] = &[
         guidance: "Never ignore a failure: return it, log it with context, or show it to the person. Don't panic or silently swallow errors, and don't leave failure paths as TODOs.",
         kinds: &[ANY],
     },
+    Practice {
+        id: "accessibility",
+        label: "Accessibility by default",
+        guidance: "Everything works by keyboard alone, focus is visible, text meets 4.5:1 contrast, controls have names and states for screen readers, and nothing is signalled by colour alone. Check the result with a keyboard-only pass and, where available, an a11y tree.",
+        kinds: &[ANY],
+    },
+    Practice {
+        id: "performance-budget",
+        label: "Performance budget",
+        guidance: "Set a budget before building (page load and interaction time for a website, cold start for an app, frame time for a game) and measure against it; keep the hot paths inside it with lazy loading, pooling or level-of-detail rather than hoping.",
+        kinds: &[ANY],
+    },
+    Practice {
+        id: "input-validation",
+        label: "Validate all input at the boundary",
+        guidance: "Treat every input — user input, files, network replies, saved data — as untrusted: validate types, ranges and sizes at the boundary, and fail with a clear message, never with a crash or a silent default.",
+        kinds: &[ANY],
+    },
+    Practice {
+        id: "privacy",
+        label: "Privacy and data minimization",
+        guidance: "Collect only the data the thing actually needs, say what is collected and why, keep secrets out of code and logs, and never leak personal data into logs, analytics or error reports.",
+        kinds: &[ANY],
+    },
+    Practice {
+        id: "islands",
+        label: "Islands (ship less JavaScript)",
+        guidance: "Render pages as static HTML and add interactivity only where it is needed, as small independent islands; don't make the whole page a client-side app when most of it is content.",
+        kinds: &["website"],
+    },
+    Practice {
+        id: "design-tokens",
+        label: "Design tokens and theming",
+        guidance: "Put colours, spacing, type sizes and radii in named design tokens (a theme file) instead of scattering literal values; support at least light and dark themes off the same tokens.",
+        kinds: &["website", "app"],
+    },
+    Practice {
+        id: "i18n-ready",
+        label: "Text externalized (i18n-ready)",
+        guidance: "Keep every user-facing string in one messages file with placeholders, never inline in code or templates, so the text can be translated without touching logic; write for translation (no split sentences, no concatenation).",
+        kinds: &["website", "app"],
+    },
+    Practice {
+        id: "local-first",
+        label: "Local-first / offline-first",
+        guidance: "The app works fully offline and syncs when online: data lives on the device first, changes queue and reconcile later, and the network is never a hard dependency for core use.",
+        kinds: &["app", "own"],
+    },
+    Practice {
+        id: "fixed-timestep",
+        label: "Fixed timestep simulation",
+        guidance: "Run the simulation on a fixed timestep with an accumulator, decoupled from rendering; the same inputs then give the same state every run (deterministic), which also makes bugs reproducible and replays possible.",
+        kinds: &["game"],
+    },
+    Practice {
+        id: "object-pooling",
+        label: "Pool frequent spawns",
+        guidance: "Reuse objects that are created and destroyed constantly (bullets, particles, UI rows) from a pool instead of allocating and dropping them, so the frame rate stays steady.",
+        kinds: &["game", "app"],
+    },
+    Practice {
+        id: "versioned-saves",
+        label: "Versioned, migratable saves and data",
+        guidance: "Stamp saved data and config with a version and write a migration for each step, so an older save always opens in a newer build; never change a stored format in place without a path from the old one.",
+        kinds: &["game", "app", "own"],
+    },
 ];
 
 /// The practice with this id, if it exists.
@@ -158,6 +224,15 @@ mod tests {
         }
         assert!(for_kind("game").iter().any(|p| p.id == "ecs"), "ECS is a game practice");
         assert!(for_kind("app").iter().any(|p| p.id == "solid"));
+        // The per-category methodologies land on the kinds they fit.
+        assert!(for_kind("website").iter().any(|p| p.id == "islands") && !for_kind("game").iter().any(|p| p.id == "islands"));
+        assert!(for_kind("game").iter().any(|p| p.id == "fixed-timestep") && !for_kind("website").iter().any(|p| p.id == "fixed-timestep"));
+        assert!(for_kind("app").iter().any(|p| p.id == "local-first") && !for_kind("game").iter().any(|p| p.id == "local-first"));
+        for id in ["accessibility", "performance-budget", "privacy", "input-validation"] {
+            for kind in ["website", "app", "game", "own"] {
+                assert!(for_kind(kind).iter().any(|p| p.id == id), "{id} missing for {kind}");
+            }
+        }
         // The practices meant for everything fit every kind — including the anti-giant-switch one,
         // which is what keeps a working build maintainable.
         for kind in ["website", "app", "game", "own"] {
