@@ -2085,8 +2085,7 @@ impl CraftApp {
         }
         self.backends_read = read;
         if self.state.backend.as_ref().is_some_and(|n| !backends.iter().any(|c| &c.name == n)) {
-            self.state.backend = None;
-            self.chat_using = usage::NowUsing::default();
+            self.select_backend(None);
         }
         self.backends = backends;
         // While role choices are being saved, or when this read was started before the last save
@@ -3888,5 +3887,23 @@ mod plan_news_tests {
         assert!(app.chat_using.model.is_some(), "the same AI keeps it");
         app.choose_backend(None);
         assert_eq!(app.chat_using.model, None);
+    }
+    #[test]
+    fn an_ai_that_is_gone_takes_its_conversation_with_it() {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.state.backend = Some("Gone".into());
+        app.conversation = Some(Box::new(Answer(Vec::new())));
+        let snapshot = BackendSnapshot {
+            read: app.backends_read + 1,
+            backends: Vec::new(),
+            builder: None,
+            extractor: None,
+            options: Default::default(),
+            replaced: Default::default(),
+            missing_key: Default::default(),
+        };
+        app.handle_done(jobs::Finished { job: 1, result: Ok(Done::Backends(snapshot)) });
+        assert!(app.state.backend.is_none());
+        assert!(app.conversation.is_none());
     }
 }
