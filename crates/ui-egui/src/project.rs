@@ -586,6 +586,7 @@ impl CraftApp {
             return;
         }
         let mut finished = Vec::new();
+        let mut ended = Vec::new();
         for (index, (root, e)) in events.iter().enumerate() {
             if open.as_ref() == Some(root) {
                 if index >= already_displayed && refreshed.as_ref() != Some(root) {
@@ -610,12 +611,7 @@ impl CraftApp {
                 RunEvent::Finished { ok, paused, .. } => {
                     // Not one the person paused: they're here.
                     if !paused {
-                        let name = folder_name(root);
-                        self.notices.push(if *ok {
-                            trf("{name}: the work is done.", &[("name", &name)])
-                        } else {
-                            trf("{name}: the build stopped and needs you.", &[("name", &name)])
-                        });
+                        ended.push((root.clone(), *ok));
                     }
                     self.asking.remove(root);
                     clock.saved_again(root, false);
@@ -670,6 +666,17 @@ impl CraftApp {
                 if let Err(e) = self.launch(ws, opts) {
                     self.toast(e.message, true);
                 }
+            }
+        }
+        // Said only once nothing more is coming: a note left for the builder starts another run.
+        for (root, ok) in ended {
+            if !self.runs.is_running(&root) && self.runs.position(&root).is_none() {
+                let name = folder_name(&root);
+                self.notices.push(if ok {
+                    trf("{name}: the work is done.", &[("name", &name)])
+                } else {
+                    trf("{name}: the build stopped and needs you.", &[("name", &name)])
+                });
             }
         }
     }
@@ -3124,6 +3131,26 @@ mod tests {
             }
             app.runs.stop_all();
         }
+    }
+
+    #[test]
+    fn work_that_goes_on_with_a_note_is_not_announced_as_done() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.open_workspace(ws.clone());
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        settle_conversation(&mut app);
+        app.runs.get(&ws.root).unwrap().add_note("Add search".into(), "Add search".into(), Vec::new());
+        runs.finish(&ws.root);
+        app.poll_run();
+        assert!(app.runs.is_running(&ws.root), "the note starts the next run");
+        assert!(app.notices.is_empty(), "{:?}", app.notices);
+        runs.finish(&ws.root);
+        app.poll_run();
+        assert_eq!(app.notices.len(), 1, "{:?}", app.notices);
+        app.runs.stop_all();
     }
 
     #[test]
