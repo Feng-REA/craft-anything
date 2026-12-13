@@ -154,6 +154,8 @@ pub fn hero(app: &mut CraftApp, ui: &mut Ui, w: f32) {
             ui.add_space(theme::space::SM);
             suggestions(app, ui);
         }
+        practices_picker(app, ui);
+        companions_picker(app, ui);
         engine_choices(app, ui);
         ui.add_space(theme::space::LG);
         ui.horizontal(|ui| {
@@ -220,6 +222,8 @@ fn mine(app: &mut CraftApp, ui: &mut Ui, w: f32) {
         step_title(ui, 2, "Say what you want");
         ui.add_space(theme::space::MD);
         let submit = request_box(app, ui, "For example: add a dark mode", Some("Attach pictures (or drop or paste them here)"));
+        practices_picker(app, ui);
+        companions_picker(app, ui);
         engine_choices(app, ui);
         ui.add_space(theme::space::LG);
         ui.horizontal(|ui| {
@@ -279,6 +283,176 @@ fn request_box(app: &mut CraftApp, ui: &mut Ui, hint: &str, attach: Option<&str>
 }
 
 /// For a game: the engine it's built with, and whether the builder may generate its assets.
+/// The target kind the draft is now: which build practices fit it.
+fn draft_kind(app: &CraftApp, d: &MakeDraft) -> &'static str {
+    if d.mine {
+        "own"
+    } else if is_game(&app.kinds, d) {
+        "game"
+    } else {
+        match resolve_target(d) {
+            TargetRef::Website { .. } => "website",
+            TargetRef::Local { .. } => "app",
+            // Nothing picked yet: offer everything, the person narrows it by what they pick.
+            TargetRef::None => "any",
+        }
+    }
+}
+
+/// One leaf of a checklist tree.
+struct TreeLeaf<'a> {
+    id: &'a str,
+    label: &'a str,
+    /// Hover text; for a disabled row, why it can't be ticked.
+    hint: String,
+    /// False greys the row out and stops clicks (an option that isn't available right now).
+    enabled: bool,
+}
+
+/// A two-level checklist tree: collapsible group nodes (disclosure chevron, group label, a ticked
+/// count and an all/none switch) with one full-width switch row per leaf, indented under its
+/// group. Rows aren't flowed into columns, so no dead space is left on the right; each row is a
+/// 24 px target with a focus ring and its state in the accessibility tree (not colour alone).
+/// `selected` holds the ticked ids and is changed in place.
+fn checklist_tree(ui: &mut Ui, salt: &str, groups: &[(&str, Vec<TreeLeaf<'_>>)], selected: &mut Vec<String>) {
+    let t = Tokens::get(ui.ctx());
+    for (gi, (glabel, items)) in groups.iter().enumerate() {
+        if items.is_empty() {
+            continue;
+        }
+        let on_count = items.iter().filter(|i| selected.iter().any(|s| s == i.id)).count();
+        let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), egui::Id::unique((salt, gi)), true);
+        let mut all = on_count == items.len();
+        let header = state.show_header(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(*glabel).font(theme::semibold(theme::SMALL)));
+                ui.label(RichText::new(format!("{on_count}/{}", items.len())).size(theme::CAPTION).color(t.text_faint));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::toggle(ui, &mut all, "").on_hover_text(tr("Tick every one in this group")).changed() {
+                        for i in items {
+                            if all {
+                                if !selected.iter().any(|s| s == i.id) {
+                                    selected.push(i.id.to_string());
+                                }
+                            } else {
+                                selected.retain(|s| s != i.id);
+                            }
+                        }
+                    }
+                });
+            });
+        });
+        header.body(|ui| {
+            ui.spacing_mut().item_spacing.y = theme::space::XXS;
+            for item in items {
+                let mut on = selected.iter().any(|s| s == item.id);
+                let r = widgets::toggle_with(ui, &mut on, item.label, item.enabled);
+                let r = if item.enabled { r.on_hover_text(item.hint.clone()) } else { r.on_disabled_hover_text(item.hint.clone()) };
+                if r.changed() {
+                    if on {
+                        selected.push(item.id.to_string());
+                    } else {
+                        selected.retain(|s| s != item.id);
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// The build-practice checklist, as a tree grouped by area: ticked practices are saved with the
+/// project and told to the builder. Only the practices that fit the current target are listed —
+/// architecture-heavy ones (SOLID, DDD, MVVM) stay off games, where they don't apply.
+fn practices_picker(app: &mut CraftApp, ui: &mut Ui) {
+    use craft_anything_engine::practices::{self, Practice};
+    let kind = draft_kind(app, &app.state.make);
+    let list: Vec<&Practice> = if kind == "any" { practices::PRACTICES.iter().collect() } else { practices::for_kind(kind) };
+    if list.is_empty() {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    ui.add_space(theme::space::MD);
+    egui::CollapsingHeader::new(RichText::new(tr("How should the code be built? (optional)")).font(theme::semibold(theme::BODY)))
+        .id_salt("make-practices")
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(tr("Tick any that fit — the builder follows them. Some don't fit every kind of thing (SOLID is for apps, not games)."))
+                    .size(theme::SMALL)
+                    .color(t.text_dim),
+            );
+            ui.add_space(theme::space::SM);
+            let groups: Vec<(&str, Vec<TreeLeaf<'_>>)> = practices::GROUPS
+                .iter()
+                .map(|(gid, glabel)| {
+                    (
+                        *glabel,
+                        list.iter().filter(|p| p.group == *gid).map(|p| TreeLeaf { id: p.id, label: p.label, hint: tr(p.guidance), enabled: true }).collect(),
+                    )
+                })
+                .collect();
+            checklist_tree(ui, "make-practices", &groups, &mut app.state.make.practices);
+        });
+}
+
+/// The companion-tools checklist ("Tools to use"), as a tree grouped by what the app makes:
+/// ticked ArtCraft apps are saved with the project and told to the builder. Apps that aren't
+/// installed are greyed out and say where to get them; the install check (program on PATH or an
+/// MCP-server entry in a known agent config) is cached for a short while, not every frame.
+fn companions_picker(app: &mut CraftApp, ui: &mut Ui) {
+    use craft_anything_engine::companions;
+    let t = Tokens::get(ui.ctx());
+    let cache_id = egui::Id::unique("make-companions-installed");
+    ui.add_space(theme::space::MD);
+    egui::CollapsingHeader::new(RichText::new(tr("Tools to use (optional)")).font(theme::semibold(theme::BODY)))
+        .id_salt("make-companions")
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(tr(
+                        "Tick the ArtCraft apps the builder may call on. Ones that aren't installed are greyed out — get them with the ArtCraft Launcher and they light up.",
+                    ))
+                    .size(theme::SMALL)
+                    .color(t.text_dim),
+                );
+                if widgets::link_sized(ui, &tr("Recheck"), theme::SMALL).clicked() {
+                    ui.ctx().data_mut(|d| d.remove::<(f64, Vec<bool>)>(cache_id));
+                }
+            });
+            ui.add_space(theme::space::SM);
+            // Probed and cached in the context for 30 s, so an open panel doesn't rescan every
+            // frame ("Recheck" above clears the cache).
+            let now = ui.ctx().input(|i| i.time);
+            let states: Vec<bool> = ui.ctx().data_mut(|d| match d.get_temp::<(f64, Vec<bool>)>(cache_id) {
+                Some((at, v)) if now - at < 30.0 => v,
+                _ => {
+                    let v: Vec<bool> = companions::COMPANIONS.iter().map(companions::is_installed).collect();
+                    d.insert_temp(cache_id, (now, v.clone()));
+                    v
+                }
+            });
+            let groups: Vec<(&str, Vec<TreeLeaf<'_>>)> = companions::GROUPS
+                .iter()
+                .map(|(gid, glabel)| {
+                    (
+                        *glabel,
+                        companions::COMPANIONS
+                            .iter()
+                            .zip(&states)
+                            .filter(|(c, _)| c.group == *gid)
+                            .map(|(c, installed)| TreeLeaf {
+                                id: c.id,
+                                label: c.name,
+                                hint: if *installed { tr(c.blurb) } else { format!("{}: {}", tr("Not installed"), c.get) },
+                                enabled: *installed,
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            checklist_tree(ui, "make-companions", &groups, &mut app.state.make.companion_tools);
+        });
+}
+
 fn engine_choices(app: &mut CraftApp, ui: &mut Ui) {
     if is_game(&app.kinds, &app.state.make) {
         ui.add_space(theme::space::LG);

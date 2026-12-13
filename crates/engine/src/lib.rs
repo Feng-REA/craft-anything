@@ -7,6 +7,7 @@
 
 pub mod ai_requests;
 pub mod clean_room;
+pub mod companions;
 
 /// Tools an agent app may be told to approve on its own side (Codex's `approval_mode`), because
 /// we limit each one ourselves, so approving it there skips nothing: `rebuild_start` asks the
@@ -25,6 +26,7 @@ pub mod mechanics;
 pub mod outputs;
 pub mod pins;
 pub mod plugins;
+pub mod practices;
 pub mod project;
 pub mod questions;
 pub mod registry;

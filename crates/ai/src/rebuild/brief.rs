@@ -171,6 +171,12 @@ pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) ->
     if let Some(note) = start_files_note(m) {
         s.push_str(&format!("\n\n{note}"));
     }
+    if let Some(note) = practices_note(m) {
+        s.push_str(&format!("\n\n{note}"));
+    }
+    if let Some(note) = companions_note(m) {
+        s.push_str(&format!("\n\n{note}"));
+    }
     if cx.sandboxed {
         s.push_str(&format!("\n\n{FLATPAK_NOTE}"));
     }
@@ -178,6 +184,38 @@ pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) ->
         s.push_str(&format!("\n\nThe person also said: \"{e}\""));
     }
     s
+}
+
+/// The labels of the project's ticked practices that are known; unknown ids (a damaged
+/// craft.json) are left out.
+fn labels_for(m: &craft_anything_engine::workspace::Manifest) -> Vec<&'static str> {
+    m.practices.iter().filter_map(|id| craft_anything_engine::practices::by_id(id)).map(|p| p.label).collect()
+}
+
+/// The build practices the person ticked for this project, as instructions to the builder.
+/// Unknown ids (a damaged craft.json) are left out.
+pub(super) fn practices_note(m: &craft_anything_engine::workspace::Manifest) -> Option<String> {
+    let lines: Vec<String> =
+        m.practices.iter().filter_map(|id| craft_anything_engine::practices::by_id(id)).map(|p| format!("- {} — {}", p.label, p.guidance)).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!("The person asked for these build practices; follow them throughout the build:\n{}", lines.join("\n")))
+}
+
+/// The companion ArtCraft apps the person lets the builder use for this project: each app ships
+/// an `<id>-cli` whose `mcp` subcommand is a tool server, so a ticked companion's tools can be
+/// called when they help. Unknown ids (a damaged craft.json) are left out.
+pub(super) fn companions_note(m: &craft_anything_engine::workspace::Manifest) -> Option<String> {
+    let lines: Vec<String> =
+        m.companion_tools.iter().filter_map(|id| craft_anything_engine::companions::by_id(id)).map(|c| format!("- {} — {}", c.name, c.blurb)).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "The person lets you use these ArtCraft companion apps in this build (each ships an `<app>-cli` whose `mcp` subcommand is a tool server — call it when it helps):\n{}",
+        lines.join("\n")
+    ))
 }
 
 /// The person's own files, when the project started in a folder that had them: the app to edit
@@ -464,10 +502,78 @@ fn next_check(api_loop: bool) -> &'static str {
     if api_loop { "Craft Anything checks your build after your turn." } else { "Check it with rebuild_check." }
 }
 
+/// A one-line reminder on every later message, so the ticked practices stay in force for the
+/// whole build and not only the first brief (the full guidance is in the first message, which an
+/// agent's session keeps in its history).
+pub(super) fn practices_reminder(m: &craft_anything_engine::workspace::Manifest) -> String {
+    let labels = labels_for(m);
+    if labels.is_empty() {
+        return String::new();
+    }
+    format!("\n\nStill follow the build practices the person chose for this project: {}.", labels.join(", "))
+}
+
+/// A one-line reminder on every later message, so the ticked companion apps stay in force for the
+/// whole build, like the practices reminder above.
+pub(super) fn companions_reminder(m: &craft_anything_engine::workspace::Manifest) -> String {
+    let names: Vec<&'static str> = m.companion_tools.iter().filter_map(|id| craft_anything_engine::companions::by_id(id)).map(|c| c.name).collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!("\n\nCompanion ArtCraft apps you may use for this project: {}.", names.join(", "))
+}
+
+/// Everything the person ticked for this project that must stay in force on every later message:
+/// the build practices and the companion apps, each as a one-line reminder.
+pub(super) fn standing_reminder(m: &craft_anything_engine::workspace::Manifest) -> String {
+    format!("{}{}", practices_reminder(m), companions_reminder(m))
+}
+
 pub(super) fn follow_up(message: &str, kind: &dyn TargetKind, api_loop: bool) -> String {
     let build = kind.rebuild_words();
     let check = next_check(api_loop);
     format!(
         "The person asks: \"{message}\"\n\nIf the message only asks a question, answer it without changing files. Otherwise, make the requested change in app/, then {build}, fix any errors. {check} Reply with 1-3 plain sentences answering the question or saying what changed."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+
+    #[test]
+    fn ticked_practices_reach_the_brief_and_unknown_ids_are_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+        assert!(practices_note(&ws.manifest).is_none(), "nothing ticked, no section");
+        ws.manifest.practices = vec!["tests-first".into(), "ecs".into(), "damaged-id".into()];
+        let note = practices_note(&ws.manifest).unwrap();
+        assert!(note.contains("Tests first (red–green)"), "{note}");
+        assert!(note.contains("Entity–component–system"), "{note}");
+        assert!(!note.contains("damaged-id"), "{note}");
+        // Later messages get a one-line reminder, so the practices stay in force all build long.
+        let reminder = practices_reminder(&ws.manifest);
+        assert!(reminder.contains("Tests first (red–green), Entity–component–system"), "{reminder}");
+        assert!(!reminder.contains("damaged-id"), "{reminder}");
+        ws.manifest.practices.clear();
+        assert!(practices_reminder(&ws.manifest).is_empty(), "nothing ticked, no reminder");
+    }
+
+    #[test]
+    fn ticked_companion_tools_reach_the_brief_and_unknown_ids_are_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+        assert!(companions_note(&ws.manifest).is_none(), "nothing ticked, no section");
+        ws.manifest.companion_tools = vec!["photocraft".into(), "soundcraft".into(), "damaged-id".into()];
+        let note = companions_note(&ws.manifest).unwrap();
+        assert!(note.contains("PhotoCraft"), "{note}");
+        assert!(note.contains("SoundCraft"), "{note}");
+        assert!(!note.contains("damaged-id"), "{note}");
+        let reminder = companions_reminder(&ws.manifest);
+        assert!(reminder.contains("PhotoCraft, SoundCraft"), "{reminder}");
+        assert!(!reminder.contains("damaged-id"), "{reminder}");
+        ws.manifest.companion_tools.clear();
+        assert!(companions_reminder(&ws.manifest).is_empty(), "nothing ticked, no reminder");
+    }
 }

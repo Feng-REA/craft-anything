@@ -115,6 +115,50 @@ pub fn specs() -> Vec<ToolSpec> {
             run: project_rename,
         },
         ToolSpec {
+            id: "project_practices_list",
+            title: "List build practices",
+            summary: "The build practices a project can follow (tests first, vertical slices, SOLID, DDD, MVVM, data-driven, ECS for games…): each one's id, label, what the builder is told, and the target kinds it fits (`website`, `app`, `game`, `own`, or `any`). With `project`, also what that project has ticked.",
+            beginner: "Shows the ways the code can be built.",
+            toolset: Toolset::Projects,
+            effects: Effects::READ_ONLY,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<PracticesListParams>,
+            run: project_practices_list,
+        },
+        ToolSpec {
+            id: "project_practices_set",
+            title: "Set a project's build practices",
+            summary: "Set the build practices a project's builder follows (ids from project_practices_list; unknown ids are refused). Saved in the project's craft.json and told to the builder in its brief from its next run.",
+            beginner: "Chooses how the code gets built.",
+            toolset: Toolset::Projects,
+            effects: Effects::WRITES_FILESYSTEM,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<PracticesSetParams>,
+            run: project_practices_set,
+        },
+        ToolSpec {
+            id: "project_companions_list",
+            title: "List companion tools",
+            summary: "The ArtCraft companion apps the builder may use (PhotoCraft, VectorCraft, SoundCraft…): each one's id, name, what the builder may use it for, where to get it, and whether it is installed on this computer. With `project`, also what that project has ticked.",
+            beginner: "Shows the other ArtCraft apps the builder can call on.",
+            toolset: Toolset::Projects,
+            effects: Effects::READ_ONLY,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<CompanionsListParams>,
+            run: project_companions_list,
+        },
+        ToolSpec {
+            id: "project_companions_set",
+            title: "Set a project's companion tools",
+            summary: "Set the companion ArtCraft apps a project's builder may use (ids from project_companions_list; unknown ids are refused; ones that aren't installed can still be ticked). Saved in the project's craft.json and told to the builder in its brief from its next run.",
+            beginner: "Chooses which other ArtCraft apps the builder can call on.",
+            toolset: Toolset::Projects,
+            effects: Effects::WRITES_FILESYSTEM,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<CompanionsSetParams>,
+            run: project_companions_set,
+        },
+        ToolSpec {
             id: "project_plan_fold",
             title: "Fold a project's plan",
             summary: "Fold the builder's plan card away (#504). The steps stay in the project's conversation, and a later run's plan shows again. Call it between builds: a build saves its conversation as it goes, so a fold made during one can be overwritten by that build's next save.",
@@ -330,6 +374,97 @@ fn project_rename(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let mut ws = open(&p.project)?;
     ws.rename(&p.name)?;
     Ok(ToolOutput::Value(json!({"project": ws.root, "name": ws.manifest.name})))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PracticesListParams {
+    /// The project's folder; without it, only the catalogue is listed.
+    #[serde(default)]
+    pub project: Option<PathBuf>,
+}
+
+fn project_practices_list(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: PracticesListParams = parse_params(params)?;
+    let selected = match &p.project {
+        Some(dir) => open(dir)?.manifest.practices,
+        None => Vec::new(),
+    };
+    // Practice derives Serialize, so its own shape is the tool's output.
+    let catalogue: Vec<Value> = crate::practices::PRACTICES.iter().filter_map(|pr| serde_json::to_value(pr).ok()).collect();
+    Ok(ToolOutput::Value(json!({"practices": catalogue, "selected": selected})))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PracticesSetParams {
+    /// The project's folder.
+    pub project: PathBuf,
+    /// The practice ids to follow (from project_practices_list); empty clears them.
+    pub practices: Vec<String>,
+}
+
+fn project_practices_set(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: PracticesSetParams = parse_params(params)?;
+    let unknown = crate::practices::unknown_ids(&p.practices);
+    if !unknown.is_empty() {
+        let known: Vec<&str> = crate::practices::PRACTICES.iter().map(|pr| pr.id).collect();
+        return Err(
+            ToolError::invalid(format!("Unknown build practices: {}", unknown.join(", "))).with_remediation(format!("Known ids: {}.", known.join(", ")))
+        );
+    }
+    let mut ws = open(&p.project)?;
+    ws.set_person(|m| m.practices = p.practices.clone())?;
+    Ok(ToolOutput::Value(json!({"project": ws.root, "practices": p.practices})))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompanionsListParams {
+    /// The project's folder; without it, only the catalogue and install state come back.
+    #[serde(default)]
+    pub project: Option<PathBuf>,
+}
+
+fn project_companions_list(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: CompanionsListParams = parse_params(params)?;
+    let selected = match &p.project {
+        Some(dir) => open(dir)?.manifest.companion_tools,
+        None => Vec::new(),
+    };
+    // Companion derives Serialize; each entry also reports whether it is installed right now.
+    let catalogue: Vec<Value> = crate::companions::COMPANIONS
+        .iter()
+        .filter_map(|c| {
+            let mut v = serde_json::to_value(c).ok()?;
+            v.as_object_mut()?.insert("installed".into(), Value::Bool(crate::companions::is_installed(c)));
+            Some(v)
+        })
+        .collect();
+    Ok(ToolOutput::Value(json!({"companions": catalogue, "selected": selected})))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompanionsSetParams {
+    /// The project's folder.
+    pub project: PathBuf,
+    /// The companion ids the builder may use (from project_companions_list); empty clears them.
+    pub companions: Vec<String>,
+}
+
+fn project_companions_set(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: CompanionsSetParams = parse_params(params)?;
+    let unknown = crate::companions::unknown_ids(&p.companions);
+    if !unknown.is_empty() {
+        let known: Vec<&str> = crate::companions::COMPANIONS.iter().map(|c| c.id).collect();
+        return Err(
+            ToolError::invalid(format!("Unknown companion tools: {}", unknown.join(", "))).with_remediation(format!("Known ids: {}.", known.join(", ")))
+        );
+    }
+    let mut ws = open(&p.project)?;
+    ws.set_person(|m| m.companion_tools = p.companions.clone())?;
+    Ok(ToolOutput::Value(json!({"project": ws.root, "companions": p.companions})))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -966,6 +1101,57 @@ mod tests {
 
     /// #210: "enough now". A paused build becomes Ready, says so in its conversation, and keeps
     /// everything it had.
+    #[test]
+    fn practices_are_listed_set_saved_and_refused_when_unknown() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let call = |id: &str, p: Value| e.call(id, p, CallOptions::new(Caller::Cli)).map(|o| o.to_json()["result"].clone());
+
+        let list = call("project_practices_list", json!({})).unwrap();
+        let ids: Vec<&str> = list["practices"].as_array().unwrap().iter().filter_map(|p| p["id"].as_str()).collect();
+        assert!(ids.contains(&"solid") && ids.contains(&"ecs"), "{ids:?}");
+
+        let set = call("project_practices_set", json!({"project": ws.root, "practices": ["tests-first", "ecs"]})).unwrap();
+        assert_eq!(set["practices"], json!(["tests-first", "ecs"]));
+        let ws = Workspace::open(&ws.root).unwrap();
+        assert_eq!(ws.manifest.practices, vec!["tests-first".to_string(), "ecs".to_string()], "saved in craft.json");
+
+        let listed = call("project_practices_list", json!({"project": ws.root})).unwrap();
+        assert_eq!(listed["selected"], json!(["tests-first", "ecs"]));
+
+        let err = e.call("project_practices_set", json!({"project": ws.root, "practices": ["nope"]}), CallOptions::new(Caller::Cli)).unwrap_err();
+        assert!(err.message.contains("Unknown build practices"), "{err:?}");
+        assert!(err.remediation.as_deref().unwrap_or_default().contains("tests-first"), "{err:?}");
+    }
+
+    /// R5.9: companion tools are listed with their install state, set into craft.json, and
+    /// unknown ids are refused with the known ids as remediation.
+    #[test]
+    fn companion_tools_are_listed_set_saved_and_refused_when_unknown() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let call = |id: &str, p: Value| e.call(id, p, CallOptions::new(Caller::Cli)).map(|o| o.to_json()["result"].clone());
+
+        let list = call("project_companions_list", json!({})).unwrap();
+        let entries = list["companions"].as_array().unwrap();
+        assert!(entries.iter().any(|c| c["id"] == "photocraft" && c["installed"].is_boolean()), "{list}");
+        assert!(entries.iter().all(|c| c["get"].as_str().is_some()), "each one says where to get it");
+
+        let set = call("project_companions_set", json!({"project": ws.root, "companions": ["photocraft", "soundcraft"]})).unwrap();
+        assert_eq!(set["companions"], json!(["photocraft", "soundcraft"]));
+        let ws = Workspace::open(&ws.root).unwrap();
+        assert_eq!(ws.manifest.companion_tools, vec!["photocraft".to_string(), "soundcraft".to_string()], "saved in craft.json");
+
+        let listed = call("project_companions_list", json!({"project": ws.root})).unwrap();
+        assert_eq!(listed["selected"], json!(["photocraft", "soundcraft"]));
+
+        let err = e.call("project_companions_set", json!({"project": ws.root, "companions": ["nope"]}), CallOptions::new(Caller::Cli)).unwrap_err();
+        assert!(err.message.contains("Unknown companion tools"), "{err:?}");
+        assert!(err.remediation.as_deref().unwrap_or_default().contains("photocraft"), "{err:?}");
+    }
+
     #[test]
     fn a_build_called_done_is_ready_and_says_so() {
         use crate::workspace::{Status, Step};
