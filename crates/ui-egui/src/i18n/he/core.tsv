@@ -204,7 +204,7 @@ Building needs a coding agent such as Claude Code, or an AI with an API key.	ה�
 Builds	תהליכי בנייה
 Builds and answers may use it again.	אפשר להשתמש בו שוב בתהליכי בנייה ובתשובות.
 Builds at once	מתחיל בבנייה מיד
-Builds keep going without stopping to ask you before an action. The builder still never deletes outside its project, changes system settings or publishes anything, and stays within each project's asset budget.	בניות ממשיכות לרוץ מבלי לעצור לבקשת אישור לפני כל פעולה. הבונה עדיין לעולם אינו מוחק מחוץ לפרויקט שלו, אינו משנה הגדרות מערכת ואינו מפרסם דבר, ונשאר במסגרת תקציב הנכסים של כל פרויקט.
+Builds keep going without stopping to ask you before an action. The builder still never deletes outside its project, changes system settings or publishes anything, and stays within each project's asset budget.	תהליכי הבנייה נמשכים ללא עצירה לבקשת אישור לפני פעולה. גם במצב זה הבונה לעולם אינו מוחק דבר מחוץ לפרויקט שלו, אינו משנה הגדרות מערכת ואינו מפרסם דבר, ונשאר במסגרת תקציב הנכסים של כל פרויקט.
 Builds use this one. Click to choose automatically again.	תהליכי הבנייה משתמשים באפשרות זו. יש ללחוץ כדי לחזור לבחירה אוטומטית.
 Built by	נבנה על ידי
 Built with	נבנה באמצעות
@@ -314,7 +314,7 @@ Craft Anything or the computer closed while it was working. Everything so far is
 Craft Anything reads its code and files with every tool it has. For your private use.	Craft Anything קורא את הקוד והקבצים שלו באמצעות כל הכלים שברשותו. לשימוש פרטי.
 Craft Anything reads the original's code, files and page source with every tool it has, and with Ghidra when it's installed.	Craft Anything קורא את הקוד, הקבצים וקוד המקור של הדף של המקור באמצעות כל הכלים שברשותו, ועם Ghidra כשהיא מותקנת.
 Craft Anything report.md	דוח Craft Anything.md
-Craft Anything's records, checks and anything it built in app/ are deleted. Your own files in the folder stay as they are.	הרישומים, הבדיקות וכל מה ש-Craft Anything בנה בתיקיית app/ נמחקים. הקבצים המקוריים בתיקייה נשארים כפי שהם.
+Craft Anything's records, checks and anything it built in app/ are deleted. Your own files in the folder stay as they are.	הרישומים והבדיקות של Craft Anything וכל מה שהתוכנה בנתה בתיקייה app/ נמחקים. קובצי המשתמש בתיקייה נשארים כפי שהם.
 Crash dump	קובץ קריסה (Crash dump)
 Create the project	יצירת הפרויקט
 Critical	קריטי
@@ -344,7 +344,7 @@ Delete it	מחיקה
 Delete the project	מחיקת הפרויקט
 Delete {name}?	למחוק את {name}?
 Deleted.	נמחק.
-Deleted. Your own files are still in the folder.	נמחק. הקבצים המקוריים עדיין נמצאים בתיקייה.
+Deleted. Your own files are still in the folder.	נמחק. קובצי המשתמש עדיין נמצאים בתיקייה.
 Delete…	מחיקה…
 Deliberately scrambled to make it hard to read, without changing what it does.	עורפל במכוון כדי להקשות על הקריאה, בלי לשנות את אופן הפעולה.
 Demangle Swift symbols	פענוח שמות סמלי Swift
@@ -615,7 +615,7 @@ Leave a path empty to use the managed install. We never need environment variabl
 Leave empty to use the one Craft Anything sets up.	יש להשאיר ריק כדי להשתמש בזו ש-Craft Anything מגדירה.
 Let a project generate assets	לאפשר לפרויקט ליצור נכסים
 Let's go	קדימה
-Lets the builder make realistic 3D models and textures for games, {model} a model, with a {budget} budget per project.	מאפשר לבנאי ליצור מודלים תלת-ממדיים וטקסטורות ריאליסטיות למשחקים, בעלות של {model} למודל, עם תקציב של {budget} לפרויקט.
+Lets the builder make realistic 3D models and textures for games, {model} a model, with a {budget} budget per project.	מאפשר לבונה ליצור מודלים תלת-ממדיים וטקסטורות במראה מציאותי למשחקים, בעלות של {model} למודל ועם תקציב של {budget} לפרויקט.
 Library resolution	פענוח ספריות
 Light copy: shares big files with the project	עותק קל: משתף קבצים גדולים עם הפרויקט
 Likeness	דמיון
@@ -884,7 +884,7 @@ Projects and builds	פרויקטים ותהליכי בנייה
 Property list	רשימת מאפיינים (Property list)
 Pseudo-C	פסאודו-C
 Purpose	מטרה
-Raise the asset budget	להגדיל את תקציב הנכסים
+Raise the asset budget	הגדלת תקציב הנכסים
 Raise the budget by {amount}	הגדלת התקציב ב-{amount}
 Raw machine code	קוד מכונה גולמי
 Read AI settings	לקרוא הגדרות AI
@@ -921,7 +921,7 @@ Refining rounds	סבבי ליטוש
 Refresh plugins	רענון תוספים
 Regions of a program file, each with one purpose: code, text, pictures, settings.	אזורים בקובץ תוכנית, שלכל אחד מהם מטרה אחת: קוד, טקסט, תמונות, הגדרות.
 Reload	טעינה מחדש
-Remember permission	זכור הרשאה
+Remember permission	שמירת הרשאה
 Remove	הסרה
 Remove a pin	הסרת הצמדה
 Remove a pinned build	הסרת בנייה מוצמדת
