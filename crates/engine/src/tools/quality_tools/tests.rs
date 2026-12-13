@@ -44,6 +44,25 @@ fn tighten_writes_only_with_approval_and_check_then_follows_the_marks() {
 }
 
 #[test]
+fn a_cancelled_tighten_does_not_save_a_partial_proposal() {
+    let (_d, ws) = project();
+    let adds = json!([
+        {"id": "warn", "measure": "warnings", "scope": ["workspace"]},
+        {"id": "size", "measure": "lines", "scope": ["app/src"]}
+    ]);
+    run(project_quality_tighten, json!({"project": ws.root, "add": adds, "warnings": 5, "approve": true})).unwrap();
+    let path = ws.root.join(marks::MARKS_FILE);
+    let before = std::fs::read(&path).unwrap();
+    let mut session = Session::new(crate::Settings::default());
+    let progress = |_| {};
+    let mut ctx = Ctx { tool: "t", session: &mut session, cancel: Default::default(), progress: &progress, caller: Caller::Cli };
+    ctx.cancel.cancel();
+    let result = project_quality_tighten(&mut ctx, json!({"project": ws.root, "warnings": 3, "approve": true}));
+    assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[test]
 fn an_approved_tighten_cannot_run_while_another_holds_the_marks() {
     let (_d, ws) = project();
     let add = json!({"id": "size", "measure": "lines", "scope": ["app/src"]});

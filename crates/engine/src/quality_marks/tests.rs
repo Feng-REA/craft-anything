@@ -444,6 +444,20 @@ fn a_mark_that_is_met_again_loses_its_exception() {
 }
 
 #[test]
+fn a_cleared_expired_exception_cannot_be_replaced_in_the_same_proposal() {
+    let mut state = current(mark("warn", Measure::Warnings, &["w"], 5.0));
+    state.marks[0].exception = Some(Exception { reason: "old".into(), expires: "2026-05-31".into() });
+    let request = NewException { id: "warn".into(), reason: "new".into(), days: 30 };
+    for measured in [5.0, 4.0] {
+        let proposal = propose(&state, &[], std::slice::from_ref(&request), &|_: &Mark| Reading::Value(measured), day("2026-06-01")).unwrap();
+        assert!(proposal.marks.marks[0].exception.is_none());
+        assert!(proposal.changes.iter().any(|c| c.action == Action::Refused));
+    }
+    let proposal = propose(&state, &[], &[request], &|_: &Mark| Reading::Value(6.0), day("2026-06-01")).unwrap();
+    assert_eq!(proposal.marks.marks[0].exception.as_ref().unwrap().reason, "new");
+}
+
+#[test]
 fn the_marks_and_their_lock_are_records_the_app_does_not_own() {
     let root = tempfile::tempdir().unwrap();
     let ws = crate::workspace::Workspace::create(root.path(), "Todos", "Recreate it", crate::workspace::TargetRef::None).unwrap();

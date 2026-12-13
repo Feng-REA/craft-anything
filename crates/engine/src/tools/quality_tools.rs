@@ -126,6 +126,7 @@ fn project_quality_tighten(ctx: &mut Ctx<'_>, params: serde_json::Value) -> Resu
     let excepts: Vec<NewException> = p.except.into_iter().map(|x| NewException { id: x.id, reason: x.reason, days: x.days }).collect();
     let read = |m: &marks::Mark| -> Reading { marks::measure(&ws.root, m, &inputs, &ctx.cancel) };
     let proposal = marks::propose(&current, &adds, &excepts, &read, today())?;
+    ctx.cancel.check()?;
     let changes_file = proposal.changes_file();
     let written = p.approve && changes_file;
     if written {

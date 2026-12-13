@@ -624,6 +624,7 @@ pub fn propose(
             read(m)
         }
     };
+    let mut cleared = std::collections::BTreeSet::new();
     for m in &mut marks.marks {
         let finding = evaluate(m, &read(m), today);
         let (mut action, to) = match (finding.status, finding.measured) {
@@ -633,6 +634,7 @@ pub fn propose(
         let mut detail = finding.detail;
         // A mark that is met has no regression left to excuse.
         if matches!(finding.status, Status::Improved | Status::Held) && m.exception.take().is_some() {
+            cleared.insert(m.id.clone());
             action = Action::Tightened;
             detail.push_str("; its exception is cleared");
         }
@@ -672,6 +674,10 @@ pub fn propose(
         let in_force = |e: &&Exception| NaiveDate::parse_from_str(&e.expires, "%Y-%m-%d").is_ok_and(|date| date >= today);
         if let Some(e) = stored.into_iter().chain(mark.exception.as_ref()).find(in_force) {
             changes.push(refuse(format!("an exception is in force until {}; it isn't renewed before it expires", e.expires)));
+            continue;
+        }
+        if cleared.contains(&x.id) {
+            changes.push(refuse("the mark is met and its exception was cleared in this run".into()));
             continue;
         }
         if reason.is_empty() || reason.len() > MAX_TEXT {
