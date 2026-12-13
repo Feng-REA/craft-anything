@@ -1818,6 +1818,12 @@ impl CraftApp {
             self.chat_using = usage::NowUsing::default();
             if let Some(mut c) = self.conversation.take() {
                 c.stop();
+                // Its last words were the last: nothing is left to say a reply has ended.
+                for item in &mut self.state.chat {
+                    if let ChatItem::Assistant { streaming, .. } = item {
+                        *streaming = false;
+                    }
+                }
             }
         }
     }
@@ -3893,6 +3899,7 @@ mod plan_news_tests {
         let mut app = demo::app(demo::engine(Mode::Beginner, true));
         app.state.backend = Some("Gone".into());
         app.conversation = Some(Box::new(Answer(Vec::new())));
+        app.state.chat.push(ChatItem::Assistant { text: "Half an ans".into(), backend: None, streaming: true });
         let snapshot = BackendSnapshot {
             read: app.backends_read + 1,
             backends: Vec::new(),
@@ -3905,5 +3912,6 @@ mod plan_news_tests {
         app.handle_done(jobs::Finished { job: 1, result: Ok(Done::Backends(snapshot)) });
         assert!(app.state.backend.is_none());
         assert!(app.conversation.is_none());
+        assert!(!app.state.chat.iter().any(|i| matches!(i, ChatItem::Assistant { streaming: true, .. })), "nothing more is coming");
     }
 }
