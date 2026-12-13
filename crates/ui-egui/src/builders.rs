@@ -437,6 +437,11 @@ pub fn built_by(app: &mut CraftApp, ui: &mut Ui) {
             }
         }
     });
+    // Opening the list looks for agents on this computer when nothing was found yet, so an
+    // installed agent (Mistral Vibe, say) shows up here without a separate Detect first.
+    if r.response.clicked() && app.detected.is_none() && !app.detecting {
+        app.detect_backends();
+    }
     widgets::named(r.response, "Built by");
     if let Some(p) = pick {
         app.state.make.ai = p;

@@ -188,10 +188,28 @@ mod tests {
     #[test]
     fn programmatic_mode_reads_the_message_from_stdin_or_a_file() {
         assert_eq!(args(false, &BackendOptions::default(), None, None), ["--output", "streaming", "-p"]);
-        let builder = BackendOptions { cli_model: Some("devstral-latest".into()), cli_thinking: Some(crate::Effort::High), args: vec!["--max-turns".into(), "50".into()], ..Default::default() };
+        let builder = BackendOptions {
+            cli_model: Some("devstral-latest".into()),
+            cli_thinking: Some(crate::Effort::High),
+            args: vec!["--max-turns".into(), "50".into()],
+            ..Default::default()
+        };
         assert_eq!(
             args(true, &builder, Some("0192f4c2-1234-7abc-8def-0123456789ab"), None),
-            ["--output", "streaming", "--auto-approve", "--model", "devstral-latest", "--thinking", "high", "--max-turns", "50", "--resume", "0192f4c2-1234-7abc-8def-0123456789ab", "-p"]
+            [
+                "--output",
+                "streaming",
+                "--auto-approve",
+                "--model",
+                "devstral-latest",
+                "--thinking",
+                "high",
+                "--max-turns",
+                "50",
+                "--resume",
+                "0192f4c2-1234-7abc-8def-0123456789ab",
+                "-p"
+            ]
         );
         let file = Path::new("C:\\temp\\craft-anything-message-1.txt");
         assert_eq!(args(false, &BackendOptions::default(), None, Some(file)).last().map(String::as_str), Some("C:\\temp\\craft-anything-message-1.txt"));
@@ -218,7 +236,9 @@ mod tests {
         ];
         let events: Vec<_> = lines.iter().flat_map(|v| p.line(&v.to_string())).collect();
         assert_eq!(p.run_session.as_deref(), Some("0192f4c2-1234-7abc-8def-0123456789ab"));
-        assert!(matches!(events.as_slice(), [AgentEvent::TextDelta { text }, AgentEvent::ToolStarted { .. }, AgentEvent::ToolFinished { ok: true, .. }] if text == "Built a page"));
+        assert!(
+            matches!(events.as_slice(), [AgentEvent::TextDelta { text }, AgentEvent::ToolStarted { .. }, AgentEvent::ToolFinished { ok: true, .. }] if text == "Built a page")
+        );
         assert_eq!((p.input_tokens, p.output_tokens), (10, 5));
         assert_eq!(p.cost_usd, Some(0.01));
         assert!(p.saw_result);

@@ -464,7 +464,16 @@ pub fn clients(host: &Host) -> Vec<Client> {
 
     // Mistral Vibe: user config in ~/.vibe/config.toml (or $VIBE_HOME), MCP servers under mcp_servers.
     let vibe_home = host.var("VIBE_HOME").unwrap_or_else(|| h.join(".vibe"));
-    add("vibe", "Mistral Vibe", vibe_home.join("config.toml"), vec![vibe_home.clone()], Format::Toml, vec!["mcp_servers"], Shape::VibeStdio, Some(vibe_home.join("skills")));
+    add(
+        "vibe",
+        "Mistral Vibe",
+        vibe_home.join("config.toml"),
+        vec![vibe_home.clone()],
+        Format::Toml,
+        vec!["mcp_servers"],
+        Shape::VibeStdio,
+        Some(vibe_home.join("skills")),
+    );
 
     // DeepSeek harness: its config is a patch list we don't edit automatically.
     let dsh = host.var("DSH_HOME").unwrap_or_else(|| h.join(".dsh"));
