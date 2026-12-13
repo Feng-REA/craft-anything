@@ -100,8 +100,8 @@ Add a folder…	הוספת תיקייה…
 Add a plugin	הוספת תוסף
 Add an AI brain and I'll read this evidence for you, answer follow-up questions and point at the proof.	יש להוסיף מודל AI כדי שאוכל לנתח את הראיות, לענות על שאלות המשך ולהציג את הראיות התומכות.
 Add an AI by its address	הוספת AI לפי כתובת
-Add another	הוספת נוסף
-Add it again, to choose another account's folder for it.	ניתן להוסיף אותו שוב, כדי לבחור עבורו תיקייה של חשבון אחר.
+Add another	הוספת מופע נוסף
+Add it again, to choose another account's folder for it.	אפשר להוסיף מופע נוסף ולבחור עבורו תיקייה של חשבון אחר.
 Add more info. The builder reads it at its next step.	ניתן להוסיף מידע נוסף. הבונה יקרא אותו בצעד הבא שלו.
 Add pictures	הוספת תמונות
 Add pictures of the original	הוספת תמונות של המקור
@@ -118,7 +118,7 @@ Allow generated assets	התרת נכסים מחוללים
 Allow once	אפשור הפעם בלבד
 Allowed for this project	אושר לשימוש בפרויקט הזה
 Allowed for this project.	אושר לשימוש בפרויקט הזה.
-Allowed in	מותר ב
+Allowed in	כלים שהותרו בפרויקט:
 Allowed once	אושר להפעלה אחת
 Allowed once.	אושר להפעלה אחת.
 Also list projects from	הצגת פרויקטים גם מתוך
@@ -203,7 +203,7 @@ Building	בתהליך בנייה
 Building needs a coding agent such as Claude Code, or an AI with an API key.	הבנייה דורשת סוכן תכנות כמו Claude Code, או AI עם מפתח API.
 Builds	תהליכי בנייה
 Builds and answers may use it again.	אפשר להשתמש בו שוב בתהליכי בנייה ובתשובות.
-Builds at once	מתחיל בבנייה מיד
+Builds at once	מספר תהליכי הבנייה במקביל
 Builds keep going without stopping to ask you before an action. The builder still never deletes outside its project, changes system settings or publishes anything, and stays within each project's asset budget.	תהליכי הבנייה נמשכים ללא עצירה לבקשת אישור לפני פעולה. גם במצב זה הבונה לעולם אינו מוחק דבר מחוץ לפרויקט שלו, אינו משנה הגדרות מערכת ואינו מפרסם דבר, ונשאר במסגרת תקציב הנכסים של כל פרויקט.
 Builds use this one. Click to choose automatically again.	תהליכי הבנייה משתמשים באפשרות זו. יש ללחוץ כדי לחזור לבחירה אוטומטית.
 Built by	נבנה על ידי
@@ -450,7 +450,7 @@ Frida instrumentation	אינסטרומנטציית Frida
 Frida processes	תהליכי Frida
 Frida session status	מצב הפעלת Frida
 From	מתוך
-Frozen copy	עותק קפוא
+Frozen copy	עותק מוקפא
 Function address	כתובת הפונקציה
 Function assembly	אסמבלי של הפונקציה
 Function dossier	תיק פונקציה
@@ -573,10 +573,10 @@ It's already open.	זה כבר פתוח.
 It's already open. Right-click it to open another copy.	כבר פתוח. לחיצה ימנית תפתח עותק נוסף.
 It's done	זה מוכן
 It's mine, or I'm allowed to look	זה שלי, או שמותר לי לבדוק
-Its copy is deleted, with anything it saved there. The project itself stays as it is.	העותק שלו נמחק, יחד עם כל מה שנשמר שם. הפרויקט עצמו נשאר כפי שהוא.
+Its copy is deleted, with anything it saved there. The project itself stays as it is.	העותק של הגרסה יימחק, לרבות כל הקבצים והנתונים שהתוכנה שמרה בו. הפרויקט עצמו יישאר ללא שינוי.
 Its folder is deleted with everything in it: what was built, the checks and the conversation.	התיקייה שלו נמחקת על כל תכולתה: מה שנבנה, הבדיקות והשיחה.
 Its own code	הקוד שלו עצמו
-Its own sign-in, settings and conversations: another folder is another account. Empty: its usual folder.	התחברות, הגדרות ושיחות משלו: תיקייה אחרת היא חשבון אחר. ריק: התיקייה הרגילה שלו.
+Its own sign-in, settings and conversations: another folder is another account. Empty: its usual folder.	לכל תיקייה התחברות, הגדרות ושיחות משלה. בחירת תיקייה אחרת מאפשרת שימוש בחשבון אחר. אם השדה ריק, נעשה שימוש בתיקיית ברירת המחדל.
 Java archive overview	סקירת ארכיון Java
 Java class	מחלקת Java
 Java method bytecode and pseudo-Java	בייט-קוד של מתודת Java ופסאודו-Java
@@ -600,10 +600,10 @@ Pick your project's folder	בחירת תיקיית הפרויקט
 That folder is empty. Pick the folder your project's files are in.	תיקייה זו ריקה. יש לבחור את התיקייה שבה נמצאים קובצי הפרויקט.
 Keep going without asking	המשך עבודה ללא בקשת אישור
 Keep it	להשאיר
-Keep it in the sidebar to open any time, whatever later builds change.	שמירה בסרגל הצד לפתיחה בכל עת, ללא קשר למה שבניות מאוחרות יותר ישנו.
+Keep it in the sidebar to open any time, whatever later builds change.	שמירת הגרסה בסרגל הצד כדי שיהיה אפשר לפתוח אותה בכל עת, גם לאחר שינויים בתהליכי בנייה עתידיים.
 Keep the build as it is and stop offering to carry on.	השארת הבנייה כפי שהיא והפסקת ההצעה להמשיך.
 Keep this version in the sidebar to open any time.	שמירת גרסה זו בסרגל הצד לפתיחה בכל עת.
-Keeps this version exactly as it is now. Later builds can't change or break it, and anything it saves stays with the copy.	שומר על הגרסה הזו בדיוק כפי שהיא. תהליכי בנייה עתידיים לא יוכלו לשנות או לפגוע בה, וכל מה שהיא שומרת יישאר בעותק.
+Keeps this version exactly as it is now. Later builds can't change or break it, and anything it saves stays with the copy.	הגרסה נשמרת בדיוק במצבה הנוכחי. תהליכי בנייה עתידיים לא ישנו אותה ולא יפגעו בה, וכל מה שהתוכנה תשמור יישאר בעותק.
 Key saved	המפתח נשמר
 Keyed archive	ארכיון מפתחות (Keyed archive)
 Kind	סוג
@@ -759,7 +759,7 @@ Now: {what} ({time})	עכשיו: {what} ({time})
 Objective-C classes	מחלקות Objective-C
 Objective-C protocols	פרוטוקולים של Objective-C
 Observe a JS runtime	לעקוב אחר זמן ריצה של JS
-Of this, {cost} was charged to an API key.	מתוך זה, {cost} חויב במפתח API.
+Of this, {cost} was charged to an API key.	מתוך סכום זה, {cost} חויב בגין שימוש במפתח API.
 Off	כבוי
 Ollama or LM Studio on another computer, or any service that speaks the OpenAI API.	Ollama או LM Studio במחשב אחר, או כל שירות שמדבר ב-OpenAI API.
 On	פועל
@@ -853,7 +853,7 @@ Pin removed.	ההצמדה הוסרה.
 Pin this build	הצמדת בנייה זו
 Pinned	מוצמד
 Pinned builds	בניות מוצמדות
-Pinned: {name}. Open it from the sidebar any time.	הוצמד: {name}. אפשר לפתוח אותו מסרגל הצד בכל עת.
+Pinned: {name}. Open it from the sidebar any time.	הגרסה הוצמדה: {name}. אפשר לפתוח אותה מסרגל הצד בכל עת.
 Plain words, big buttons, and I'll explain everything.	מילים פשוטות, כפתורים גדולים, ואני אסביר הכול.
 Plain words, short sentences, and every technical word explained.	מילים פשוטות, משפטים קצרים, וכל מונח טכני מוסבר.
 Plan	תוכנית
@@ -982,7 +982,7 @@ Save the picture	שמירת התמונה
 Save the report	שמירת הדוח
 Saved	נשמר
 Saved in	נשמר במיקום
-Saves space: copies the program and code, and shares dependencies and media with the project. A shared file rewritten in place changes here too.	חוסך מקום: מעתיק את התוכנית ואת הקוד, ומשתף תלויות ומדיה עם הפרויקט. קובץ משותף שנכתב מחדש במקומו משתנה גם כאן.
+Saves space: copies the program and code, and shares dependencies and media with the project. A shared file rewritten in place changes here too.	חיסכון במקום: התוכנה והקוד מועתקים, והתלויות וקובצי המדיה משותפים עם הפרויקט. כתיבה מחדש ישירות לקובץ משותף תשנה אותו גם בעותק.
 Say what you want	תיאור המבוקש
 Say what you want first.	יש לציין קודם מה מבוקש.
 This applies once you choose something to recreate above.	הגדרה זו חלה מרגע שבוחרים למעלה משהו לבנייה מחדש.
@@ -1108,7 +1108,7 @@ The built-in engines still show you everything they find.	המנועים המו�
 The clipboard can't be read:	לא ניתן לקרוא את לוח העריכה:
 The code	הקוד
 The code format Android apps use.	פורמט הקוד שאפליקציות Android משתמשות בו.
-The coding agent's estimate at API prices, not your bill. A subscription isn't charged this.	ההערכה של סוכן הקוד לפי מחירי API, לא החיוב בפועל. מנוי אינו מחויב בסכום זה.
+The coding agent's estimate at API prices, not your bill. A subscription isn't charged this.	זהו אומדן של סוכן התכנות לפי תעריפי API, ולא החיוב בפועל. סכום זה אינו נגבה במסגרת מנוי.
 The download keeps going in the background.	ההורדה ממשיכה לרוץ ברקע.
 The first instruction a program runs when it starts.	ההוראה הראשונה שתוכנית מריצה כשהיא מתחילה.
 The full toolset, evidence and logs.	מערך הכלים המלא, הראיות והיומנים.
