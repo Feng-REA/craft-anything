@@ -1329,6 +1329,14 @@ yet, and the quick start is how every new person begins.
       HAR so far); GraphQL and tRPC on real bundles (only hand-written minified shapes)
 - [ ] Check the Kimi Code, Factory Droid and WorkBuddy registrations in the real apps
 
+### R5.8 Build-practice checklist on Make
+Owner: open · Status: in progress
+- [ ] Ticked build practices (tests first, vertical slices, data-driven, SOLID, DDD, MVVM, ECS…)
+      on the Make screen, filtered by what is being made — architecture-heavy ones stay off games —
+      saved in the project's `craft.json` and told to the builder in its brief; set headless with
+      `project_practices_set` / listed with `project_practices_list`
+      — claimed: alexanderpino, branch feature/r5.8-build-practices
+
 ---
 
 ## M1 Extensibility
