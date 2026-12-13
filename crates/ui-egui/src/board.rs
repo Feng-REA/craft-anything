@@ -1,14 +1,19 @@
 //! The Board screen: every project in columns by where it stands — a kanban of what needs the
 //! person, what is waiting or in progress, and what is ready or paused. It's a view over the same
 //! projects as the sidebar's list (`project_list` already reports each one's status, waiting count
-//! and last activity, so headless sees the same board); opening a card opens the project.
+//! and last activity, so headless sees the same board). Clicking a card opens a live inspector panel
+//! on the right (plan progress, waiting questions, last check, time and cost), with the project's
+//! "Open project" action in it.
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::make::{ago, project_icon, status_shown};
 use crate::theme::{self, Tokens};
 use crate::{CraftApp, icons, widgets};
+use craft_anything_engine::feed;
+use craft_anything_engine::inbox::Inbox;
 use craft_anything_engine::workspace::Workspace;
 use egui::{RichText, Sense, Ui, Vec2};
+use std::path::PathBuf;
 
 /// Columns left to right, in the order work flows through them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +70,10 @@ fn column_index(c: Column) -> usize {
 const COLUMN_W: f32 = 264.0;
 /// A project card's height: name, request and last-activity line.
 const CARD_H: f32 = 76.0;
+/// The inspector panel's width on the right of the board.
+const INSPECTOR_W: f32 = 320.0;
+/// The clicked card whose inspector is open, in the context.
+const SELECTED_ID: &str = "board-selected-card";
 
 pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
@@ -72,7 +81,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(theme::heading(tr("Board"), theme::TITLE));
-            widgets::caption(ui, "Every project, grouped by where it stands.");
+            widgets::caption(ui, "Every project, grouped by where it stands. Click a card for its live details.");
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icons::button(ui, "refresh-cw", theme::ControlSize::Small, false, "Look for projects again").clicked() {
@@ -85,10 +94,30 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         widgets::empty_state(ui, "sparkles", "Nothing made yet.", "What you make shows up here, grouped by where it stands.");
         return;
     }
-    // A clone, so the cards can open projects (a `&mut app`) while the columns hold their rows.
+    // A clone, so the cards can select (a `&mut app`) while the columns hold their rows.
     let projects: Vec<Workspace> = app.projects.clone();
     let refs: Vec<&Workspace> = projects.iter().collect();
     let columns = group(app, &t, &refs);
+    // The clicked card's inspector, docked on the right; Esc closes it, and it closes itself if
+    // the project is gone from the list.
+    let mut selected: Option<PathBuf> = ui.ctx().data_mut(|d| d.get_temp(egui::Id::unique(SELECTED_ID)));
+    if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        selected = None;
+    }
+    if selected.as_ref().is_some_and(|r| !app.projects.iter().any(|w| &w.root == r)) {
+        selected = None;
+    }
+    if let Some(root) = selected.clone() {
+        egui::Panel::right("board-inspector")
+            .exact_size(INSPECTOR_W)
+            .frame(egui::Frame::new().fill(t.canvas).inner_margin(theme::pad::ROOMY))
+            .show(ui, |ui| inspector(app, ui, &root, &mut selected));
+        if let Some(r) = &selected {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(SELECTED_ID), r.clone()));
+        } else {
+            ui.ctx().data_mut(|d| d.remove::<PathBuf>(egui::Id::unique(SELECTED_ID)));
+        }
+    }
     egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = theme::space::MD;
@@ -96,6 +125,132 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
                 column(ui, app, &t, *col, items);
             }
         });
+    });
+}
+
+/// What the inspector shows about one project, read from its files at most once a second while the
+/// panel is open, so a running build's plan and waiting count update live.
+#[derive(Debug, Clone, Default)]
+struct CardDetail {
+    /// The plan's steps: (done, total, what the current step says).
+    plan: Option<(usize, usize, String)>,
+    questions: usize,
+    approvals: usize,
+    /// The last check: (passed, its note).
+    check: Option<(bool, String)>,
+    /// Whether any build time or cost is known yet (then the rows show).
+    has_usage: bool,
+    worked: String,
+    cost: String,
+}
+
+fn load_detail(ws: &Workspace) -> CardDetail {
+    let plan = feed::visible_plan(&feed::load(ws)).map(|steps| {
+        let done = steps.iter().filter(|s| s.status == feed::PlanStatus::Done).count();
+        let doing = steps.iter().find(|s| s.status == feed::PlanStatus::Doing).map(|s| s.doing.clone()).unwrap_or_default();
+        (done, steps.len(), doing)
+    });
+    let pending = Inbox::new(ws.inbox_dir()).pending();
+    let questions = pending.iter().filter(|r| r.kind == craft_anything_engine::inbox::RequestKind::Question).count();
+    let approvals = pending.len() - questions;
+    let check = ws.manifest.checks.last().map(|c| (c.passed, c.note.clone()));
+    let usage = saved_usage(ws);
+    let has_usage = usage.work_ms > 0 || usage.cost_usd > 0.0;
+    let worked = crate::usage::duration_words(std::time::Duration::from_millis(usage.work_ms));
+    let cost = crate::usage::cost_words(usage.cost_usd);
+    CardDetail { plan, questions, approvals, check, has_usage, worked, cost }
+}
+
+/// The project's saved usage, read now; a missing or unreadable record counts as nothing known.
+fn saved_usage(ws: &Workspace) -> craft_anything_engine::workspace::ProjectUsage {
+    match craft_anything_engine::workspace::ProjectUsage::read(&ws.root) {
+        craft_anything_engine::workspace::UsageRead::Known(u) => u,
+        _ => Default::default(),
+    }
+}
+
+/// The inspector panel for the clicked card: live status, plan, waiting answers, last check, and
+/// what the builds have worked and cost so far, with the action to open the project.
+fn inspector(app: &mut CraftApp, ui: &mut Ui, root: &std::path::Path, selected: &mut Option<PathBuf>) {
+    let t = Tokens::get(ui.ctx());
+    let Some(ws) = app.projects.iter().find(|w| w.root == *root).cloned() else {
+        *selected = None;
+        return;
+    };
+    let m = &ws.manifest;
+    // Reload the from-disk detail at most once a second, and repaint on that cadence while open, so
+    // a running build's progress shows live.
+    let now = ui.ctx().input(|i| i.time);
+    let detail: CardDetail = ui.ctx().data_mut(|d| {
+        let id = egui::Id::unique(("board-detail", root));
+        match d.get_temp::<(f64, CardDetail)>(id) {
+            Some((at, det)) if now - at < 1.0 => det,
+            _ => {
+                let det = load_detail(&ws);
+                d.insert_temp(id, (now, det.clone()));
+                det
+            }
+        }
+    });
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+    let (label, fg, bg) = status_shown(app, &ws, &t);
+    ui.horizontal(|ui| {
+        icons::show(ui, project_icon(m), theme::icon::LG, t.icon);
+        ui.add(egui::Label::new(RichText::new(&m.name).font(theme::semibold(theme::CARD))).truncate());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            widgets::pill(ui, label, fg, bg);
+        });
+    });
+    ui.add(egui::Label::new(RichText::new(&m.request).size(theme::SMALL).color(t.text_dim)).wrap());
+    if !m.note.is_empty() {
+        ui.label(RichText::new(&m.note).size(theme::SMALL).color(t.text_faint));
+    }
+    ui.add_space(theme::space::MD);
+    ui.separator();
+    ui.add_space(theme::space::SM);
+    if let Some((done, total, doing)) = &detail.plan {
+        ui.horizontal(|ui| {
+            widgets::caption(ui, "Plan");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                widgets::caption(ui, &trf("{n} of {total} steps", &[("n", &done.to_string()), ("total", &total.to_string())]));
+            });
+        });
+        ui.add(widgets::ProgressBar::new(Some(*done as f32 / *total as f32)).size(Vec2::new(ui.available_width(), 8.0)));
+        if !doing.is_empty() {
+            ui.label(RichText::new(doing).size(theme::SMALL).color(t.text_dim));
+        }
+    } else {
+        widgets::caption(ui, "Plan");
+        ui.label(RichText::new(tr("No plan yet.")).size(theme::SMALL).color(t.text_faint));
+    }
+    ui.add_space(theme::space::MD);
+    widgets::stat_row(ui, "Builder", m.builder.as_deref().unwrap_or("Automatic"));
+    if detail.questions > 0 {
+        widgets::stat_row(ui, "Waiting", &trf("{n} questions waiting", &[("n", &detail.questions.to_string())]));
+    }
+    if detail.approvals > 0 {
+        widgets::stat_row(ui, "Waiting", &trf("{n} approvals waiting", &[("n", &detail.approvals.to_string())]));
+    }
+    if let Some((passed, note)) = &detail.check {
+        let r = widgets::stat_row(ui, "Last check", if *passed { "Passed" } else { "Didn't pass" });
+        if !note.is_empty() {
+            r.on_hover_text(note);
+        }
+    }
+    if detail.has_usage {
+        widgets::stat_row(ui, "Worked", &detail.worked);
+        widgets::stat_row(ui, "AI cost", &detail.cost);
+    }
+    widgets::stat_row(ui, "Updated", &ago(m.updated_ms));
+    ui.add_space(theme::space::LG);
+    ui.horizontal(|ui| {
+        if widgets::primary(ui, "Open project").clicked() {
+            app.open_workspace(ws);
+            *selected = None;
+        }
+        if widgets::secondary(ui, None, "Close").clicked() {
+            *selected = None;
+        }
     });
 }
 
@@ -124,24 +279,19 @@ fn column(ui: &mut Ui, app: &mut CraftApp, t: &Tokens, col: Column, items: &[&Wo
                 if items.is_empty() {
                     ui.label(RichText::new(tr("Nothing here.")).size(theme::SMALL).color(t.text_faint));
                 }
-                let mut open = None;
                 for ws in items {
-                    if card(ui, app, t, ws) {
-                        open = Some((*ws).clone());
-                    }
+                    card(ui, app, t, ws);
                     ui.add_space(theme::space::XS);
-                }
-                if let Some(ws) = open {
-                    app.open_workspace(ws);
                 }
             });
     });
 }
 
-/// One project card: icon, name, status pill, the request and when it was last touched. True when
-/// clicked. A 24 px-minimum target with a focus ring and its state in the accessibility tree —
-/// the status is always in words too, never only the dot or colour.
-fn card(ui: &mut Ui, app: &mut CraftApp, t: &Tokens, ws: &Workspace) -> bool {
+/// One project card: icon, name, status pill, the request and when it was last touched. Clicking
+/// selects the card (the inspector on the right shows its live details); right-click offers
+/// rename/duplicate/delete, as in the sidebar's list. A 24 px-minimum target with a focus ring and
+/// its state in the accessibility tree — the status is always in words too, never only the colour.
+fn card(ui: &mut Ui, app: &mut CraftApp, t: &Tokens, ws: &Workspace) {
     let m = &ws.manifest;
     let (label, fg, bg) = status_shown(app, ws, t);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CARD_H), Sense::click());
@@ -183,7 +333,9 @@ fn card(ui: &mut Ui, app: &mut CraftApp, t: &Tokens, ws: &Workspace) -> bool {
     let r = resp.on_hover_text(hover).on_hover_cursor(egui::CursorIcon::PointingHand);
     // Right-click: rename, duplicate or delete it, as in the sidebar's list.
     r.context_menu(|ui| crate::manage::menu(app, ui, ws));
-    r.clicked()
+    if r.clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(SELECTED_ID), ws.root.clone()));
+    }
 }
 
 #[cfg(test)]
@@ -233,7 +385,7 @@ mod tests {
     }
 
     /// The board's cards are real buttons in the accessibility tree, named with the project and
-    /// its status, and clicking one opens the project.
+    /// its status; clicking one opens its live inspector, whose "Open project" opens the project.
     #[test]
     fn board_cards_are_accessible_and_open_their_project() {
         use crate::state::Screen;
@@ -261,8 +413,11 @@ mod tests {
         for label in ["example.com, Interrupted", "Snake, Ready", "Notes, Needs you"] {
             h.get_by_role_and_label(egui::Role::Button, label);
         }
-        // Clicking a card opens that project.
+        // Clicking a card opens its inspector with the live details and the open action.
         h.get_by_role_and_label(egui::Role::Button, "Snake, Ready").click();
+        h.run();
+        h.get_by_role_and_label(egui::Role::Button, "Open project");
+        h.get_by_role_and_label(egui::Role::Button, "Open project").click();
         h.run();
         let app = h.into_state();
         assert_eq!(app.state.screen, Screen::Project);

@@ -3022,9 +3022,13 @@ per PR.
 Owner: open · Status: in progress
 - [ ] A Board screen (sidebar row "Board"): every project in columns by where it stands — Needs
       you, Waiting, In progress, Ready, Paused — with cards showing name, request, status pill and
-      last activity; clicking a card opens the project, right-click offers rename/duplicate/delete.
-      A view over `project_list`, which already reports `status`, `waiting` and `updated_ms`, so
-      headless sees the same board; no new file format
+      last activity; right-click offers rename/duplicate/delete. A view over `project_list`, which
+      already reports `status`, `waiting` and `updated_ms`, so headless sees the same board; no new
+      file format
+      — claimed: alexanderpino, branch feature/r2.13-projects-board
+- [ ] Clicking a card opens a live inspector panel on the right: plan progress (reloaded once a
+      second while open, so a running build updates), waiting questions/approvals, last check,
+      worked time and AI cost, and the "Open project" action
       — claimed: alexanderpino, branch feature/r2.13-projects-board
 
 ---
