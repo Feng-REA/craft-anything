@@ -221,5 +221,6 @@ Set a project's build practices
 Tools to use (optional)
 Tick the ArtCraft apps the builder may call on. Ones that aren't installed are greyed out — get them with the ArtCraft Launcher and they light up.
 Recheck
+Tick every one in this group
 List companion tools
 Set a project's companion tools
