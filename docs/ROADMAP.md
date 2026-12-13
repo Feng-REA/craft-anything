@@ -3036,6 +3036,21 @@ per PR.
 - [ ] A failed paid call to Scenario or ElevenLabs is still counted, as fal's is (#2725)
 - [ ] A live run of each provider with a real key (R5.7)
 
+### R2.13 Projects board
+Owner: open · Status: in progress
+- [ ] A Board screen (sidebar row "Board"): every project in columns by where it stands — Needs
+      you, Waiting, In progress, Ready, Paused — with cards showing name, request, status pill and
+      last activity; right-click offers rename/duplicate/delete. A view over `project_list`, which
+      already reports `status`, `waiting` and `updated_ms`, so headless sees the same board; no new
+      file format
+      — claimed: alexanderpino, branch feature/r2.13-projects-board
+- [ ] Clicking a card opens a live inspector panel on the right: plan progress (reloaded once a
+      second while open, so a running build updates), waiting questions/approvals, last check,
+      worked time and AI cost, and the "Open project" action; the details scroll when they're
+      taller than the window (the header and the action stay put), and the classic X in the
+      top-right corner (or Esc) closes it
+      — claimed: alexanderpino, branch feature/r2.13-projects-board
+
 ---
 
 ## M3 Engine depth

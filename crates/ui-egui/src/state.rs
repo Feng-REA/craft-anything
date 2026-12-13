@@ -23,6 +23,8 @@ pub enum Screen {
     /// Advanced mode's workbench: every tool on the open target. Projects and their builds keep
     /// their own screens beside it, so nothing being built goes out of sight.
     Workbench,
+    /// Every project in columns by status (R2.13): what needs the person, what's running, ready.
+    Board,
 }
 
 /// What the person is about to make (the Home prompt).

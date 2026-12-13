@@ -252,6 +252,31 @@ fn main() {
             a
         });
     }
+    // The Board (R2.13): the demo projects in their status columns, one card's live inspector open.
+    if want("beginner-board") {
+        render_then(
+            &out,
+            "beginner-board",
+            w,
+            h,
+            scale,
+            || {
+                let mut a = demo::app(demo::engine(Mode::Beginner, true));
+                demo::fill_projects(&mut a);
+                a.state.screen = Screen::Board;
+                a
+            },
+            |h| {
+                use egui_kittest::kittest::Queryable;
+                // The sidebar row has the same label; click the card, right of the sidebar.
+                h.query_all_by_role_and_label(egui::Role::Button, "example.com, Interrupted")
+                    .find(|n| n.rect().center().x > 300.0)
+                    .expect("the board card")
+                    .click();
+                h.run();
+            },
+        );
+    }
     if want("project") {
         render(&out, "project", w, h, scale, || {
             let mut a = demo::app(demo::engine(Mode::Beginner, true));

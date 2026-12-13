@@ -60,6 +60,10 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             app.state.screen = Screen::Workbench;
             app.ensure_rail_loaded();
         }
+        // Every project in columns by where it stands (R2.13).
+        if row(ui, "workflow", "Board", None, app.state.screen == Screen::Board).clicked() {
+            app.state.screen = Screen::Board;
+        }
         section_gap(ui, fold, 18.0);
         // Pinned builds, between the screens and the projects, to open in one click.
         crate::pins::section(app, ui, fold);
@@ -197,4 +201,55 @@ pub(crate) fn row(ui: &mut Ui, icon: &str, label: &str, status: Option<(egui::Co
     widgets::focus_ring(ui, &resp, rect);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &name));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_anything_engine::workspace::{Status, TargetRef, Workspace};
+    use egui_kittest::kittest::Queryable;
+
+    /// With more projects than fit, the sidebar's list scrolls: a row that starts below the
+    /// window comes up on a wheel scroll over the list.
+    #[test]
+    fn the_project_list_scrolls_when_it_overflows() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let mut keep = Vec::new();
+        for i in 0..30 {
+            let d = tempfile::tempdir().unwrap();
+            let mut ws = Workspace::create(d.path(), &format!("Project {i:02}"), "a thing", TargetRef::None).unwrap();
+            ws.set_status(Status::Ready, "").unwrap();
+            keep.push(d);
+            app.projects.push(ws);
+        }
+        let mut initialized = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 480.0)).build_ui_state(
+            |ui, app: &mut CraftApp| {
+                if !initialized {
+                    CraftApp::setup_context(ui.ctx());
+                    ui.ctx().request_repaint();
+                    initialized = true;
+                }
+                app.show(ui);
+            },
+            app,
+        );
+        h.run();
+        let label = "Project 29, Ready";
+        let before = h.get_by_role_and_label(egui::Role::Button, label).rect();
+        assert!(before.top() > 480.0, "the last project starts below the window: {before:?}");
+        // Hover over the first project's row — inside the list's scroll viewport — and wheel down.
+        let first = h.get_by_role_and_label(egui::Role::Button, "Project 00, Ready").rect();
+        h.hover_at(first.center());
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -30.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(10);
+        let after = h.get_by_role_and_label(egui::Role::Button, label).rect();
+        assert!(after.top() < before.top(), "the wheel scroll moved the list: {before:?} -> {after:?}");
+    }
 }
