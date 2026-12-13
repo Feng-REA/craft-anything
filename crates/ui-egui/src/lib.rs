@@ -1814,6 +1814,8 @@ impl CraftApp {
     fn select_backend(&mut self, name: Option<String>) {
         if self.state.backend != name {
             self.state.backend = name;
+            // Its model was the last AI's.
+            self.chat_using = usage::NowUsing::default();
             if let Some(mut c) = self.conversation.take() {
                 c.stop();
             }
@@ -2084,6 +2086,7 @@ impl CraftApp {
         self.backends_read = read;
         if self.state.backend.as_ref().is_some_and(|n| !backends.iter().any(|c| &c.name == n)) {
             self.state.backend = None;
+            self.chat_using = usage::NowUsing::default();
         }
         self.backends = backends;
         // While role choices are being saved, or when this read was started before the last save
@@ -3875,5 +3878,15 @@ mod plan_news_tests {
         app.conversation = Some(Box::new(Answer(vec![vec![news]])));
         app.poll_conversation();
         assert_eq!(app.plans.keys().collect::<Vec<_>>(), [&old]);
+    }
+    #[test]
+    fn the_reported_model_goes_with_its_ai() {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.state.backend = Some("Claude".into());
+        app.chat_using.model = Some("claude-opus-5-5".into());
+        app.choose_backend(app.state.backend.clone());
+        assert!(app.chat_using.model.is_some(), "the same AI keeps it");
+        app.choose_backend(None);
+        assert_eq!(app.chat_using.model, None);
     }
 }
