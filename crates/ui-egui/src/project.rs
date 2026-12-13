@@ -612,7 +612,7 @@ impl CraftApp {
                     // Not one the person paused: they're here.
                     if !paused {
                         // Which run this was, to tell whether another has taken its place.
-                        ended.push((root.clone(), *ok, self.runs.get(root).map(RebuildRun::started)));
+                        ended.push((root.clone(), *ok, self.runs.get(root).map(RebuildRun::started), index < already_displayed));
                     }
                     self.asking.remove(root);
                     clock.saved_again(root, false);
@@ -671,8 +671,10 @@ impl CraftApp {
         }
         // Said only once nothing more is coming: a note left for the builder starts another run.
         // Not `is_running`: a run reports its end a moment before it is seen to have stopped.
-        for (root, ok, was) in ended {
-            if self.runs.get(&root).map(RebuildRun::started) == was && self.runs.position(&root).is_none() {
+        for (root, ok, was, set_aside) in ended {
+            // An end set aside is of a run that had stopped: one working there now took its place.
+            let replaced = self.runs.get(&root).map(RebuildRun::started) != was || (set_aside && self.runs.is_running(&root));
+            if !replaced && self.runs.position(&root).is_none() {
                 let name = folder_name(&root);
                 self.notices.push(if ok {
                     trf("{name}: the work is done.", &[("name", &name)])
@@ -3165,6 +3167,22 @@ mod tests {
         runs.finishing(&ws.root);
         app.poll_run();
         assert_eq!(app.notices.len(), 1, "{:?}", app.notices);
+        app.runs.stop_all();
+    }
+
+    /// Reopening the conversation sets a finished run's last events aside for the next poll.
+    #[test]
+    fn a_run_replaced_before_its_end_is_taken_in_is_not_announced() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        runs.finish(&ws.root);
+        app.read_conversation(&ws);
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        app.poll_run();
+        assert!(app.notices.is_empty(), "{:?}", app.notices);
         app.runs.stop_all();
     }
 
