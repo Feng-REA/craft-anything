@@ -1217,18 +1217,32 @@ fn minutes_words(minutes: u64) -> String {
     }
 }
 
-/// A limit's name and its drop-down, the drop-down named by the label beside it. While a change
-/// to it is being saved (`saving`) it can't be opened, so the last choice is the one saved.
-fn limit_choice(ui: &mut Ui, label: &str, id: &str, selected: String, saving: bool, add: impl FnOnce(&mut Ui)) {
+/// A limit's name and its drop-down, the drop-down named by its label: beside it when both fit,
+/// else under it. `choices` are the texts its list shows. While a change to it is being saved
+/// (`saving`) it can't be opened, so the last choice is the one saved.
+fn limit_choice(ui: &mut Ui, label: &str, id: &str, selected: String, choices: &[String], saving: bool, add: impl FnOnce(&mut Ui)) {
     let t = Tokens::get(ui.ctx());
-    // Under its label and cut to the panel: a longer choice (another language's) would widen the
-    // panel, which then slides under the feed (#2943).
-    ui.vertical(|ui| {
-        let name = ui.label(RichText::new(tr(label)).color(t.text));
-        let width = ui.available_width();
+    let name = RichText::new(tr(label)).color(t.text);
+    // As wide as its longest choice, so picking another doesn't move it, and never past the card:
+    // one that ran past it widened the project's side panel, and the feed was drawn over the
+    // panel's left edge (#2943). egui doesn't move a drop-down under its name by itself.
+    let spacing = ui.spacing();
+    let chrome = 2.0 * spacing.button_padding.x + spacing.icon_width + spacing.icon_spacing;
+    let widest = choices.iter().chain([&selected]).map(|c| widgets::label_galley(ui, c, widgets::CONTROL_TEXT, t.text).size().x).fold(0.0_f32, f32::max);
+    let width = (widest + chrome).ceil();
+    let name_width =
+        egui::WidgetText::from(name.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x;
+    let beside = name_width + spacing.item_spacing.x + width <= ui.available_width();
+    let row = |ui: &mut Ui| {
+        let name = ui.label(name);
         let r = ui.add_enabled_ui(!saving, |ui| widgets::combo(ui, widgets::dropdown(id), width, selected, add).response).inner;
         r.labelled_by(name.id).on_disabled_hover_text(tr("Saving the last change…"));
-    });
+    };
+    if beside {
+        widgets::control_line(ui, row);
+    } else {
+        ui.vertical(row);
+    }
 }
 
 /// A plain note under a limit.
@@ -1248,15 +1262,17 @@ fn limits_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     // The spending limit, and what API keys were billed so far.
     let limit = m.build_budget();
     let shown = limit.map_or_else(|| tr("No limit"), |usd| format!("${usd:.2}"));
+    let amounts = SPENDING_CHOICES.map(|usd| format!("${usd:.2}"));
+    let choices: Vec<String> = std::iter::once(tr("No limit")).chain(amounts.iter().cloned()).collect();
     let mut pick_budget = None;
     let saving = app.limit_jobs.contains_key(BUILD_BUDGET_TOOL);
-    limit_choice(ui, "Spending limit", "project-build-budget", shown, saving, |ui| {
-        if widgets::menu_item(ui, limit.is_none(), tr("No limit")).clicked() && limit.is_some() {
+    limit_choice(ui, "Spending limit", "project-build-budget", shown, &choices, saving, |ui| {
+        if widgets::menu_item(ui, limit.is_none(), choices[0].clone()).clicked() && limit.is_some() {
             pick_budget = Some(None);
         }
-        for usd in SPENDING_CHOICES {
+        for (usd, words) in SPENDING_CHOICES.into_iter().zip(&amounts) {
             let on = limit.is_some_and(|l| (l - usd).abs() < 0.005);
-            if widgets::menu_item(ui, on, format!("${usd:.2}")).clicked() && !on {
+            if widgets::menu_item(ui, on, words.clone()).clicked() && !on {
                 pick_budget = Some(Some(usd));
             }
         }
@@ -1306,16 +1322,18 @@ fn limits_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         Some(_) => minutes_words(in_effect),
         None => trf("{time}, from Settings", &[("time", &minutes_words(in_effect))]),
     };
+    let times = COMMAND_CHOICES.map(|minutes| minutes_words(u64::from(minutes)));
+    let choices: Vec<String> =
+        std::iter::once(trf("From Settings ({time})", &[("time", &minutes_words(settings_minutes))])).chain(times.iter().cloned()).collect();
     let mut pick_minutes = None;
     let saving = app.limit_jobs.contains_key(COMMAND_LIMIT_TOOL);
-    limit_choice(ui, "Command time limit", "project-command-limit", shown, saving, |ui| {
-        let from_settings = trf("From Settings ({time})", &[("time", &minutes_words(settings_minutes))]);
-        if widgets::menu_item(ui, own.is_none(), from_settings).clicked() && own.is_some() {
+    limit_choice(ui, "Command time limit", "project-command-limit", shown, &choices, saving, |ui| {
+        if widgets::menu_item(ui, own.is_none(), choices[0].clone()).clicked() && own.is_some() {
             pick_minutes = Some(None);
         }
-        for minutes in COMMAND_CHOICES {
+        for (minutes, words) in COMMAND_CHOICES.into_iter().zip(&times) {
             let on = own == Some(minutes);
-            if widgets::menu_item(ui, on, minutes_words(u64::from(minutes))).clicked() && !on {
+            if widgets::menu_item(ui, on, words.clone()).clicked() && !on {
                 pick_minutes = Some(Some(minutes));
             }
         }
@@ -2986,7 +3004,8 @@ mod tests {
                     // An action longer than the panel, as some languages make them.
                     widgets::card(&t).inner_margin(theme::pad::TIGHT).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        widgets::action_row(ui, "paperclip", "Aggiungi tutte le immagini dell'originale che hai", false);
+                        let row = widgets::action_row(ui, "paperclip", "Aggiungi tutte le immagini dell'originale che hai", false);
+                        assert!(row.rect.height() > theme::ControlSize::Medium.height(), "the whole label shows, on two lines");
                     });
                     assert!(ui.min_rect().width() <= width + 0.5, "{} wider than {width}", ui.min_rect().width());
                 } else {

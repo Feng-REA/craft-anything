@@ -1028,6 +1028,12 @@ sizes, and titles sat above the control's middle. Every control takes its height
 (which also clears a parent's text style), one-line fields through `widgets::field`, rows through
 `control_row`/`control_line`, and a link beside small text through `link_sized`. Measure the
 rendered pixels of a whole screen in both modes, not one control.
+It happened again on the project page (#2943): a build limit's name and egui's own drop-down sat
+in a wrapping row, which doesn't move a drop-down to the next line, and an action row took its
+whole label in some translations, so the side panel's cards ran past it. egui trims a right
+`Panel` that grew past its size from its left edge, so the feed was drawn over the panel's left
+edge rather than the panel being cut on the right. `tests/side_panel.rs` checks the panel in
+every language.
 
 **Long content above a fixed prompt box.** Answers to questions were cards between the feed and
 the prompt box, sized to their text; the feed got what was left, so a long answer squeezed it and
