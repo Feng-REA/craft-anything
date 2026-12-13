@@ -15,6 +15,10 @@ impl AppKind {
     pub const ID: &'static str = "app";
 }
 
+/// Words in a request that ask for a program with no window (#2920).
+const CONSOLE_WORDS: &[&str] =
+    &[" console program ", " console app ", " console application ", " command line ", " cli ", " terminal program ", " terminal app "];
+
 impl TargetKind for AppKind {
     fn id(&self) -> &'static str {
         Self::ID
@@ -34,13 +38,12 @@ impl TargetKind for AppKind {
         Some(1)
     }
 
-    /// A console program is rebuilt as one; anything else as a windowed app. Telling them apart
-    /// reads the program, so only in Deep mode.
+    /// A console program is rebuilt as one; anything else as a windowed app. The request may say
+    /// so; otherwise telling them apart reads the program, so only in Deep mode.
     fn default_stack(&self, cx: &DetectCx) -> &'static str {
-        match cx.target {
-            TargetRef::Local { path } if cx.deep && runs::is_console(&locate(path, false).0) => "Rust (console)",
-            _ => "Rust + egui (eframe)",
-        }
+        let console = CONSOLE_WORDS.iter().any(|w| cx.words.contains(w))
+            || matches!(cx.target, TargetRef::Local { path } if cx.deep && runs::is_console(&locate(path, false).0));
+        if console { "Rust (console)" } else { "Rust + egui (eframe)" }
     }
 
     fn goal(&self) -> &'static str {

@@ -525,6 +525,26 @@ fn a_new_project_keeps_the_persons_asset_choice() {
 }
 
 #[test]
+fn an_engine_default_still_follows_what_the_request_asks_for() {
+    let d = tempfile::tempdir().unwrap();
+    let settings = craft_anything_engine::Settings::default();
+    let stack = |request: &str, with: &str| {
+        let ws = project::new_project(&settings, "-", request, project::Place::In(d.path()), Some(with), false, None).unwrap();
+        Workspace::open(&ws.root).unwrap().manifest.stack
+    };
+    assert_eq!(stack("A console program that prints a multiplication table", "rust"), "Rust (console)");
+    assert_eq!(stack("A command-line tool that renames photos", "rust"), "Rust (console)");
+    assert_eq!(stack("A notes app", "rust"), "Rust + egui (eframe)");
+    // Anything else keeps the engine's game default.
+    assert_eq!(stack("Make something", "rust"), "Rust + macroquad");
+    assert_eq!(stack("A snake game", "rust"), "Rust + macroquad");
+    assert_eq!(stack("A snake game", "unreal"), "Unreal Engine");
+    assert_eq!(stack("A snake game", "godot"), "Godot");
+    // A stack named in full is kept as it is.
+    assert_eq!(stack("A console program", "Rust + macroquad"), "Rust + macroquad");
+}
+
+#[test]
 fn the_assets_note_reads_prices_from_the_asset_table() {
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Game", "A snake game", TargetRef::None).unwrap();
