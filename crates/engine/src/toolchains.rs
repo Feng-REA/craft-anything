@@ -182,7 +182,15 @@ impl Toolchain {
     /// Whether `errors`, the run's standard error, says the tests didn't build or the harness
     /// didn't start. Test messages are not read here: libtest prints them to standard output.
     pub fn shows_broken_tests(&self, errors: &str) -> bool {
-        errors.lines().map(str::trim_start).any(|l| self.broken_text.iter().any(|b| l.starts_with(b.as_str())))
+        static ANSI: OnceLock<Result<regex::Regex, regex::Error>> = OnceLock::new();
+        let ansi = match ANSI.get_or_init(|| regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]")) {
+            Ok(ansi) => ansi,
+            Err(error) => {
+                eprintln!("Cannot parse terminal colours: {error}");
+                return false;
+            }
+        };
+        ansi.replace_all(errors, "").lines().map(str::trim_start).any(|l| self.broken_text.iter().any(|b| l.starts_with(b.as_str())))
     }
 
     /// Whether one of the files that name it is in `dir`.
@@ -320,6 +328,14 @@ fn runnable_jar(jar: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_build_diagnostics_are_recognised_with_ansi_colour() {
+        let rust = catalogue().iter().find(|tool| tool.name == "Rust").unwrap();
+        assert!(rust.shows_broken_tests("\x1b[1m\x1b[91merror[E0425]\x1b[0m\x1b[1m: cannot find value\x1b[0m\n"));
+        assert!(rust.shows_broken_tests("\x1b[1m\x1b[91merror\x1b[0m: could not compile `fixture`\n"));
+        assert!(!rust.shows_broken_tests("note: error[E0425] is an example\n"));
+    }
 
     /// Every catalogue row still has its original build/test commands and valid launch recipes.
     #[test]
