@@ -88,7 +88,9 @@ pub enum RunEvent {
     Agent(AgentEvent),
     /// The result of the usage save for the turn that follows: the attempt its tally belongs to,
     /// or none when that turn's save failed. Sent immediately before the turn's `TurnDone`.
-    TurnUsage { attempt: Option<u64> },
+    /// `stopped_retry`: that `TurnDone` ends a retry that was stopped before it finished a turn or
+    /// reported usage, which the run's tally counts apart from its turns (#2959).
+    TurnUsage { attempt: Option<u64>, stopped_retry: bool },
     /// The run saved usage.json while no turn was ending (periodically or at the end); `attempt`
     /// is the saved latest-run tally's attempt. These saves never identify a turn.
     UsageSaved { attempt: Option<u64> },
@@ -445,7 +447,7 @@ impl RebuildRun {
             notes: notes.clone(),
             feed: feed.clone(),
             assets: false,
-            usage: Some(UsageClock { root: root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() }),
+            usage: Some(UsageClock { root: root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), pending_stopped: 0 }),
             self_check: None,
             reset_progress_after_notes: false,
             taken_in_turn: Vec::new(),
@@ -715,6 +717,9 @@ struct UsageClock {
     /// prices and whether each was an estimate are kept for the next save that works. One entry
     /// per failed turn, so recovery adds exactly the turns that were lost.
     pending_turns: Vec<FailedTurn>,
+    /// Retries stopped before they finished a turn whose save failed, added by the next save that
+    /// works. They reported nothing, so nothing else about them was lost.
+    pending_stopped: u32,
 }
 
 /// What a failed builder turn reported about its price, kept until a save works.
@@ -762,6 +767,15 @@ const TRANSIENT_RETRIES: u64 = 3;
 const RATE_LIMIT_ADVISED: u64 = 3;
 /// The longest wait, in seconds, between tries at a rate limit unless the service asks for more.
 const RATE_LIMIT_WAIT: u64 = 5 * 60;
+
+/// Whether a turn that ended with `done` was a retry stopped before it did any work (#2959): it
+/// was a retry of a failed turn, the agent sent an error instead of finishing it, and it reported
+/// no tokens and no cost. Such a try (killed by a time limit, say) isn't a turn of the run; one
+/// that reported usage is, whatever ended it.
+fn stopped_before_a_turn(retry: bool, failed: bool, done: &AgentEvent) -> bool {
+    let AgentEvent::TurnDone { input_tokens, output_tokens, cost_usd, .. } = done else { return false };
+    retry && failed && *input_tokens == 0 && *output_tokens == 0 && cost_usd.is_none()
+}
 
 /// Record `e` in the feed, send it and wake the window, under one lock.
 fn emit_event(feed: &Mutex<feed::FeedLog>, tx: &Sender<RunEvent>, wake: &Wake, e: RunEvent) {
@@ -832,11 +846,20 @@ impl Worker {
     /// tokens were lost, so the counts are marked incomplete. A reported `$0.00` stays distinct
     /// from a turn that reported no price.
     fn record_usage(&mut self, turn: Option<&AgentEvent>) {
+        self.record_usage_as(turn, false);
+    }
+
+    /// [`Worker::record_usage`], where `stopped_retry` says that `turn` ends a retry that was
+    /// stopped before it finished a turn or reported usage ([`stopped_before_a_turn`]). The run's
+    /// tally counts it in `stopped_retries`, never in `turns` (#2959).
+    fn record_usage_as(&mut self, turn: Option<&AgentEvent>, stopped_retry: bool) {
         let Some(clock) = self.usage.as_mut() else { return };
         let pending = clock.pending();
+        let pending_stopped = clock.pending_stopped;
+        let owed = pending || pending_stopped > 0;
         let is_turn = matches!(turn, Some(AgentEvent::TurnDone { .. }));
-        let first_turn = is_turn && !clock.started && !pending;
-        let clear_unstarted = turn.is_none() && !clock.started && !pending;
+        let first_turn = is_turn && !clock.started && !owed;
+        let clear_unstarted = turn.is_none() && !clock.started && !owed;
         let ms = u64::try_from(clock.since.elapsed().as_millis()).unwrap_or(u64::MAX);
         clock.since = Instant::now();
         let unsaved = self.spend.unsaved_billed_usd;
@@ -844,21 +867,26 @@ impl Worker {
         let save = || {
             ProjectUsage::update(&root, |u| {
                 u.work_ms = u.work_ms.saturating_add(ms);
+                if owed && !clock.started {
+                    // The first recovery of this run: drop an older run's line.
+                    u.last_run = None;
+                }
+                for _ in 0..pending_stopped {
+                    u.run_tally().add_stopped_retry();
+                }
                 if pending {
                     // Recover every failed turn before a current turn, so a current TurnDone
                     // appends instead of replacing them. Their tokens were lost with the failed
-                    // saves, so the tally says the counts are incomplete. If no turn of this run
-                    // was saved yet, this is its first recovery: drop an older run's line.
-                    if !clock.started {
-                        u.last_run = None;
-                    }
+                    // saves, so the tally says the counts are incomplete.
                     for failed in &clock.pending_turns {
                         u.run_tally().add_turn(0, 0, true, failed.cost_usd, failed.estimate);
                         u.add_turn(0, 0, failed.cost_usd, failed.estimate);
                     }
                     u.tokens_incomplete = true;
                 }
-                if let Some(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) = turn {
+                if stopped_retry && is_turn {
+                    u.add_run_stopped_retry(first_turn);
+                } else if let Some(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) = turn {
                     u.add_run_turn(*input_tokens, *output_tokens, *tokens_unknown, *cost_usd, *cost_is_estimate, first_turn);
                 } else if clear_unstarted {
                     // A reset that failed before the run must not leave an old line under this run
@@ -882,13 +910,13 @@ impl Worker {
         match saved {
             Ok(attempt) => {
                 self.spend.unsaved_billed_usd = 0.0;
-                let recovered = clock.pending();
                 clock.pending_turns.clear();
-                if first_turn || recovered {
+                clock.pending_stopped = 0;
+                if first_turn || owed {
                     clock.started = true;
                 }
                 if is_turn {
-                    self.emit(RunEvent::TurnUsage { attempt });
+                    self.emit(RunEvent::TurnUsage { attempt, stopped_retry });
                 } else {
                     self.emit(RunEvent::UsageSaved { attempt });
                 }
@@ -896,10 +924,12 @@ impl Worker {
             Err(e) => {
                 log::warn!("Couldn't save the project's usage in {}: {}", clock.root.display(), e.message);
                 if is_turn {
-                    if let Some(AgentEvent::TurnDone { cost_usd, cost_is_estimate, .. }) = turn {
+                    if stopped_retry {
+                        clock.pending_stopped = clock.pending_stopped.saturating_add(1);
+                    } else if let Some(AgentEvent::TurnDone { cost_usd, cost_is_estimate, .. }) = turn {
                         clock.pending_turns.push(FailedTurn { cost_usd: *cost_usd, estimate: *cost_is_estimate });
                     }
-                    self.emit(RunEvent::TurnUsage { attempt: None });
+                    self.emit(RunEvent::TurnUsage { attempt: None, stopped_retry });
                 }
                 self.spend.unsaved_billed_usd += turn.map_or(0.0, spending::billed_in);
             }
@@ -2148,7 +2178,7 @@ impl Worker {
                     let counted = self.spend.as_billed(&e);
                     // The cap held for a coding agent's turn becomes what the turn reports.
                     self.spend.turn_reported(&counted);
-                    self.record_usage(Some(&counted));
+                    self.record_usage_as(Some(&counted), stopped_before_a_turn(retry, failed.is_some(), &counted));
                     // A request the limit held back was never sent: its turn's empty report isn't
                     // spending whose cost is unknown.
                     let withheld = self.gate.as_ref().is_some_and(|g| g.has_refused())

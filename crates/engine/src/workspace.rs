@@ -748,8 +748,14 @@ pub struct RunUsage {
     /// kept). It stays the same across every save within the run and changes for a new one.
     pub attempt: u64,
     /// Agent turns in the build run: the builder's turns and any extractor turns, all of which
-    /// spend the run's money. A question's turn is counted only in the project totals.
+    /// spend the run's money. A question's turn is counted only in the project totals. A retry
+    /// that was ended before it finished a turn or reported usage isn't one: it is in
+    /// `stopped_retries` (#2959).
     pub turns: u32,
+    /// Retries of a failed turn that were ended (by an error or a time limit) before the agent
+    /// finished a turn or reported any usage. They used nothing the run could count, so they
+    /// aren't turns.
+    pub stopped_retries: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
     /// At least one turn didn't report tokens. The counts only include reported usage.
@@ -784,6 +790,12 @@ impl RunUsage {
         }
     }
 
+    /// Count a retry that was ended before it finished a turn or reported usage (#2959). It adds
+    /// no tokens and no price, so it leaves the cost as known as it was.
+    pub fn add_stopped_retry(&mut self) {
+        self.stopped_retries = self.stopped_retries.saturating_add(1);
+    }
+
     pub fn tokens(&self) -> u64 {
         self.input_tokens.saturating_add(self.output_tokens)
     }
@@ -815,9 +827,9 @@ pub const USAGE_LOCK: &str = "inbox/usage.lock";
 /// Where [`ProjectUsage::reset`] moves an unreadable [`USAGE_FILE`], kept for the person to look at.
 pub const USAGE_SET_ASIDE: &str = "usage.unreadable.json";
 /// The current `usage.json` format version. Bumping it means appending a step to [`USAGE_STEPS`].
-pub const USAGE_VERSION: u32 = 4;
+pub const USAGE_VERSION: u32 = 5;
 /// The steps that bring an older `usage.json` forward; step `i` goes from version `i` to `i + 1`.
-const USAGE_STEPS: &[versioned::Step<Value>] = &[usage_v0_to_v1, usage_v1_to_v2, usage_v2_to_v3, usage_v3_to_v4];
+const USAGE_STEPS: &[versioned::Step<Value>] = &[usage_v0_to_v1, usage_v1_to_v2, usage_v2_to_v3, usage_v3_to_v4, usage_v4_to_v5];
 const _: () = assert!(USAGE_STEPS.len() == USAGE_VERSION as usize, "one step per usage.json version");
 
 /// Version 0 (no `version` field) has the same shape as version 1; only the number is new.
@@ -849,6 +861,18 @@ fn usage_v3_to_v4(doc: &mut Value) -> Result<(), String> {
     obj.entry("last_attempt").or_insert(Value::from(0));
     if let Some(run) = obj.get_mut("last_run").and_then(Value::as_object_mut) {
         run.entry("attempt").or_insert(Value::from(0));
+    }
+    Ok(())
+}
+
+/// Version 5 adds `stopped_retries` to the `last_run` tally (#2959). A tally from before it
+/// counted those retries as turns, which can't be told apart now, so it keeps its `turns` and has
+/// none stopped. The number is new so an older build, which would drop the field when it saves,
+/// refuses the record as newer instead.
+fn usage_v4_to_v5(doc: &mut Value) -> Result<(), String> {
+    let obj = doc.as_object_mut().ok_or("usage.json isn't a JSON object")?;
+    if let Some(run) = obj.get_mut("last_run").and_then(Value::as_object_mut) {
+        run.entry("stopped_retries").or_insert(Value::from(0));
     }
     Ok(())
 }
@@ -1071,6 +1095,17 @@ impl ProjectUsage {
             self.last_run = None;
         }
         self.run_tally().add_turn(input, output, tokens_unknown, cost_usd, estimate);
+    }
+
+    /// A retry of the build run that was ended before it finished a turn or reported usage
+    /// (#2959): counted in the latest run's tally beside its turns, never as one. It used nothing,
+    /// so the project totals don't change. `first_turn` starts this run's tally, as for
+    /// [`ProjectUsage::add_run_turn`].
+    pub fn add_run_stopped_retry(&mut self, first_turn: bool) {
+        if first_turn {
+            self.last_run = None;
+        }
+        self.run_tally().add_stopped_retry();
     }
 
     /// The latest run's tally, starting it with the next attempt id when it doesn't have one yet.
@@ -2575,6 +2610,12 @@ mod tests {
         .unwrap();
         let v = serde_json::to_value(ProjectUsage::read(root).known().unwrap()).unwrap();
         assert_eq!((v["last_run"]["turns"].as_u64(), v["last_run"]["attempt"].as_u64()), (Some(1), Some(0)), "a tally from before attempts keeps no id: {v}");
+
+        // A version 4 tally counted stopped retries as turns; it keeps its turns and has none stopped.
+        std::fs::write(root.join(USAGE_FILE), br#"{"version":4,"last_attempt":3,"last_run":{"attempt":3,"turns":5,"input_tokens":17}}"#).unwrap();
+        let v4 = ProjectUsage::read(root).known().unwrap();
+        assert_eq!(v4.version, USAGE_VERSION);
+        assert_eq!(v4.last_run.as_ref().map(|run| (run.attempt, run.turns, run.stopped_retries)), Some((3, 5, 0)));
 
         std::fs::write(root.join(USAGE_FILE), br#"{"version":2,"work_ms":8,"restarted":true}"#).unwrap();
         let upgraded = ProjectUsage::read(root).known().unwrap();

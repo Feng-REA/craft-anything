@@ -949,6 +949,89 @@ mod typed_retries {
         }
     }
 
+    /// A stand-in agent whose tries each fail or finish, and report the tokens they're given.
+    struct KilledRetries {
+        tries: VecDeque<(Option<TurnFailure>, u64)>,
+        failure: Option<TurnFailure>,
+        queued: Vec<AgentEvent>,
+        sent: usize,
+    }
+
+    impl Conversation for KilledRetries {
+        fn send(&mut self, _: &str) {
+            self.sent += 1;
+            let (failure, tokens) = self.tries.pop_front().unwrap_or((None, 0));
+            self.failure = failure;
+            if failure.is_some() {
+                // Killed by its time limit: the agent's error, with nothing it used.
+                self.queued.push(AgentEvent::Error { message: "The agent stopped answering and was stopped.".into(), remediation: None, log: None });
+            } else {
+                self.queued.push(AgentEvent::TextDelta { text: "Done".into() });
+            }
+            self.queued.push(AgentEvent::TurnDone {
+                backend: "stand-in".into(),
+                input_tokens: tokens,
+                output_tokens: tokens / 5,
+                tokens_unknown: false,
+                cost_usd: (tokens > 0).then_some(0.1),
+                cost_is_estimate: true,
+            });
+        }
+        fn session_id(&self) -> Option<String> {
+            Some("saved".into())
+        }
+        fn last_failure(&self) -> Option<TurnFailure> {
+            self.failure
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            std::mem::take(&mut self.queued)
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+
+    /// #2959: one real turn and four retries that were killed before they did any work count as
+    /// 1 turn and 4 stopped retries, in usage.json and in the events the UI's line is built from.
+    /// A retry that finishes is a turn, and a run with no retries counts as it always did.
+    #[test]
+    fn retries_killed_before_working_are_not_counted_as_turns() {
+        let limited = Some(TurnFailure::new(FailureKind::RateLimited));
+        let cases = [
+            // One real turn that failed, four retries killed at once, the last one not retried.
+            (vec![(limited, 100), (limited, 0), (limited, 0), (limited, 0), (Some(TurnFailure::new(FailureKind::Unknown)), 0)], false, 1, 4),
+            // A retry that finishes its turn is one, whatever it reported.
+            (vec![(limited, 100), (None, 100)], true, 2, 0),
+            // No retries: unchanged.
+            (vec![(None, 100)], true, 1, 0),
+        ];
+        for (tries, works, turns, stopped) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
+            let (mut worker, events) = check_worker_with_events(&ws, false);
+            worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), pending_stopped: 0 });
+            let sends = tries.len();
+            let mut agent = KilledRetries { tries: tries.into(), failure: None, queued: Vec::new(), sent: 0 };
+            let result = worker.turn_with_wait(&mut ws, &mut agent, "Build it", true, None, |_, _| Ok(()));
+            assert_eq!(result.is_ok(), works, "{result:?}");
+            assert_eq!(agent.sent, sends);
+            let run = ProjectUsage::read(&ws.root).known().unwrap().last_run.unwrap();
+            assert_eq!((run.turns, run.stopped_retries), (turns, stopped), "{run:?}");
+            assert_eq!((run.input_tokens, run.unpriced), (100 * u64::from(turns), false), "stopped retries add nothing to what was used: {run:?}");
+            let flags: Vec<bool> = events
+                .try_iter()
+                .filter_map(|e| match e {
+                    RunEvent::TurnUsage { stopped_retry, .. } => Some(stopped_retry),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(flags.iter().filter(|f| !**f).count(), turns as usize, "{flags:?}");
+            assert_eq!(flags.iter().filter(|f| **f).count(), stopped as usize, "{flags:?}");
+        }
+    }
+
     /// A retryable CLI failure is retried without asking for a fresh external session.
     #[test]
     fn transient_failures_retry_without_requiring_an_external_session() {
@@ -3631,7 +3714,7 @@ fn a_workers_first_turn_replaces_the_previous_runs_tally() {
     .unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), pending_stopped: 0 });
     worker.record_usage(Some(&AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
@@ -3659,7 +3742,7 @@ fn a_worker_with_no_turns_drops_a_stale_last_run() {
     ProjectUsage::update(&ws.root, |u| u.last_run = Some(stale)).unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), pending_stopped: 0 });
     worker.record_usage(None);
 
     assert!(ProjectUsage::read(&ws.root).known().unwrap().last_run.is_none(), "the unstarted run drops the old line");
@@ -3679,7 +3762,7 @@ fn a_bill_without_a_pending_turn_adds_no_run_turn() {
     ProjectUsage::update(&ws.root, |u| u.last_run = Some(stale)).unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), pending_stopped: 0 });
     worker.spend.unsaved_billed_usd = 0.25;
     worker.record_usage(None);
 
@@ -3704,7 +3787,7 @@ fn every_failed_turn_is_recovered_once() {
     std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), pending_stopped: 0 });
     let turn = |cost_usd| AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
@@ -3739,7 +3822,7 @@ fn failed_turns_keep_prices_estimates_and_unknowns_separate() {
     std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), pending_stopped: 0 });
     let turn = |cost_usd, cost_is_estimate| AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
@@ -3782,7 +3865,7 @@ fn a_failed_zero_dollar_turn_is_priced_not_unknown() {
     std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), pending_stopped: 0 });
     let turn = AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
@@ -3828,7 +3911,7 @@ fn a_failed_turn_is_recovered_by_the_next_update_including_none() {
     std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), pending_stopped: 0 });
     let turn = |cost_usd| AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
@@ -3871,7 +3954,7 @@ fn a_turn_reports_its_own_save_result() {
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
     let (mut worker, events) = check_worker_with_events(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), pending_stopped: 0 });
     let turn = |cost_usd| AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
@@ -3883,13 +3966,13 @@ fn a_turn_reports_its_own_save_result() {
 
     worker.record_usage(Some(&turn(0.25)));
     let saved: Vec<RunEvent> = events.try_iter().collect();
-    assert!(matches!(saved.as_slice(), [RunEvent::TurnUsage { attempt: Some(_) }]), "{saved:?}");
+    assert!(matches!(saved.as_slice(), [RunEvent::TurnUsage { attempt: Some(_), .. }]), "{saved:?}");
     assert!(!saved.iter().any(|e| matches!(e, RunEvent::UsageSaved { .. })), "a turn save isn't a periodic notification");
 
     let usage = std::fs::read(ws.root.join("usage.json")).unwrap();
     std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
     worker.record_usage(Some(&turn(0.10)));
-    assert!(matches!(events.try_recv(), Ok(RunEvent::TurnUsage { attempt: None })), "a failed turn says so explicitly");
+    assert!(matches!(events.try_recv(), Ok(RunEvent::TurnUsage { attempt: None, .. })), "a failed turn says so explicitly");
 
     std::fs::write(ws.root.join("usage.json"), usage).unwrap();
     worker.record_usage(None);

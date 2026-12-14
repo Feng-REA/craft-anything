@@ -215,6 +215,13 @@ impl RunTally {
         self.attempt = attempt;
     }
 
+    /// Count a live retry that was stopped before it did any work (#2959), and remember the saved
+    /// attempt the run's usage was at when it arrived.
+    pub fn add_stopped_retry_at(&mut self, attempt: Option<u64>) {
+        self.run.add_stopped_retry();
+        self.attempt = attempt;
+    }
+
     /// The line for a run whose tally was saved in usage.json, after an app restart.
     pub fn from_saved(run: &RunUsage) -> Self {
         Self { run: run.clone(), attempt: None }
@@ -227,12 +234,37 @@ impl RunTally {
 
     /// Agent turns in this tally (the builder's and any extractor's), to tell a record with newer
     /// saves from an older live one.
-    pub fn turns(&self) -> u32 {
-        self.run.turns
+    /// Everything this tally has counted: its turns and the retries stopped before a turn. A
+    /// record that has counted more is newer.
+    pub fn tries(&self) -> u32 {
+        self.run.turns.saturating_add(self.run.stopped_retries)
     }
 
     /// "This run used 12k tokens, about $0.40 (estimate).", or nothing before its first turn ends.
+    /// When retries were stopped before they did any work, it adds how many beside the run's
+    /// turns, as in "1 turn, 4 retries stopped." (#2959).
     pub fn words(&self) -> Option<String> {
+        let used = self.used_words();
+        let Some(retries) = self.stopped_words() else { return used };
+        Some(match used {
+            Some(used) => format!("{used} {retries}"),
+            None => retries,
+        })
+    }
+
+    /// "1 turn, 4 retries stopped.", or nothing when no retry was stopped.
+    fn stopped_words(&self) -> Option<String> {
+        let (turns, stopped) = (self.run.turns, self.run.stopped_retries);
+        if stopped == 0 {
+            return None;
+        }
+        let n = |count: u32| count.to_string();
+        let turns = if turns == 1 { tr("1 turn") } else { trf("{n} turns", &[("n", &n(turns))]) };
+        let retries = if stopped == 1 { tr("1 retry stopped") } else { trf("{n} retries stopped", &[("n", &n(stopped))]) };
+        Some(trf("{turns}, {retries}.", &[("turns", &turns), ("retries", &retries)]))
+    }
+
+    fn used_words(&self) -> Option<String> {
         if self.run.turns == 0 {
             return None;
         }
