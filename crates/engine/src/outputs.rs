@@ -1049,6 +1049,19 @@ mod tests {
 
         assert_eq!(packaged_program(build.path()), Some(game));
     }
+
+    #[test]
+    fn packaged_program_finds_a_linux_player_named_x86_64() {
+        let build = tempfile::tempdir().unwrap();
+        let player = build.path().join("Game.x86_64");
+        let data = build.path().join("Game.pck");
+        for path in [&player, &data] {
+            std::fs::write(path, b"x").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(packaged_program(build.path()), Some(player));
+    }
 }
 
 /// Whether `p` is a program this computer can start.
@@ -1060,7 +1073,8 @@ pub fn is_program(p: &Path) -> bool {
 #[cfg(unix)]
 pub fn is_program(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    p.extension().is_none() && p.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    // Unity and Godot name a Linux player `Game.x86_64` (#2898).
+    p.extension().is_none_or(|e| e.eq_ignore_ascii_case("x86_64")) && p.metadata().is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(test)]
