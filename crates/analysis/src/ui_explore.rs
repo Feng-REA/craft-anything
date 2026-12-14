@@ -11,15 +11,15 @@
 //!
 //! A control that froze, hung or closed the program is remembered too, by its window and its
 //! place in that window. It isn't pressed again while the program's build is the same; a new
-//! build (or `retry_known`) asks again, because something changed. Everything kept is plain
-//! serde data with a version, so a run can save it as it goes and a later run can load it.
+//! build (or `retry_known`) asks again, once per run, because something changed. Everything kept
+//! is plain serde data with a version, so a run can save it as it goes and a later run can load it.
 //!
 //! Pure data, no I/O: callers read the UI tree and save the memory themselves.
 
 use craft_anything_evidence::{ErrorCode, ToolError, sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The version [`ExploreMemory`] is written with.
 pub const EXPLORE_MEMORY_VERSION: u32 = 1;
@@ -280,20 +280,43 @@ pub struct ExploreMemory {
     /// Windows or hazards not kept because a limit was reached.
     #[serde(default)]
     pub dropped: u64,
+    /// What this run has asked again under `retry_known`. Run-local: never saved, and cleared by
+    /// [`ExploreMemory::begin_run`], so each retry run asks every window and hazard once.
+    #[serde(skip)]
+    pub rechecked: Rechecked,
+}
+
+/// What a `retry_known` run has already asked again, so it asks each window and hazard once and
+/// then uses the answer it got for the rest of the run, as a run on a new build does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rechecked {
+    /// Windows explored again in this run, with how this run first reached each.
+    pub windows: BTreeMap<WindowId, Reached>,
+    /// Controls that went wrong again in this run.
+    pub hazards: BTreeSet<ControlId>,
 }
 
 impl Default for ExploreMemory {
     fn default() -> Self {
-        ExploreMemory { version: EXPLORE_MEMORY_VERSION, build: None, retry_known: false, windows: BTreeMap::new(), hazards: Vec::new(), dropped: 0 }
+        ExploreMemory {
+            version: EXPLORE_MEMORY_VERSION,
+            build: None,
+            retry_known: false,
+            windows: BTreeMap::new(),
+            hazards: Vec::new(),
+            dropped: 0,
+            rechecked: Rechecked::default(),
+        }
     }
 }
 
 impl ExploreMemory {
     /// Starts a run on `build`. What earlier builds found is kept, but only this build's answers
-    /// are trusted.
+    /// are trusted. With `retry_known`, each window and hazard is asked again once in this run.
     pub fn begin_run(&mut self, build: Build, retry_known: bool) {
         self.build = build;
         self.retry_known = retry_known;
+        self.rechecked = Rechecked::default();
     }
 
     /// Records the windows of a tree read after pressing `via` (or at the start), and says for
@@ -302,12 +325,26 @@ impl ExploreMemory {
         windows_of(tree)
             .into_iter()
             .map(|w| {
-                let visit = match self.windows.get(&w.id) {
-                    Some(r) if r.build == self.build && !self.retry_known => WindowVisit::Seen(r.clone()),
-                    _ => WindowVisit::New,
+                let visit = if self.retry_known {
+                    match self.rechecked.windows.get(&w.id) {
+                        Some(r) => WindowVisit::Seen(r.clone()),
+                        None => WindowVisit::New,
+                    }
+                } else {
+                    match self.windows.get(&w.id) {
+                        Some(r) if r.build == self.build => WindowVisit::Seen(r.clone()),
+                        _ => WindowVisit::New,
+                    }
                 };
                 if visit == WindowVisit::New {
                     let fresh = Reached { title: w.title.clone(), via: via.cloned(), build: self.build.clone() };
+                    if self.retry_known {
+                        if self.rechecked.windows.len() < MAX_WINDOWS {
+                            self.rechecked.windows.insert(w.id.clone(), fresh.clone());
+                        } else {
+                            self.dropped = self.dropped.saturating_add(1);
+                        }
+                    }
                     // A window re-explored on a retry keeps how it was first reached on this build.
                     let keep = self.windows.get(&w.id).is_some_and(|r| r.build == self.build);
                     if !keep {
@@ -325,7 +362,8 @@ impl ExploreMemory {
 
     /// Whether to press `control` on this build.
     pub fn decide(&self, control: &ControlId) -> PressDecision {
-        if self.retry_known {
+        // A retry run trusts only what went wrong again in this run.
+        if self.retry_known && !self.rechecked.hazards.contains(control) {
             return PressDecision::Press;
         }
         match self.hazards.iter().find(|h| &h.control == control && h.build == self.build) {
@@ -337,12 +375,19 @@ impl ExploreMemory {
     /// Records that pressing `control` went wrong on this build.
     pub fn record_hazard(&mut self, control: &ControlId, kind: HazardKind) {
         let build = self.build.clone();
-        if let Some(h) = self.hazards.iter_mut().find(|h| &h.control == control && h.build == build && h.kind == kind) {
+        let kept = if let Some(h) = self.hazards.iter_mut().find(|h| &h.control == control && h.build == build && h.kind == kind) {
             h.times = h.times.saturating_add(1);
+            true
         } else if self.hazards.len() < MAX_HAZARDS {
             self.hazards.push(Hazard { control: control.clone(), kind, build, times: 1 });
+            true
         } else {
             self.dropped = self.dropped.saturating_add(1);
+            false
+        };
+        // At most one entry per kept hazard, so this stays within MAX_HAZARDS.
+        if kept && self.retry_known {
+            self.rechecked.hazards.insert(control.clone());
         }
     }
 
@@ -463,6 +508,60 @@ mod tests {
         later.begin_run(Some("build-a".into()), true);
         assert_eq!(later.decide(&same), PressDecision::Press, "retry_known presses it again");
         assert_eq!(later.hazards.len(), 1, "the old answer is kept for comparison");
+    }
+
+    #[test]
+    fn retry_known_explores_a_shared_dialog_once_per_run() {
+        let mut memory = ExploreMemory::default();
+        memory.begin_run(Some("build-a".into()), false);
+        let sales = tree("Sales", false, None);
+        memory.visit(&sales, None);
+        memory.visit(&tree("Sales", false, Some("Save as CSV file")), Some(&export(&sales)));
+
+        // A later run on the same build that asks everything again.
+        let mut retry = ExploreMemory::from_json(&memory.to_json().unwrap()).unwrap();
+        retry.begin_run(Some("build-a".into()), true);
+        assert_eq!(retry.visit(&sales, None)[0].1, WindowVisit::New, "retry_known asks the screen again");
+        let via_sales = export(&sales);
+        let first = retry.visit(&tree("Sales", false, Some("Save as CSV file")), Some(&via_sales));
+        assert_eq!(first[1].1, WindowVisit::New, "retry_known asks the dialog again");
+        assert!(matches!(retry.visit(&sales, None)[0].1, WindowVisit::Seen(_)), "the screen isn't asked twice in one run");
+
+        let reports = tree("Reports", true, None);
+        retry.visit(&reports, None);
+        let again = retry.visit(&tree("Reports", true, Some("Save report as")), Some(&export(&reports)));
+        match &again[1].1 {
+            WindowVisit::Seen(r) => assert_eq!(r.via.as_ref(), Some(&via_sales), "it says where this run reached the dialog"),
+            other => panic!("the shared dialog was explored again in the same retry run: {other:?}"),
+        }
+
+        // The next retry run asks again.
+        retry.begin_run(Some("build-a".into()), true);
+        assert_eq!(retry.visit(&sales, None)[0].1, WindowVisit::New);
+    }
+
+    #[test]
+    fn retry_known_presses_a_control_that_froze_again_only_once_per_run() {
+        let mut memory = ExploreMemory::default();
+        memory.begin_run(Some("build-a".into()), false);
+        let control = export(&tree("Sales", false, None));
+        memory.record_hazard(&control, HazardKind::Froze);
+
+        let mut retry = ExploreMemory::from_json(&memory.to_json().unwrap()).unwrap();
+        retry.begin_run(Some("build-a".into()), true);
+        let date = windows_of(&tree("Sales", false, None))[0].controls.iter().find(|c| c.element == "btnDate").unwrap().id.clone();
+        assert_eq!(retry.decide(&control), PressDecision::Press, "retry_known asks the hazard again");
+        retry.record_hazard(&control, HazardKind::Froze);
+        match retry.decide(&control) {
+            PressDecision::KnownHazard(h) => assert_eq!((h.kind, h.times), (HazardKind::Froze, 2)),
+            other => panic!("a control that froze again was pressed a second time in the same run: {other:?}"),
+        }
+        assert_eq!(retry.decide(&date), PressDecision::Press, "other controls are still pressed");
+
+        // A control that didn't go wrong on the retry stays pressable, and the next retry asks again.
+        retry.begin_run(Some("build-a".into()), true);
+        assert_eq!(retry.decide(&control), PressDecision::Press);
+        assert_eq!(retry.hazards.len(), 1);
     }
 
     #[test]
