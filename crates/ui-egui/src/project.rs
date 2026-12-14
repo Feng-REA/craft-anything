@@ -1319,6 +1319,21 @@ fn limit_choice(ui: &mut Ui, label: &str, id: &str, selected: String, saving: bo
     });
 }
 
+/// What the command time limit doesn't reach on `builder`'s builds, if anything: its own shell
+/// commands, unless we run or limit them. The ones it runs through our tools keep it (#2973).
+pub(crate) fn command_limit_note(builder: &craft_anything_ai::BackendConfig) -> Option<String> {
+    use craft_anything_ai::cli_agents::grants;
+    if grants::shell_limit(builder).by_us() {
+        return None;
+    }
+    let words = if grants::has_tool_server(builder) {
+        "Craft Anything doesn't set the time limit of {builder}'s own commands, so this limit reaches only the ones it runs through Craft Anything. A command that runs long is named in the build's feed."
+    } else {
+        "Craft Anything doesn't run {builder}'s commands or set their time limit, so this limit doesn't reach them. A command that runs long is named in the build's feed."
+    };
+    Some(trf(words, &[("builder", &builder.name)]))
+}
+
 /// A plain note under a limit.
 fn limit_note(ui: &mut Ui, text: String) -> egui::Response {
     let t = Tokens::get(ui.ctx());
@@ -1408,14 +1423,8 @@ fn limits_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
             }
         }
     });
-    if let Some(b) = builder.as_ref().filter(|b| !craft_anything_ai::cli_agents::grants::shell_limit(b).by_us()) {
-        limit_note(
-            ui,
-            trf(
-                "Craft Anything doesn't run {builder}'s commands or set their time limit, so this limit doesn't reach them. A command that runs long is named in the build's feed.",
-                &[("builder", &b.name)],
-            ),
-        );
+    if let Some(note) = builder.as_ref().and_then(command_limit_note) {
+        limit_note(ui, note);
     }
     if let Some(b) = builder
         .as_ref()
@@ -3018,6 +3027,23 @@ impl CraftApp {
 mod tests {
     use super::*;
     use craft_anything_ai::AgentEvent;
+
+    #[test]
+    fn the_command_limit_note_says_it_reaches_commands_run_through_our_tools() {
+        let agent = |id: &str| craft_anything_ai::BackendConfig {
+            name: "Fixture builder".to_owned(),
+            kind: craft_anything_ai::BackendKind::AgentCli,
+            model: id.to_owned(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
+        assert!(command_limit_note(&agent("claude-code")).is_none(), "a builder we hold to the limit has no note");
+        let with_tools = command_limit_note(&agent("codex")).expect("Codex's own shell isn't limited by us");
+        let without = command_limit_note(&agent("gemini-cli")).expect("nor is Gemini CLI's");
+        assert!(with_tools.contains("through Craft Anything"), "Codex's build_command_run commands keep the limit (#2973): {with_tools}");
+        assert!(!without.contains("through Craft Anything"), "a builder without our tools has no such commands: {without}");
+    }
 
     fn settle_conversation(app: &mut CraftApp) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
