@@ -236,9 +236,13 @@ fn menu_item_layout(ui: &mut Ui, selected: bool, text: String, truncate: bool) -
 pub fn action_row(ui: &mut Ui, icon: &str, label: &str, danger: bool) -> Response {
     let t = Tokens::get(ui.ctx());
     let size = ControlSize::Medium;
-    let galley = ui.painter().layout_no_wrap(tr(label), egui::FontId::proportional(size.text()), t.text);
-    let wanted = galley.size().x + size.icon() + theme::space::SM * 3.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(wanted.max(ui.available_width()), size.height()), Sense::click());
+    // A label longer than the row (another language's) goes on to a second line: a wider row would
+    // widen the panel, which then slides under what is beside it (#2943).
+    let width = ui.available_width();
+    let room = (width - size.icon() - theme::space::SM * 3.0).max(0.0);
+    let galley = ui.painter().layout(tr(label), egui::FontId::proportional(size.text()), t.text, room);
+    let height = size.height().max(galley.size().y + theme::space::SM);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let h = hover_t(ui, &resp);
     let fill = if resp.is_pointer_button_down_on() { t.pressed } else { theme::mix(Color32::TRANSPARENT, t.hover, h) };
     ui.painter().rect_filled(rect, t.radius_sm, fill);

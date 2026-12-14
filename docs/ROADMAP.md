@@ -716,6 +716,10 @@ Every round spends the person's money or quota. One that can't do anything shoul
 - [ ] #2436: live check owed - a real Claude Code build after "Start a new builder conversation":
       the next turn has no `--resume`, reads the project's notes first, and its input tokens drop
 - [ ] #2436: points 2 to 5 of the issue aren't on the roadmap yet: add a line for each that fits
+- [x] The command limit's note on a builder that has our tools (Codex, OpenCode) says the limit
+      reaches the commands it runs through Craft Anything, as Codex builds do since #2864, and not
+      its own shell commands; it said the limit reached none of them (#2973) — claimed:
+      justinjohn0306, branch bugfix/r5.3-codex-limit-note
 
 ### R5.4 Local models can build
 Owner: open · Status: todo

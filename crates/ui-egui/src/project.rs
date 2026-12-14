@@ -1308,15 +1308,54 @@ fn minutes_words(minutes: u64) -> String {
     }
 }
 
-/// A limit's name and its drop-down, the drop-down named by the label beside it. While a change
-/// to it is being saved (`saving`) it can't be opened, so the last choice is the one saved.
-fn limit_choice(ui: &mut Ui, label: &str, id: &str, selected: String, saving: bool, add: impl FnOnce(&mut Ui)) {
+/// A limit's name and its drop-down, the drop-down named by its label: beside it when both fit,
+/// else under it. `choices` are the texts its list shows. While a change to it is being saved
+/// (`saving`) it can't be opened, so the last choice is the one saved.
+fn limit_choice(ui: &mut Ui, label: &str, id: &str, selected: String, choices: &[String], saving: bool, add: impl FnOnce(&mut Ui)) {
     let t = Tokens::get(ui.ctx());
-    ui.horizontal_wrapped(|ui| {
-        let name = ui.label(RichText::new(tr(label)).color(t.text));
-        let r = ui.add_enabled_ui(!saving, |ui| widgets::dropdown(id).selected_text(selected).show_ui(ui, add).response).inner;
+    let name = RichText::new(tr(label)).color(t.text);
+    // As wide as its longest choice, so picking another doesn't move it, and never past the card:
+    // one that ran past it widened the project's side panel, and the feed was drawn over the
+    // panel's left edge (#2943). egui doesn't move a drop-down under its name by itself.
+    let spacing = ui.spacing();
+    let chrome = 2.0 * spacing.button_padding.x + spacing.icon_width + spacing.icon_spacing;
+    let widest = choices.iter().chain([&selected]).map(|c| widgets::label_galley(ui, c, widgets::CONTROL_TEXT, t.text).size().x).fold(0.0_f32, f32::max);
+    let width = (widest + chrome).ceil();
+    let name_width =
+        egui::WidgetText::from(name.clone()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x;
+    let beside = name_width + spacing.item_spacing.x + width <= ui.available_width();
+    let row = |ui: &mut Ui| {
+        let name = ui.label(name);
+        let r = ui.add_enabled_ui(!saving, |ui| widgets::combo(ui, widgets::dropdown(id), width, selected, add).response).inner;
         r.labelled_by(name.id).on_disabled_hover_text(tr("Saving the last change…"));
-    });
+    };
+    if beside {
+        widgets::control_line(ui, row);
+    } else {
+        ui.vertical(row);
+    }
+}
+
+/// What the command time limit doesn't reach on `builder`'s builds, if anything: its own shell
+/// commands, unless we run or limit them. The ones it runs through our tools keep it (#2973).
+pub(crate) fn command_limit_note(builder: &craft_anything_ai::BackendConfig) -> Option<String> {
+    use craft_anything_ai::cli_agents::grants;
+    if grants::shell_limit(builder).by_us() {
+        return None;
+    }
+    // Each text stays a literal in its own `trf` call, so the translation check finds it.
+    let name = [("builder", builder.name.as_str())];
+    Some(if grants::has_tool_server(builder) {
+        trf(
+            "Craft Anything doesn't set the time limit of {builder}'s own commands, so this limit reaches only the ones it runs through Craft Anything. A command that runs long is named in the build's feed.",
+            &name,
+        )
+    } else {
+        trf(
+            "Craft Anything doesn't run {builder}'s commands or set their time limit, so this limit doesn't reach them. A command that runs long is named in the build's feed.",
+            &name,
+        )
+    })
 }
 
 /// A plain note under a limit.
@@ -1336,15 +1375,17 @@ fn limits_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     // The spending limit, and what API keys were billed so far.
     let limit = m.build_budget();
     let shown = limit.map_or_else(|| tr("No limit"), |usd| format!("${usd:.2}"));
+    let amounts = SPENDING_CHOICES.map(|usd| format!("${usd:.2}"));
+    let choices: Vec<String> = std::iter::once(tr("No limit")).chain(amounts.iter().cloned()).collect();
     let mut pick_budget = None;
     let saving = app.limit_jobs.contains_key(BUILD_BUDGET_TOOL);
-    limit_choice(ui, "Spending limit", "project-build-budget", shown, saving, |ui| {
-        if widgets::menu_item(ui, limit.is_none(), tr("No limit")).clicked() && limit.is_some() {
+    limit_choice(ui, "Spending limit", "project-build-budget", shown, &choices, saving, |ui| {
+        if widgets::menu_item(ui, limit.is_none(), choices[0].clone()).clicked() && limit.is_some() {
             pick_budget = Some(None);
         }
-        for usd in SPENDING_CHOICES {
+        for (usd, words) in SPENDING_CHOICES.into_iter().zip(&amounts) {
             let on = limit.is_some_and(|l| (l - usd).abs() < 0.005);
-            if widgets::menu_item(ui, on, format!("${usd:.2}")).clicked() && !on {
+            if widgets::menu_item(ui, on, words.clone()).clicked() && !on {
                 pick_budget = Some(Some(usd));
             }
         }
@@ -1394,28 +1435,24 @@ fn limits_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         Some(_) => minutes_words(in_effect),
         None => trf("{time}, from Settings", &[("time", &minutes_words(in_effect))]),
     };
+    let times = COMMAND_CHOICES.map(|minutes| minutes_words(u64::from(minutes)));
+    let choices: Vec<String> =
+        std::iter::once(trf("From Settings ({time})", &[("time", &minutes_words(settings_minutes))])).chain(times.iter().cloned()).collect();
     let mut pick_minutes = None;
     let saving = app.limit_jobs.contains_key(COMMAND_LIMIT_TOOL);
-    limit_choice(ui, "Command time limit", "project-command-limit", shown, saving, |ui| {
-        let from_settings = trf("From Settings ({time})", &[("time", &minutes_words(settings_minutes))]);
-        if widgets::menu_item(ui, own.is_none(), from_settings).clicked() && own.is_some() {
+    limit_choice(ui, "Command time limit", "project-command-limit", shown, &choices, saving, |ui| {
+        if widgets::menu_item(ui, own.is_none(), choices[0].clone()).clicked() && own.is_some() {
             pick_minutes = Some(None);
         }
-        for minutes in COMMAND_CHOICES {
+        for (minutes, words) in COMMAND_CHOICES.into_iter().zip(&times) {
             let on = own == Some(minutes);
-            if widgets::menu_item(ui, on, minutes_words(u64::from(minutes))).clicked() && !on {
+            if widgets::menu_item(ui, on, words.clone()).clicked() && !on {
                 pick_minutes = Some(Some(minutes));
             }
         }
     });
-    if let Some(b) = builder.as_ref().filter(|b| !craft_anything_ai::cli_agents::grants::shell_limit(b).by_us()) {
-        limit_note(
-            ui,
-            trf(
-                "Craft Anything doesn't run {builder}'s commands or set their time limit, so this limit doesn't reach them. A command that runs long is named in the build's feed.",
-                &[("builder", &b.name)],
-            ),
-        );
+    if let Some(note) = builder.as_ref().and_then(command_limit_note) {
+        limit_note(ui, note);
     }
     if let Some(b) = builder
         .as_ref()
@@ -3045,6 +3082,23 @@ mod tests {
     use super::*;
     use craft_anything_ai::AgentEvent;
 
+    #[test]
+    fn the_command_limit_note_says_it_reaches_commands_run_through_our_tools() {
+        let agent = |id: &str| craft_anything_ai::BackendConfig {
+            name: "Fixture builder".to_owned(),
+            kind: craft_anything_ai::BackendKind::AgentCli,
+            model: id.to_owned(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
+        assert!(command_limit_note(&agent("claude-code")).is_none(), "a builder we hold to the limit has no note");
+        let with_tools = command_limit_note(&agent("codex")).expect("Codex's own shell isn't limited by us");
+        let without = command_limit_note(&agent("gemini-cli")).expect("nor is Gemini CLI's");
+        assert!(with_tools.contains("through Craft Anything"), "Codex's build_command_run commands keep the limit (#2973): {with_tools}");
+        assert!(!without.contains("through Craft Anything"), "a builder without our tools has no such commands: {without}");
+    }
+
     fn settle_conversation(app: &mut CraftApp) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while (app.conversation_jobs.reading.is_some() || !app.conversation_jobs.answers.is_empty()) && std::time::Instant::now() < deadline {
@@ -3087,6 +3141,47 @@ mod tests {
         app.settings.build.parallel = 1;
         app.runs = rebuild::RunSet::new(1).with_starter(runs.starter());
         app
+    }
+
+    /// The side panel keeps to its width: a command time limit taken from Settings is long, and
+    /// beside its label it pushed the panel under the feed.
+    #[test]
+    fn the_side_panels_limits_stay_within_its_width() {
+        use egui_kittest::kittest::Queryable;
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let mut initialized = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(SIDE_W, 600.0)).build_ui_state(
+            move |ui, app: &mut CraftApp| {
+                if initialized {
+                    // As wide as the panel is inside its margins. Compared with that number: egui
+                    // widens a Ui's own limit to whatever overflows it.
+                    let width = SIDE_W - theme::pad::ROOMY.sum().x;
+                    ui.set_max_width(width);
+                    // In its card, as the panel shows it.
+                    let t = Tokens::get(ui.ctx());
+                    widgets::card(&t).inner_margin(theme::pad::ROW).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        limits_card(app, ui, &ws);
+                    });
+                    // An action longer than the panel, as some languages make them.
+                    widgets::card(&t).inner_margin(theme::pad::TIGHT).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let row = widgets::action_row(ui, "paperclip", "Aggiungi tutte le immagini dell'originale che hai", false);
+                        assert!(row.rect.height() > theme::ControlSize::Medium.height(), "the whole label shows, on two lines");
+                    });
+                    assert!(ui.min_rect().width() <= width + 0.5, "{} wider than {width}", ui.min_rect().width());
+                } else {
+                    CraftApp::setup_context(ui.ctx());
+                    ui.ctx().request_repaint();
+                    initialized = true;
+                }
+            },
+            app,
+        );
+        h.run();
+        h.get_by_label("Command time limit");
     }
 
     /// Two quick choices could be saved in either order, so a limit's control can't be opened
