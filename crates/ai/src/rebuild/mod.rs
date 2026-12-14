@@ -584,8 +584,9 @@ impl RebuildRun {
     /// path both hand over only the corrected words; the feed shows them as edited, with the
     /// original kept. Its file is taken back first, the same single hand-over moment "take back"
     /// uses, so either the correction wins or the builder already has the original, never a mix.
-    /// When the builder has read it (or it isn't a waiting note), the correction goes as a short
-    /// follow-up note that says what changed, and nothing it already acted on is rewritten. That
+    /// A waiting follow-up note stays a follow-up: it is rebuilt from the newest words, still
+    /// quoting the original the builder read. When the builder has read it (or it isn't a
+    /// waiting note), the correction goes as a short follow-up note that says what changed, and nothing it already acted on is rewritten. That
     /// needs the original's words: from the read note itself, else `original`; with neither, it's
     /// refused and nothing changes.
     pub fn correct(&self, id: Option<u64>, original: Option<&str>, text: String, shown: String, pictures: Vec<PathBuf>) -> Result<Corrected, ToolError> {
@@ -599,12 +600,22 @@ impl RebuildRun {
                 // No file and not read: its hand-over failed, so it waits only here, for after
                 // the turn. Either way the builder hasn't seen it.
                 if had_file || !notes::was_read(&dir, id) {
-                    // The first words stay the original through any number of corrections.
-                    let first = note.edit.take().map_or_else(|| note.shown.clone(), |e| e.original);
-                    note.text = text;
+                    // The first words stay the original through any number of corrections. A
+                    // waiting follow-up still corrects words the builder did read: it stays a
+                    // follow-up, rebuilt from the newest words, so the builder is still told
+                    // to undo what it did for the wording it read.
+                    note.edit = Some(match note.edit.take() {
+                        Some(e) if e.delivery == EditDelivery::FollowUp => {
+                            note.text = notes::correction(&e.original, &text);
+                            e
+                        }
+                        prior => {
+                            note.text = text;
+                            Edit { original: prior.map_or_else(|| note.shown.clone(), |e| e.original), delivery: EditDelivery::Replaced }
+                        }
+                    });
                     note.shown = shown;
                     note.pictures = pictures;
-                    note.edit = Some(Edit { original: first, delivery: EditDelivery::Replaced });
                     if had_file {
                         let left = notes::Left {
                             text: note.text.clone(),

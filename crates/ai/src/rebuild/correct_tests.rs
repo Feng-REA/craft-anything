@@ -194,3 +194,50 @@ fn the_builder_reading_a_note_while_it_is_corrected_never_gets_a_mix() {
     // Measured here: both outcomes happen in a run of 300 (about 280 replaced, 20 followed up).
     assert!(replaced_seen > 0 && follow_up_seen + replaced_seen == 300, "{replaced_seen} {follow_up_seen}");
 }
+
+/// A follow-up made because the builder read the original can itself be corrected before the
+/// builder reads it: it stays a follow-up about the words the builder read, now quoting the
+/// newest words, and still tells the builder to undo what it did for the earlier wording.
+#[test]
+fn an_unread_follow_up_corrected_again_keeps_its_correction_framing() {
+    let (_d, mut ws) = project();
+    let run = bare_run(&ws);
+    let id = run.add_note("Make it bleu".into(), "Make it bleu".into(), Vec::new());
+    let dir = notes::notes_dir(&ws.inbox_dir());
+    assert_eq!(notes::claim(&dir), ["Make it bleu"], "the builder read it at a step");
+    let Corrected::FollowUp { id: follow } = run.correct(Some(id), None, "Make it blu".into(), "Make it blu".into(), Vec::new()).unwrap() else {
+        panic!("a read note can't be replaced")
+    };
+    // The follow-up waits unread; correcting it replaces it where it waits, as a follow-up.
+    assert_eq!(run.correct(Some(follow), None, "Make it blue".into(), "Make it blue".into(), Vec::new()).unwrap(), Corrected::Replaced { id: follow });
+    // The read original is listed until its read is relayed; there's still one follow-up.
+    assert_eq!(run.queued(), 2, "the read original and one follow-up, not a second one");
+    let follow_up = Some(Edit { original: "Make it bleu".into(), delivery: EditDelivery::FollowUp });
+    let waiting = run.waiting();
+    assert_eq!(waiting.iter().find(|n| n.id == follow).map(|n| n.edit.clone()), Some(follow_up.clone()), "its original is still what the builder read");
+
+    let claimed = notes::claim(&dir);
+    assert_eq!(claimed.len(), 1, "{claimed:?}");
+    let text = &claimed[0];
+    assert!(text.starts_with("Correction") && text.contains("change anything you did because of the original wording"), "{text}");
+    assert!(text.contains("> Make it bleu") && text.contains("> Make it blue") && !text.contains("> Make it blu\n"), "{text}");
+    let (mut w, rx) = worker(&ws, &run);
+    w.relay_read_notes(&mut ws).unwrap();
+    assert_eq!(read_notes(&rx), [("Make it bleu".to_string(), None), ("Make it blue".to_string(), follow_up)]);
+}
+
+/// The same when the builder takes the follow-up after its turn instead of at a step.
+#[test]
+fn an_unread_follow_up_corrected_again_reaches_the_after_turn_message_as_a_correction() {
+    let (_d, mut ws) = project();
+    let run = bare_run(&ws);
+    let Corrected::FollowUp { id } = run.correct(None, Some("Use drak mode"), "Use drk mode".into(), "Use drk mode".into(), Vec::new()).unwrap() else {
+        panic!("not a waiting note")
+    };
+    assert_eq!(run.correct(Some(id), None, "Use dark mode".into(), "Use dark mode".into(), Vec::new()).unwrap(), Corrected::Replaced { id });
+    let (w, rx) = worker(&ws, &run);
+    let (prompt, _) = w.added(&mut ws, true, true).unwrap().unwrap();
+    assert!(prompt.contains("Correction") && prompt.contains("> Use drak mode") && prompt.contains("> Use dark mode") && !prompt.contains("drk"), "{prompt}");
+    let follow_up = Some(Edit { original: "Use drak mode".into(), delivery: EditDelivery::FollowUp });
+    assert_eq!(read_notes(&rx), [("Use dark mode".to_string(), follow_up)]);
+}
