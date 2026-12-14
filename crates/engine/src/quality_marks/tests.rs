@@ -465,3 +465,50 @@ fn the_marks_and_their_lock_are_records_the_app_does_not_own() {
         assert!(ws.is_own_record(&ws.root.join(name)), "{name}");
     }
 }
+
+#[test]
+fn root_files_from_older_projects_survive_duplicate_and_delete() {
+    use crate::workspace::{ExistingFiles, TargetRef, Workspace};
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("site");
+    std::fs::create_dir(&root).unwrap();
+    for name in ["quality-marks.json", "quality-marks.lock"] {
+        std::fs::write(root.join(name), b"personal data").unwrap();
+    }
+    let ws = Workspace::create_at(&root, "Site", "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
+    let state = current(mark("size", Measure::Lines, &["src"], 2.0));
+    save(&root, &state).unwrap();
+    let copy = ws.duplicate("Copy").unwrap();
+    for name in ["quality-marks.json", "quality-marks.lock"] {
+        assert_eq!(std::fs::read(copy.app_dir().join(name)).unwrap(), b"personal data");
+    }
+    ws.delete().unwrap();
+    for name in ["quality-marks.json", "quality-marks.lock"] {
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), b"personal data");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_marks_and_linked_inbox_are_never_followed_or_replaced() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("record");
+    std::fs::write(&target, b"untouched").unwrap();
+    crate::inbox::ensure_dir(root.path()).unwrap();
+    let path = root.path().join(MARKS_FILE);
+    symlink(&target, &path).unwrap();
+    let state = current(mark("size", Measure::Lines, &["src"], 2.0));
+    assert!(load(root.path()).is_err());
+    assert!(save(root.path(), &state).is_err());
+    assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(root.path().join("inbox")).unwrap();
+    symlink(outside.path(), root.path().join("inbox")).unwrap();
+    assert!(load(root.path()).is_err());
+    assert!(save(root.path(), &state).is_err());
+    assert!(lock(root.path()).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+}

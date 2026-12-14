@@ -28,7 +28,7 @@ pub fn specs() -> Vec<ToolSpec> {
             id: "project_quality_tighten",
             title: "Tighten a project's quality marks",
             summary: "Propose the next quality marks: each improved mark moves to the measured value, `add` starts new marks at what is measured now, `except` excuses a mark's regression for a reason for 1 to 90 days (not renewed before it expires; a mark that is met again loses it). A mark never gets worse, loses its scope or is removed (a different scope is a new mark with a new id). Writes quality-marks.json only with `approve: true`; without it, only the proposal is returned.",
-            beginner: "Raises the bar so what you're making can't slip back. Asks before changing anything.",
+            beginner: "Raises the bar so what you're making can't slip back. Writes only when the caller supplies approval.",
             toolset: Toolset::Projects,
             effects: Effects::WRITES_FILESYSTEM,
             requires: Requires::Nothing,

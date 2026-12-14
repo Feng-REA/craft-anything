@@ -1,4 +1,4 @@
-//! `<project>/quality-marks.json`: measured marks a project's builds must not fall below. Each mark
+//! `<project>/inbox/quality-marks.json`: measured marks a project's builds must not fall below. Each mark
 //! names a measurement (files or lines under folders of the project, a warning count, a coverage
 //! percent, a check's visual similarity) and the best value reached so far. A mark may only
 //! improve: a follow-up build is compared with the stored marks, never with a commit.
@@ -28,7 +28,7 @@ use std::path::{Component, Path};
 /// The file's current version (required in the file).
 pub const MARKS_VERSION: u32 = 1;
 /// Its name inside the project folder.
-pub const MARKS_FILE: &str = "quality-marks.json";
+pub const MARKS_FILE: &str = "inbox/quality-marks.json";
 /// A bigger file isn't read.
 pub const MAX_BYTES: u64 = 1024 * 1024;
 /// At most this many marks.
@@ -231,13 +231,21 @@ pub fn validate(marks: &QualityMarks) -> Result<(), String> {
 /// Reads the project's marks: `None` when there is no file. A damaged, oversized or newer file is
 /// an error, never "no marks", and is never written over by the tools.
 pub fn load(root: &Path) -> Result<Option<QualityMarks>, ToolError> {
+    let inbox = root.join("inbox");
+    match std::fs::symlink_metadata(&inbox) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(ToolError::io(inbox.display(), e)),
+        Ok(m) if !m.is_dir() || m.file_type().is_symlink() => return Err(ToolError::invalid("This project's inbox isn't a regular directory.")),
+        Ok(_) => {}
+    }
     let path = root.join(MARKS_FILE);
     match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(ToolError::io(path.display(), e)),
         Ok(_) => {}
     }
-    let bytes = craft_anything_platform::fs::read_file_capped(&path, MAX_BYTES)?;
+    let (mut file, metadata) = craft_anything_platform::fs::open_regular_file_nofollow(&path)?;
+    let bytes = craft_anything_platform::fs::read_open_file_capped(&mut file, &path, &metadata, MAX_BYTES)?;
     parse(&bytes).map(Some).map_err(|why| {
         ToolError::invalid(format!("{} can't be used: {why}", path.display())).with_remediation("Fix or move the file; Craft Anything doesn't write over it.")
     })
@@ -264,16 +272,20 @@ pub fn save(root: &Path, marks: &QualityMarks) -> Result<(), ToolError> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(ToolError::invalid(format!("the marks would take {} bytes; the file is read up to {MAX_BYTES}", bytes.len())));
     }
+    crate::inbox::ensure_dir(root)?;
+    // Refuse damaged, newer or linked records rather than replacing them.
+    load(root)?;
     craft_anything_platform::fs::write_atomic(&root.join(MARKS_FILE), &bytes)
 }
 
 /// The lock that serializes load, check and save of the marks file across processes.
-pub const MARKS_LOCK: &str = "quality-marks.lock";
+pub const MARKS_LOCK: &str = "inbox/quality-marks.lock";
 
 /// Takes the project's marks lock, or fails at once when another run holds it. Hold the returned
 /// file from loading the marks until they are saved: a run that loaded earlier marks must not save
 /// over a stricter mark another run just wrote.
 pub fn lock(root: &Path) -> Result<std::fs::File, ToolError> {
+    crate::inbox::ensure_dir(root)?;
     let path = root.join(MARKS_LOCK);
     let file = craft_anything_platform::fs::open_lock_file(&path, true)?;
     match file.try_lock() {
