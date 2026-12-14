@@ -525,6 +525,26 @@ fn a_new_project_keeps_the_persons_asset_choice() {
 }
 
 #[test]
+fn an_engine_default_still_follows_what_the_request_asks_for() {
+    let d = tempfile::tempdir().unwrap();
+    let settings = craft_anything_engine::Settings::default();
+    let stack = |request: &str, with: &str| {
+        let ws = project::new_project(&settings, "-", request, project::Place::In(d.path()), Some(with), false, None).unwrap();
+        Workspace::open(&ws.root).unwrap().manifest.stack
+    };
+    assert_eq!(stack("A console program that prints a multiplication table", "rust"), "Rust (console)");
+    assert_eq!(stack("A command-line tool that renames photos", "rust"), "Rust (console)");
+    assert_eq!(stack("A notes app", "rust"), "Rust + egui (eframe)");
+    // Anything else keeps the engine's game default.
+    assert_eq!(stack("Make something", "rust"), "Rust + macroquad");
+    assert_eq!(stack("A snake game", "rust"), "Rust + macroquad");
+    assert_eq!(stack("A snake game", "unreal"), "Unreal Engine");
+    assert_eq!(stack("A snake game", "godot"), "Godot");
+    // A stack named in full is kept as it is.
+    assert_eq!(stack("A console program", "Rust + macroquad"), "Rust + macroquad");
+}
+
+#[test]
 fn the_assets_note_reads_prices_from_the_asset_table() {
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Game", "A snake game", TargetRef::None).unwrap();
@@ -560,6 +580,8 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -708,6 +730,8 @@ fn notes_worker(ws: &Workspace, run: &RebuildRun) -> Worker {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -1619,12 +1643,17 @@ fn needs_an_agent_app() {
     let d = tempfile::tempdir().unwrap();
     let hub = AiHub::with_stores(engine, d.path().join("settings.toml"), crate::KeyStore::file_only(d.path().join("keys.toml")));
     let ws = Workspace::create(d.path(), "x", "y", TargetRef::None).unwrap();
+    let root = ws.root.clone();
+    let mut previous = craft_anything_engine::workspace::RunUsage::default();
+    previous.add_turn(10, 5, false, Some(0.4), false);
+    ProjectUsage::update(&root, |u| u.last_run = Some(previous)).unwrap();
     let dir = notes::notes_dir(&ws.inbox_dir());
     let left = notes::Left { text: "make it blue".into(), shown: "make it blue".into(), pictures: Vec::new(), added: None };
     notes::hand_over(&dir, 1, "make it blue", Some(&left)).unwrap();
     let err = RebuildRun::start(&hub, ws, RunOptions::default()).err().unwrap();
     assert!(err.message.contains("coding agent"), "{}", err.message);
     assert!(dir.join("1.json").is_file(), "a run that can't start leaves an earlier run's notes waiting (#1620)");
+    assert!(ProjectUsage::read(&root).known().unwrap().last_run.is_none(), "a direct start that is refused doesn't show the last run's line");
 }
 
 /// A fork's own kind: recognised from its words, with its own stack and check.
@@ -1814,6 +1843,8 @@ fn an_api_backend_builds_with_the_build_tools() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -2025,6 +2056,8 @@ fn the_mechanics_sheet_is_required_without_claiming_effective_behavior() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -3639,7 +3672,339 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
     }
+}
+
+/// A worker whose emitted events a test can read.
+pub(crate) fn check_worker_with_events(ws: &Workspace, deep: bool) -> (Worker, std::sync::mpsc::Receiver<RunEvent>) {
+    let mut worker = check_worker(ws, deep);
+    let (tx, rx) = std::sync::mpsc::channel();
+    worker.tx = tx;
+    (worker, rx)
+}
+
+/// The worker's first turn after a failed clear replaces the previous run's tally instead of
+/// appending to it; project totals still accumulate.
+#[test]
+fn a_workers_first_turn_replaces_the_previous_runs_tally() {
+    use craft_anything_engine::workspace::RunUsage;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let mut stale = RunUsage::default();
+    stale.add_turn(10, 5, false, Some(0.4), false);
+    ProjectUsage::update(&ws.root, |u| {
+        u.add_turn(100, 50, Some(1.0), false);
+        u.last_run = Some(stale);
+    })
+    .unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.record_usage(Some(&AgentEvent::TurnDone {
+        backend: "stand-in".into(),
+        input_tokens: 7,
+        output_tokens: 2,
+        tokens_unknown: false,
+        cost_usd: Some(0.1),
+        cost_is_estimate: false,
+    }));
+
+    let u = ProjectUsage::read(&ws.root).known().unwrap();
+    let run = u.last_run.as_ref().unwrap();
+    assert_eq!((run.turns, run.tokens()), (1, 9), "the first turn doesn't append to the old run");
+    assert_eq!(u.tokens(), 159, "project totals include the old and new turns");
+}
+
+/// A run with no builder turn doesn't leave a stale Try again line from an earlier run.
+#[test]
+fn a_worker_with_no_turns_drops_a_stale_last_run() {
+    use craft_anything_engine::workspace::RunUsage;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let mut stale = RunUsage::default();
+    stale.add_turn(10, 5, false, Some(0.4), false);
+    ProjectUsage::update(&ws.root, |u| u.last_run = Some(stale)).unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.record_usage(None);
+
+    assert!(ProjectUsage::read(&ws.root).known().unwrap().last_run.is_none(), "the unstarted run drops the old line");
+}
+
+/// A bill whose turn's save didn't fail (a question or another external cost) belongs only in the
+/// project totals: it must not add a builder turn to the run, nor bring back a tally the unstarted
+/// run cleared.
+#[test]
+fn a_bill_without_a_pending_turn_adds_no_run_turn() {
+    use craft_anything_engine::workspace::RunUsage;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let mut stale = RunUsage::default();
+    stale.add_turn(10, 5, false, Some(0.4), false);
+    ProjectUsage::update(&ws.root, |u| u.last_run = Some(stale)).unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.spend.unsaved_billed_usd = 0.25;
+    worker.record_usage(None);
+
+    let u = ProjectUsage::read(&ws.root).known().unwrap();
+    assert!(u.last_run.is_none(), "an external bill doesn't recreate the run tally: {:?}", u.last_run);
+    assert!((u.api_billed_usd - 0.25).abs() < 1e-9, "the bill is still counted in the project: {u:?}");
+    assert!(u.tokens_incomplete, "its tokens were lost, so the project says so");
+    assert_eq!(worker.spend.unsaved_billed_usd, 0.0, "the flushed bill isn't kept for another save");
+}
+
+/// Every failed turn is recovered once: two failed saves make two run turns, not one.
+#[test]
+fn every_failed_turn_is_recovered_once() {
+    use craft_anything_engine::workspace::RunUsage;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let mut stale = RunUsage::default();
+    stale.add_turn(10, 5, false, Some(0.4), false);
+    ProjectUsage::update(&ws.root, |u| u.last_run = Some(stale)).unwrap();
+    let saved = std::fs::read(ws.root.join("usage.json")).unwrap();
+    std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    let turn = |cost_usd| AgentEvent::TurnDone {
+        backend: "stand-in".into(),
+        input_tokens: 7,
+        output_tokens: 2,
+        tokens_unknown: false,
+        cost_usd: Some(cost_usd),
+        cost_is_estimate: false,
+    };
+    worker.record_usage(Some(&turn(0.25)));
+    worker.record_usage(Some(&turn(0.50)));
+    let clock = worker.usage.as_ref().unwrap();
+    assert_eq!(clock.pending_turns.len(), 2, "both failed turns are kept");
+    assert!((worker.spend.unsaved_billed_usd - 0.75).abs() < 1e-9);
+
+    std::fs::write(ws.root.join("usage.json"), saved).unwrap();
+    worker.record_usage(None);
+    let u = ProjectUsage::read(&ws.root).known().unwrap();
+    let run = u.last_run.as_ref().expect("the failed turns are the run's tally");
+    assert_eq!((run.turns, run.tokens(), run.tokens_incomplete), (2, 0, true), "{run:?}");
+    assert!((run.cost_usd - 0.75).abs() < 1e-9, "both bills are counted: {run:?}");
+    assert!((u.api_billed_usd - 0.75).abs() < 1e-9, "both bills are in the project: {u:?}");
+    assert!(u.tokens_incomplete, "both failed turns lost their tokens");
+}
+
+/// A failed turn keeps its reported price and estimate status apart from the billed amount the
+/// spending limit uses, and no price stays distinct from a reported zero.
+#[test]
+fn failed_turns_keep_prices_estimates_and_unknowns_separate() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let saved = std::fs::read(ws.root.join("usage.json")).ok();
+    std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    let turn = |cost_usd, cost_is_estimate| AgentEvent::TurnDone {
+        backend: "stand-in".into(),
+        input_tokens: 7,
+        output_tokens: 2,
+        tokens_unknown: false,
+        cost_usd,
+        cost_is_estimate,
+    };
+    worker.record_usage(Some(&turn(Some(0.25), false)));
+    worker.record_usage(Some(&turn(Some(0.10), true)));
+    worker.record_usage(Some(&turn(None, false)));
+    let clock = worker.usage.as_ref().unwrap();
+    assert_eq!(clock.pending_turns.len(), 3);
+    assert!((worker.spend.unsaved_billed_usd - 0.25).abs() < 1e-9, "only the key-billed price counts against the limit");
+
+    match saved {
+        Some(saved) => std::fs::write(ws.root.join("usage.json"), saved).unwrap(),
+        None => {
+            let _ = std::fs::remove_file(ws.root.join("usage.json"));
+        }
+    }
+    worker.record_usage(None);
+    let u = ProjectUsage::read(&ws.root).known().unwrap();
+    let run = u.last_run.as_ref().expect("all failed turns are recovered");
+    assert_eq!((run.turns, run.tokens(), run.tokens_incomplete), (3, 0, true), "{run:?}");
+    assert!((run.cost_usd - 0.35).abs() < 1e-9, "the estimate is kept in the total cost: {run:?}");
+    assert!((run.api_billed_usd - 0.25).abs() < 1e-9, "only the key price is billed: {run:?}");
+    assert!(run.priced && run.unpriced, "one price is reported and one turn reported none: {run:?}");
+    assert!((u.cost_usd - 0.35).abs() < 1e-9, "the project keeps the estimate too: {u:?}");
+    assert!((u.api_billed_usd - 0.25).abs() < 1e-9, "the project keeps the billed part separate: {u:?}");
+    assert!(u.priced && u.tokens_incomplete, "the project has a price and incomplete counts: {u:?}");
+}
+
+/// A failed turn that reported $0.00 was priced; it must not turn into an unknown price.
+#[test]
+fn a_failed_zero_dollar_turn_is_priced_not_unknown() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let saved = std::fs::read(ws.root.join("usage.json")).ok();
+    std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    let turn = AgentEvent::TurnDone {
+        backend: "stand-in".into(),
+        input_tokens: 7,
+        output_tokens: 2,
+        tokens_unknown: false,
+        cost_usd: Some(0.0),
+        cost_is_estimate: false,
+    };
+    worker.record_usage(Some(&turn));
+    assert_eq!(worker.usage.as_ref().unwrap().pending_turns.len(), 1);
+    assert_eq!(worker.spend.unsaved_billed_usd, 0.0, "a zero price adds no bill");
+
+    match saved {
+        Some(saved) => std::fs::write(ws.root.join("usage.json"), saved).unwrap(),
+        None => {
+            let _ = std::fs::remove_file(ws.root.join("usage.json"));
+        }
+    }
+    worker.record_usage(None);
+    let u = ProjectUsage::read(&ws.root).known().unwrap();
+    let run = u.last_run.as_ref().expect("the failed turn is recovered");
+    assert_eq!((run.turns, run.cost_usd, run.priced, run.unpriced), (1, 0.0, true, false), "{run:?}");
+    assert!(u.priced, "the project keeps the reported zero as a price: {u:?}");
+}
+
+/// A failed first turn is recovered by the next successful update even when that update is
+/// `record_usage(None)`, and a later turn appends to the recovered tally without counting the
+/// bill twice.
+#[test]
+fn a_failed_turn_is_recovered_by_the_next_update_including_none() {
+    use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let mut stale = RunUsage::default();
+    stale.add_turn(10, 5, false, Some(0.4), false);
+    ProjectUsage::update(&ws.root, |u| {
+        u.add_turn(100, 50, Some(1.0), false);
+        u.last_run = Some(stale);
+    })
+    .unwrap();
+    let saved = std::fs::read(ws.root.join("usage.json")).unwrap();
+    std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
+
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    let turn = |cost_usd| AgentEvent::TurnDone {
+        backend: "stand-in".into(),
+        input_tokens: 7,
+        output_tokens: 2,
+        tokens_unknown: false,
+        cost_usd: Some(cost_usd),
+        cost_is_estimate: false,
+    };
+    worker.record_usage(Some(&turn(0.25)));
+    let clock = worker.usage.as_ref().unwrap();
+    assert!(clock.pending() && !clock.started, "the failed first turn stays pending without starting");
+    assert!((worker.spend.unsaved_billed_usd - 0.25).abs() < 1e-9);
+
+    // The next successful update is the run's end, not another builder turn.
+    std::fs::write(ws.root.join("usage.json"), saved).unwrap();
+    worker.record_usage(None);
+    let u = ProjectUsage::read(&ws.root).known().unwrap();
+    let run = u.last_run.as_ref().unwrap();
+    let clock = worker.usage.as_ref().unwrap();
+    assert!(!clock.pending() && clock.started);
+    assert_eq!(worker.spend.unsaved_billed_usd, 0.0);
+    assert_eq!((run.turns, run.tokens(), run.tokens_incomplete), (1, 0, true), "the failed turn is the run's tally, marked incomplete: {run:?}");
+    assert!((run.cost_usd - 0.25).abs() < 1e-9, "the run keeps the recovered bill: {run:?}");
+    assert!((u.api_billed_usd - 1.25).abs() < 1e-9, "the bill is counted once in the project: {u:?}");
+    assert!(u.tokens_incomplete, "the project also says the failed turn's tokens are incomplete");
+
+    // A later successful turn appends instead of replacing or counting the recovered bill again.
+    worker.record_usage(Some(&turn(0.1)));
+    let u = ProjectUsage::read(&ws.root).known().unwrap();
+    let run = u.last_run.as_ref().unwrap();
+    assert_eq!((run.turns, run.tokens(), run.tokens_incomplete), (2, 9, true), "{run:?}");
+    assert!((run.cost_usd - 0.35).abs() < 1e-9, "the recovered bill and the later turn are counted once: {run:?}");
+    assert!((u.api_billed_usd - 1.35).abs() < 1e-9, "no double count in the project: {u:?}");
+}
+
+/// A turn's save result is its own event; periodic and final saves are separate, so a flush can't
+/// be mistaken for that turn's result.
+#[test]
+fn a_turn_reports_its_own_save_result() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let (mut worker, events) = check_worker_with_events(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    let turn = |cost_usd| AgentEvent::TurnDone {
+        backend: "stand-in".into(),
+        input_tokens: 7,
+        output_tokens: 2,
+        tokens_unknown: false,
+        cost_usd: Some(cost_usd),
+        cost_is_estimate: false,
+    };
+
+    worker.record_usage(Some(&turn(0.25)));
+    let saved: Vec<RunEvent> = events.try_iter().collect();
+    assert!(matches!(saved.as_slice(), [RunEvent::TurnUsage { attempt: Some(_) }]), "{saved:?}");
+    assert!(!saved.iter().any(|e| matches!(e, RunEvent::UsageSaved { .. })), "a turn save isn't a periodic notification");
+
+    let usage = std::fs::read(ws.root.join("usage.json")).unwrap();
+    std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
+    worker.record_usage(Some(&turn(0.10)));
+    assert!(matches!(events.try_recv(), Ok(RunEvent::TurnUsage { attempt: None })), "a failed turn says so explicitly");
+
+    std::fs::write(ws.root.join("usage.json"), usage).unwrap();
+    worker.record_usage(None);
+    let flush: Vec<RunEvent> = events.try_iter().collect();
+    assert!(flush.iter().any(|e| matches!(e, RunEvent::UsageSaved { .. })), "a flush reports the save");
+    assert!(!flush.iter().any(|e| matches!(e, RunEvent::TurnUsage { .. })), "a flush isn't a turn's result");
+}
+
+/// A reset that cannot be saved is returned, so a start can refuse rather than show the old line.
+#[test]
+fn a_failed_last_run_reset_is_returned() {
+    use craft_anything_engine::workspace::{RunUsage, USAGE_FILE, USAGE_VERSION};
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+    let future = ProjectUsage { version: USAGE_VERSION + 1, last_run: Some(RunUsage::default()), ..ProjectUsage::default() };
+    std::fs::write(ws.root.join(USAGE_FILE), serde_json::to_vec(&future).unwrap()).unwrap();
+    let error = clear_last_run(&ws.root).unwrap_err();
+    assert!(error.message.contains("newer Craft Anything"), "{error:?}");
+}
+
+/// #2429: a coding agent's builder gets the project's own command limit when it set one lower than
+/// Settings, and the Settings one when it set none.
+#[test]
+fn a_coding_agents_builder_gets_the_projects_command_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "x", "A thing", craft_anything_engine::workspace::TargetRef::None).unwrap();
+    let entry = crate::BackendEntry {
+        config: crate::BackendConfig {
+            name: "Claude".into(),
+            kind: crate::BackendKind::AgentCli,
+            model: "claude-code".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
+        options: Default::default(),
+    };
+    let w = check_worker(&ws, false);
+    let settings = w.engine.session().settings.build.command_limit();
+    assert_eq!(w.agent_spec(&ws, &entry, &RunOptions::default()).unwrap().command_limit, settings, "none of its own: the Settings one");
+    ws.manifest.command_limit_minutes = Some(5);
+    let own = w.agent_spec(&ws, &entry, &RunOptions::default()).unwrap().command_limit;
+    assert!(own < settings, "its own lower one: {own:?} against {settings:?}");
 }
 
 #[cfg(unix)]
@@ -4241,6 +4606,8 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4286,6 +4653,8 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
@@ -4327,6 +4696,8 @@ fn a_stopped_build_answers_the_check_it_took() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
@@ -4488,6 +4859,8 @@ fn decompiling_once_is_remembered_by_the_project() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4555,6 +4928,8 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4725,6 +5100,40 @@ fn a_console_original_is_compared_by_its_runs_not_pictured() {
     let b = brief(&ws, "app", false, false, None, false, None);
     assert!(b.contains(kinds::RUNS_BRIEF) && !b.contains("Give the program a `--screenshot"), "{b}");
     assert_eq!(kinds::runs::captured(&ws).len(), 1, "the runs check applies, the picture check doesn't");
+    // Pictures of a console original don't ask for a screenshot it can't take.
+    std::fs::create_dir_all(ws.root.join("reference")).unwrap();
+    std::fs::write(ws.root.join("reference/picture-1.png"), b"png").unwrap();
+    let b = brief(&ws, "app", false, false, None, false, None);
+    assert!(b.contains("reference/picture-1.png") && !b.contains("--screenshot"), "{b}");
+    assert!(!pictures_reminder(&ws, true).contains("screenshot"));
+}
+
+#[test]
+fn a_console_stack_with_no_original_is_checked_by_its_build_not_pictured() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Tally", "Build a word counter", TargetRef::None).unwrap();
+    std::fs::create_dir_all(ws.root.join("reference")).unwrap();
+    std::fs::write(ws.root.join("reference/picture-1.png"), b"png").unwrap();
+    // Something that builds and has no --screenshot option, so the picture check would fail it.
+    std::fs::create_dir_all(ws.app_dir()).unwrap();
+    std::fs::write(ws.app_dir().join("index.html"), "<h1>Tally</h1>").unwrap();
+    let ids = |ws: &Workspace| check_worker(ws, false).run_checks(ws, &AppKind, 1).unwrap().into_iter().map(|c| c.check).collect::<Vec<_>>();
+
+    ws.manifest.stack = "Rust (console)".into();
+    ws.save().unwrap();
+    let b = brief(&ws, "app", false, false, None, false, None);
+    assert!(b.contains(kinds::CONSOLE_BRIEF) && !b.contains("--screenshot"), "{b}");
+    for sees in [true, false] {
+        assert!(!pictures_reminder(&ws, sees).contains("screenshot"), "{sees}");
+    }
+    assert_eq!(ids(&ws), ["build"]);
+
+    ws.manifest.stack = "Rust + egui (eframe)".into();
+    ws.save().unwrap();
+    let b = brief(&ws, "app", false, true, None, false, None);
+    assert!(b.contains("Give the program a `--screenshot") && !b.contains(kinds::CONSOLE_BRIEF), "a windowed app is still pictured: {b}");
+    assert!(pictures_reminder(&ws, true).contains("fresh screenshot"));
+    assert_eq!(ids(&ws), ["build", "app-screenshot"]);
 }
 
 #[test]
@@ -4806,6 +5215,8 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -4948,6 +5359,9 @@ fn a_new_project_gets_the_settings_it_started_with() {
     assert_eq!(ws.manifest.builder.as_deref(), Some("Claude"), "the picked builder is written");
     assert!(ws.manifest.generate_assets, "the asset choice is written");
     assert_eq!(ws.manifest.asset_budget_usd, session.settings.assets.budget(), "the budget comes from settings");
+    let limit = ws.manifest.build_budget();
+    assert!(limit.is_some() && limit == session.settings.build.spending_limit(), "the build spending limit comes from settings: {limit:?}");
+    assert_eq!(ws.manifest.limits_to_tell, Some(craft_anything_engine::workspace::LimitsToTell::New), "its first build names its limits first");
     assert_eq!(ws.manifest.request, "A game");
 }
 
@@ -5265,6 +5679,8 @@ fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5323,6 +5739,8 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5392,6 +5810,8 @@ fn the_builders_conversation_travels_with_the_project() {
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5472,6 +5892,8 @@ fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
         assets: false,
         usage: None,
         self_check: None,
@@ -5568,6 +5990,8 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
             kept_checks: Mutex::default(),
             long_step: Default::default(),
+            spend: Default::default(),
+            gate: None,
             assets: false,
             usage: None,
             self_check: None,
