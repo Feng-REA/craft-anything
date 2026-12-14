@@ -47,7 +47,7 @@ A file of machine code that a computer can run directly, like an .exe or an app.
 A file that a computer can run as a program.	קובץ שמחשב יכול להריץ כתוכנית.
 A file that links packed web code back to the original, readable source files.	קובץ שמקשר קוד אינטרנט ארוז בחזרה לקובצי המקור המקוריים והקריאים.
 A file we don't recognise yet	קובץ שעדיין איננו מזהים
-A first look at a file you're unsure about, without running it.	מבט ראשון על קובץ שאינך בטוח לגביו, מבלי להריץ אותו.
+A first look at a file you're unsure about, without running it.	מבט ראשון על קובץ שקיים לגביו ספק, מבלי להריץ אותו.
 A folder	תיקייה
 A folder has no bytes of its own	לתיקייה אין בייטים משלה
 A free reverse-engineering tool from the NSA. Deep mode uses it for extra detail; Clean room mode never does.	כלי חינמי להנדסה לאחור מבית ה-NSA. מצב עמוק משתמש בו לפרטים נוספים; מצב חדר נקי לעולם לא.
@@ -208,7 +208,7 @@ Builds keep going without stopping to ask you before an action. The builder stil
 Builds use this one. Click to choose automatically again.	תהליכי הבנייה משתמשים באפשרות זו. יש ללחוץ כדי לחזור לבחירה אוטומטית.
 Built by	נבנה על ידי
 Built with	נבנה באמצעות
-Built with {stack}, as you asked, so no game engine is needed.	נבנה באמצעות {stack}, כפי שביקשת, כך שאין צורך במנוע משחק.
+Built with {stack}, as you asked, so no game engine is needed.	נבנה באמצעות {stack}, כפי שהתבקש, כך שאין צורך במנוע משחק.
 Call graph	גרף קריאות
 Call path	נתיב קריאות
 Call the build done	סימון הבנייה כמושלמת
@@ -767,7 +767,7 @@ One line, in plain words. It stays on this computer and is never sent anywhere.	
 One-shot instrumentation	אינסטרומנטציה חד-פעמית
 Only for Ghidra. Empty = managed.	רק ל-Ghidra. ריק = מנוהל.
 Only its name changes; its folder stays where it is.	רק השם שלו משתנה; התיקייה שלו נשארת במקומה.
-Only take pictures out of games you made, or whose owner allows it. A game's art is usually protected by copyright and by the game's licence.	יש להוציא תמונות רק ממשחקים שנוצרו על ידך, או שהבעלים שלהם מתיר זאת. הגרפיקה של משחק מוגנת בדרך כלל בזכויות יוצרים וברישיון המשחק.
+Only take pictures out of games you made, or whose owner allows it. A game's art is usually protected by copyright and by the game's licence.	יש להוציא תמונות רק ממשחקים שנוצרו באופן עצמאי, או שהבעלים שלהם מתיר זאת. הגרפיקה של משחק מוגנת בדרך כלל בזכויות יוצרים וברישיון המשחק.
 Only the pin goes; the project and its app stay as they are.	רק ההצמדה מוסרת; הפרויקט והאפליקציה שלו נשארים כפי שהם.
 Open	פתיחה
 Open "Show me the proof" to see the exact code we found, and how sure we are.	יש לפתוח את "הצגת הראיות" כדי לראות את הקוד המדויק שנמצא ואת רמת הוודאות של הממצאים.
@@ -986,7 +986,7 @@ Saves space: copies the program and code, and shares dependencies and media with
 Say what you want	תיאור המבוקש
 Say what you want first.	יש לציין קודם מה מבוקש.
 This applies once you choose something to recreate above.	הגדרה זו חלה מרגע שבוחרים למעלה משהו לבנייה מחדש.
-Say what you want to make, or drop an app or file on the window to look inside it. Everything runs in Clean room mode unless you switch on Deep.	ניתן לתאר מה רוצים ליצור, או לגרור אפליקציה או קובץ אל החלון כדי להציץ פנימה. הכול רץ במצב חדר נקי, אלא אם מופעל מצב מעמיק.
+Say what you want to make, or drop an app or file on the window to look inside it. Everything runs in Clean room mode unless you switch on Deep.	ניתן לתאר את התוצר המבוקש ליצירה, או לגרור אפליקציה או קובץ אל החלון כדי להציץ פנימה. הכול רץ במצב חדר נקי, אלא אם מופעל מצב מעמיק.
 Screenshot	צילום מסך
 Screenshot a page	צילום מסך של דף
 Screenshots of how it should look. The builder opens each one and matches it.	צילומי מסך של איך שזה אמור להיראות. הבונה פותח כל אחד מהם ומתאים את התוצאה אליו.
@@ -997,7 +997,7 @@ Sections	מקטעים
 Security research on software I'm allowed to examine.	מחקר אבטחה בתוכנה שמותר לי לבדוק.
 See how a page is built: its layout, styles, scripts and the requests it makes.	יש לראות כיצד הדף בנוי: הפריסה שלו, הסגנונות, הסקריפטים והבקשות שהוא שולח.
 See how a program works: what it does, what it talks to, what's inside.	יש לראות כיצד התוכנית פועלת: מה היא עושה, עם מה היא מתקשרת ומה יש בתוכה.
-See what a game packs and save its pictures as PNG files. Only for games you made, or whose owner lets you.	יש לראות מה ארוז במשחק ולשמור את התמונות שלו כקובצי PNG. רק עבור משחקים שנוצרו על ידך, או שבעליהם מתיר זאת.
+See what a game packs and save its pictures as PNG files. Only for games you made, or whose owner lets you.	הצגת התכולה של משחק ושמירת התמונות שלו כקובצי PNG. רק עבור משחקים שנוצרו באופן עצמאי, או שבעליהם מתיר זאת.
 See what a game packs, and save its pictures as PNG files.	יש לראות מה ארוז במשחק, ולשמור את התמונות שלו כקובצי PNG.
 See what a stand-in was asked	יש לראות מה נשאל הרכיב החלופי
 See which servers an app talks to, and what it says.	יש לראות עם אילו שרתים האפליקציה מדברת, ומה היא אומרת.
@@ -1035,7 +1035,7 @@ Show the welcome again	הצגת מסך הפתיחה שוב
 Sign in and add the Unity Editor	התחברות והוספת Unity Editor
 Sign in and install Unreal Engine	התחברות והתקנת Unreal Engine
 Simple	פשוט
-Simple: say what you want and it's handled for you. Advanced: every tool, the evidence and the logs.	פשוט: יש לתאר מה רוצים והכול מטופל אוטומטית. מתקדם: כל הכלים, הראיות והיומנים.
+Simple: say what you want and it's handled for you. Advanced: every tool, the evidence and the logs.	פשוט: יש לתאר את התוצר המבוקש והכול מטופל אוטומטית. מתקדם: כל הכלים, הראיות והיומנים.
 Since Craft Anything opened.	מאז ש-Craft Anything נפתח.
 Size	גודל
 Skip setup	דילוג על ההגדרה
@@ -1201,7 +1201,7 @@ Want answers in plain words?	רוצה תשובות במילים פשוטות?
 Watch a Mac app's calls	מעקב אחר קריאות של אפליקציית Mac
 Watch a page over time	מעקב אחר דף לאורך זמן
 We didn't find an AI on this computer yet	עדיין לא מצאנו AI במחשב הזה
-We list the web addresses and messages we can see inside it. Watching it live needs your OK first.	אנחנו מציגים את כתובות האינטרנט וההודעות שאפשר לראות בתוכו. צפייה בזמן אמת דורשת קודם את אישורך.
+We list the web addresses and messages we can see inside it. Watching it live needs your OK first.	מוצגות כתובות האינטרנט וההודעות שניתן לראות בתוכו. צפייה בזמן אמת דורשת אישור תחילה.
 We only read it; nothing runs. Every answer shows how sure we are.	אנחנו רק קוראים את זה; שום דבר לא רץ. כל תשובה מראה עד כמה אנחנו בטוחים.
 WebAssembly module	מודול WebAssembly
 WebAssembly: fast compiled code that runs inside web browsers.	WebAssembly: קוד מהודר ומהיר שרץ בתוך דפדפני אינטרנט.
@@ -1243,7 +1243,7 @@ What's at this address	מה נמצא בכתובת הזו
 What's in this folder?	מה יש בתיקייה הזו?
 What's inside this archive?	מה יש בתוך הארכיון הזה?
 Whatever Settings → AI builds with.	כל מה שהגדרות → AI בונה איתו.
-When a folder you pick has files	כשבתיקייה שבחרת יש קבצים
+When a folder you pick has files	כשבתיקייה שנבחרה יש קבצים
 When the builder needs a choice made: show it to you and wait, or let it decide and say what it chose. Each project can choose for itself under its prompt box.	כשהבונה צריך לקבל החלטה: להציג אותה ולהמתין, או לתת לו להחליט ולציין מה בחר. כל פרויקט יכול לבחור לעצמו מתחת לתיבת ההנחיה שלו.
 When you rebuild an app or game, start it once to picture its window and compare the rebuild with it. It runs that program.	בעת בנייה מחדש של אפליקציה או משחק, יש להפעיל אותם פעם אחת כדי לצלם את החלון ולהשוות מולו את הבנייה מחדש. הפעולה מריצה את התוכנית הזו.
 Where am I	איפה אני
@@ -1289,8 +1289,8 @@ Write pseudo-C to a folder	כתיבת pseudo-C לתיקייה
 Write the brief	כתיבת התדריך
 Write the handoff	כתיבת המסירה
 Wrote {what} to {}	נכתב {what} אל {}
-You answered: {a}	ענית: {a}
-You chose:	בחרת:
+You answered: {a}	התשובה: {a}
+You chose:	הבחירה:
 You're all set	הכול מוכן
 Your app is ready	האפליקציה מוכנה
 Your brains	מנועי ה-AI המוגדרים
