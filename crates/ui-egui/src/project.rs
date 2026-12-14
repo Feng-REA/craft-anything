@@ -266,6 +266,7 @@ impl CraftApp {
     fn clear_last_run(&mut self, root: &Path) {
         self.last_run.remove(root);
         self.usage_attempt.remove(root);
+        self.stopped_retry.remove(root);
         if let Some(clock) = self.usage.get_mut(root) {
             clock.saved.last_run = None;
         }
@@ -365,9 +366,9 @@ impl CraftApp {
             clock.since = None;
             clock.read(&root);
             let saved_attempt = clock.saved.last_run_attempt();
-            let saved_turns = clock.saved.last_run.as_ref().map_or(0, |run| run.turns);
+            let saved_tries = clock.saved.last_run.as_ref().map_or(0, |run| crate::usage::RunTally::from_saved(run).tries());
             let keep_live = match (self.last_run.get(&root), saved_attempt) {
-                (Some(live), Some(saved)) => live.attempt() == Some(saved) && live.turns() >= saved_turns,
+                (Some(live), Some(saved)) => live.attempt() == Some(saved) && live.tries() >= saved_tries,
                 _ => false,
             };
             if !keep_live {
@@ -684,6 +685,12 @@ impl CraftApp {
                     // falling back to the saved record would tie an older attempt's turn to a
                     // newer one, so the saved tally wins on reopen when no event named it.
                     let attempt = self.usage_attempt.remove(root);
+                    // A retry stopped before it did any work used nothing: it is counted apart
+                    // from the run's turns, and adds nothing to what was used (#2959).
+                    if self.stopped_retry.remove(root) {
+                        self.last_run.entry(root.clone()).or_default().add_stopped_retry_at(attempt);
+                        continue;
+                    }
                     self.session_usage.tokens_incomplete |= *tokens_unknown;
                     self.session_usage.add_turn(*input_tokens, *output_tokens, *cost_usd, *cost_is_estimate);
                     self.last_run.entry(root.clone()).or_default().add_turn_at(
@@ -695,7 +702,12 @@ impl CraftApp {
                         attempt,
                     );
                 }
-                RunEvent::TurnUsage { attempt } => {
+                RunEvent::TurnUsage { attempt, stopped_retry } => {
+                    if *stopped_retry {
+                        self.stopped_retry.insert(root.clone());
+                    } else {
+                        self.stopped_retry.remove(root);
+                    }
                     match attempt {
                         Some(attempt) => {
                             self.usage_attempt.insert(root.clone(), *attempt);
@@ -3581,6 +3593,41 @@ mod tests {
         }
     }
 
+    /// #2959: a run's retries that were stopped before they did any work are counted apart from
+    /// its turns on the Try again line, and add nothing to what was used; a run without any says
+    /// nothing about turns.
+    #[test]
+    fn retries_stopped_before_working_are_not_counted_as_turns_on_the_line() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let runs = rebuild::StandIns::new();
+        app.runs = rebuild::RunSet::new(1).with_starter(runs.starter());
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        let done = |tokens: u64| {
+            RunEvent::Agent(AgentEvent::TurnDone {
+                backend: "stand-in".into(),
+                input_tokens: tokens,
+                output_tokens: tokens / 5,
+                tokens_unknown: false,
+                cost_usd: (tokens > 0).then_some(0.1),
+                cost_is_estimate: false,
+            })
+        };
+        runs.send(&ws.root, RunEvent::TurnUsage { attempt: Some(1), stopped_retry: false });
+        runs.send(&ws.root, done(100));
+        app.poll_run();
+        assert_eq!(app.last_run[&ws.root].words().as_deref(), Some("This run used 120 tokens, about $0.10."), "no retries: unchanged");
+        for _ in 0..4 {
+            runs.send(&ws.root, RunEvent::TurnUsage { attempt: Some(1), stopped_retry: true });
+            runs.send(&ws.root, done(0));
+        }
+        app.poll_run();
+        assert_eq!(app.last_run[&ws.root].words().as_deref(), Some("This run used 120 tokens, about $0.10. 1 turn, 4 retries stopped."));
+        assert_eq!((app.session_usage.input_tokens, app.session_usage.output_tokens), (100, 20));
+        app.runs.stop_all();
+    }
+
     /// The Try again line is read back from usage.json when this app didn't see the run (a restart).
     #[test]
     fn a_restart_shows_the_saved_last_runs_usage() {
@@ -3707,7 +3754,7 @@ mod tests {
 
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.workspace = Some(ws.clone());
-        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::TurnUsage { attempt: Some(old_attempt) }));
+        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::TurnUsage { attempt: Some(old_attempt), stopped_retry: false }));
         app.conversation_jobs.bookkeeping.push((
             ws.root.clone(),
             RunEvent::Agent(AgentEvent::TurnDone {
@@ -3782,7 +3829,7 @@ mod tests {
         app.workspace = Some(ws.clone());
         // The first turn's own save identifies it. Only the later turn's save is lost, so no event
         // identifies it; taking the first turn's attempt would wrongly keep the live tally.
-        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::TurnUsage { attempt: Some(3) }));
+        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::TurnUsage { attempt: Some(3), stopped_retry: false }));
         app.conversation_jobs.bookkeeping.push((
             ws.root.clone(),
             RunEvent::Agent(AgentEvent::TurnDone {
@@ -3911,7 +3958,7 @@ mod tests {
         let mut live = RunUsage::default();
         live.add_turn(5, 5, false, Some(0.5), false);
         app.last_run.insert(ws.root.clone(), crate::usage::RunTally::from_saved(&live));
-        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::TurnUsage { attempt: Some(saved_attempt) }));
+        app.conversation_jobs.bookkeeping.push((ws.root.clone(), RunEvent::TurnUsage { attempt: Some(saved_attempt), stopped_retry: false }));
         app.conversation_jobs.bookkeeping.push((
             ws.root.clone(),
             RunEvent::Agent(AgentEvent::TurnDone {
@@ -3987,7 +4034,7 @@ mod tests {
         let mut live = RunUsage::default();
         live.add_turn(5, 5, false, Some(0.5), false);
         app.last_run.insert(b.root.clone(), crate::usage::RunTally::from_saved(&live));
-        app.conversation_jobs.bookkeeping.push((b.root.clone(), RunEvent::TurnUsage { attempt: Some(saved_attempt) }));
+        app.conversation_jobs.bookkeeping.push((b.root.clone(), RunEvent::TurnUsage { attempt: Some(saved_attempt), stopped_retry: false }));
         fake.finish(&a.root);
         app.workspace = Some(a.clone());
 

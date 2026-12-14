@@ -642,6 +642,9 @@ pub struct CraftApp {
     /// The latest saved build attempt a run reported, kept so a late TurnDone carries the
     /// attempt from when the run saved it, not when the UI received the event.
     usage_attempt: std::collections::HashMap<PathBuf, u64>,
+    /// Projects whose next TurnDone ends a retry stopped before it did any work (#2959), as the
+    /// TurnUsage before it said: the run's line counts it apart from its turns.
+    stopped_retry: std::collections::HashSet<PathBuf>,
     /// The project shown on the Project screen.
     pub workspace: Option<craft_anything_engine::workspace::Workspace>,
     /// Conversation reads and answer writes never wait for the filesystem while drawing.
@@ -849,6 +852,7 @@ impl CraftApp {
             session_usage: Default::default(),
             last_run: Default::default(),
             usage_attempt: Default::default(),
+            stopped_retry: Default::default(),
             workspace: None,
             conversation_jobs: Default::default(),
             projects_read: 0,

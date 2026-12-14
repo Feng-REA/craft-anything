@@ -594,8 +594,8 @@ mod tests {
         a.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "Looking at ".into() }));
         std::thread::sleep(Duration::from_millis(20));
         a.record(&RunEvent::UsageSaved { attempt: Some(7) });
-        a.record(&RunEvent::TurnUsage { attempt: Some(7) });
-        a.record(&RunEvent::TurnUsage { attempt: None });
+        a.record(&RunEvent::TurnUsage { attempt: Some(7), stopped_retry: false });
+        a.record(&RunEvent::TurnUsage { attempt: None, stopped_retry: false });
         assert_eq!(a.len(), 0, "no line is added");
         assert!(a.quiet_for() >= Duration::from_millis(10), "the quiet clock isn't touched");
         a.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "it.\n".into() }));
