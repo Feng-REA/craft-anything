@@ -2929,14 +2929,20 @@ Gaps found while using the app for real projects.
       starts (#2185, `rebuild::preamble`): the person's reference docs (`reference_docs` in
       craft.json, version 11, set with `project_reference_docs_set`; an agent's call is refused),
       the last handoff's next step or, when it named none, the first plan step not done, the
-      plan's progress and where files may change. A builder's `core_handoff_write` needs `next`
-      (a typed field, not a line in the text); one without it is refused with what is missing
+      plan's progress and where files may change. A run after an earlier one always gets it,
+      saying so when there's no handoff or plan yet. Every builder run's first prompt, a new
+      project's first included, ends with the instruction to call `core_handoff_write` with
+      `next` (a typed field, not a line in the text); a builder's handoff without it is kept,
+      flagged (`next_missing`), the builder is told, and the next run's preamble says so
       - claimed: ilijachrchev, branch feature/2185-loop-preamble
 - [ ] Edit a project's reference docs in the app (the project's settings), not only with
       `project_reference_docs_set` from the CLI or MCP (#2185)
 - [ ] Show the reference docs and the next step a run started from in the activity log (#2185)
 - [ ] The preamble also says what the last run changed: files touched, whether the build and
       the check passed, or "no source changes" (#2185)
+- [ ] A lean local builder (`LOCAL_BUILDER_CORE`) isn't offered `core_handoff_write`, but every
+      run's first prompt tells it to call it: offer it the tool or leave the line out for a lean
+      builder, which the run can't tell before the first turn today (#2185)
 - [ ] When a run ends without a handoff that has a next step, the app writes one naming the
       first plan step not done, so the next run's handoff is never missing (#2185; today the
       preamble falls back to that step without writing it)
