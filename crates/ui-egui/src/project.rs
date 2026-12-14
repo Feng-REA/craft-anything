@@ -1326,12 +1326,19 @@ pub(crate) fn command_limit_note(builder: &craft_anything_ai::BackendConfig) -> 
     if grants::shell_limit(builder).by_us() {
         return None;
     }
-    let words = if grants::has_tool_server(builder) {
-        "Craft Anything doesn't set the time limit of {builder}'s own commands, so this limit reaches only the ones it runs through Craft Anything. A command that runs long is named in the build's feed."
+    // Each text stays a literal in its own `trf` call, so the translation check finds it.
+    let name = [("builder", builder.name.as_str())];
+    Some(if grants::has_tool_server(builder) {
+        trf(
+            "Craft Anything doesn't set the time limit of {builder}'s own commands, so this limit reaches only the ones it runs through Craft Anything. A command that runs long is named in the build's feed.",
+            &name,
+        )
     } else {
-        "Craft Anything doesn't run {builder}'s commands or set their time limit, so this limit doesn't reach them. A command that runs long is named in the build's feed."
-    };
-    Some(trf(words, &[("builder", &builder.name)]))
+        trf(
+            "Craft Anything doesn't run {builder}'s commands or set their time limit, so this limit doesn't reach them. A command that runs long is named in the build's feed.",
+            &name,
+        )
+    })
 }
 
 /// A plain note under a limit.
