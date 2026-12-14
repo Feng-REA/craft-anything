@@ -2235,7 +2235,7 @@ fn user_message(ui: &mut Ui, user: &UserItem, t: &Tokens) {
     let Some(edit) = user.edit() else { return };
     let said = match edit.delivery {
         craft_anything_engine::feed::EditDelivery::Replaced => tr("Edited before the builder read it"),
-        craft_anything_engine::feed::EditDelivery::FollowUp => tr("Corrected after the builder read it: it was told what changed"),
+        craft_anything_engine::feed::EditDelivery::FollowUp => tr("Corrected after the builder read it: it's told what changed"),
     };
     ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
         ui.label(RichText::new(said).color(t.text_dim).size(theme::SMALL));
@@ -2248,14 +2248,14 @@ fn user_message(ui: &mut Ui, user: &UserItem, t: &Tokens) {
     });
 }
 
-/// "Edit" under one of the person's messages, right-aligned like the message. True when clicked.
+/// What the Edit button under a message is called (it has an icon, not words).
+const EDIT_MESSAGE: &str = "Edit: fix a typo or a word in what you sent. The builder gets the corrected version.";
+
+/// The Edit button under one of the person's messages, right-aligned like the message: a real
+/// button, so the keyboard reaches it and shows where it is. True when pressed.
 fn edit_link(ui: &mut Ui) -> bool {
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        widgets::link_sized(ui, "Edit", theme::SMALL)
-            .on_hover_text(tr("Fix a typo or a word in what you sent. The builder gets the corrected version."))
-            .clicked()
-    })
-    .inner
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| icons::button(ui, "pencil", theme::ControlSize::Small, false, EDIT_MESSAGE).clicked())
+        .inner
 }
 
 fn work(ui: &mut Ui, tools: &[(String, Option<bool>)], notes: &[String], advanced: bool, t: &Tokens) {
@@ -2571,11 +2571,7 @@ fn waiting_notes(app: &mut CraftApp, ui: &mut Ui, waiting: &[Note], t: &Tokens) 
                     take_back = Some(note.id);
                 }
                 // Corrected where it waits, so it keeps its place; once read, a follow-up.
-                if correcting != Some(note.id)
-                    && widgets::link_sized(ui, "Edit", theme::SMALL)
-                        .on_hover_text(tr("Fix a typo or a word in what you sent. The builder gets the corrected version."))
-                        .clicked()
-                {
+                if correcting != Some(note.id) && icons::button(ui, "pencil", theme::ControlSize::Small, false, EDIT_MESSAGE).clicked() {
                     edit = Some(note);
                 }
                 // Said once, under the last note.
@@ -2693,7 +2689,9 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
     };
     ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
         // Edit moves the keyboard to the words being corrected (the box's own id, as it makes it).
-        if let Some(c) = app.correcting.as_mut().filter(|c| c.focus) {
+        // Not on the frame Enter pressed Edit: the box would read that Enter as Send.
+        let enter = ui.input(|i| i.key_down(egui::Key::Enter) || i.key_pressed(egui::Key::Enter));
+        if let Some(c) = app.correcting.as_mut().filter(|c| c.focus && !enter) {
             c.focus = false;
             let id = ui.make_persistent_id(("prompt-box", "Ask for a change"));
             ui.memory_mut(|m| m.request_focus(id));
@@ -2965,6 +2963,13 @@ impl CraftApp {
         // The box gets back what was typed before the correction started.
         self.state.project_input = c.kept_input;
         self.state.project_attachments = c.kept_attachments;
+        // Sent as it was: nothing to correct.
+        if shown == c.original {
+            if let Some(id) = c.id {
+                self.drafts.insert(id, draft);
+            }
+            return;
+        }
         match self.open_run() {
             Some(run) if run.is_running() => match run.correct(c.id, Some(&c.original), message, shown, files) {
                 Ok(rebuild::Corrected::Replaced { id } | rebuild::Corrected::FollowUp { id }) => {

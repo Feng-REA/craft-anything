@@ -3464,12 +3464,14 @@ fn a_waiting_note_is_edited_from_the_keyboard_and_keeps_its_original() {
     h.run_steps(3);
     h.state_mut().state.project_input = "a draft".into();
     // A screen reader and the keyboard find it by its name; pressing it is the click.
-    let edit = h.get_all_by_label("Edit").last().unwrap();
+    let edit = h.get_all_by_label("Edit: fix a typo or a word in what you sent. The builder gets the corrected version.").last().unwrap();
     edit.focus();
     h.run_steps(1);
+    // Enter presses Edit, and the box it moves to must not take that Enter as Send.
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
     assert_eq!(h.state().state.project_input, "Make them bleu");
+    assert!(h.state().correcting.is_some(), "still correcting: the Enter that pressed Edit sent nothing");
     assert!(h.get_by_label("Ask for a change").is_focused(), "the keyboard is in the box, on the words to fix");
     h.get_by_label("Correcting a message you sent. Send it to fix it.");
     h.state_mut().state.project_input = "Make them blue".into();
