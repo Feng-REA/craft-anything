@@ -199,7 +199,9 @@ and releasing a shared ephemeral port.
 **A click aimed where a control was.** A UI test cleared a message by changing the app's state and
 clicked Test at once; the message's going had moved the form, so the click landed where the button
 had been and nothing ran, which looked like a worker too slow for `wait`. After changing state
-that moves the layout, run a frame or two before clicking.
+that moves the layout, run a frame or two before clicking. A background job moves it too (a project's
+facts arriving moved "Open in the workbench" 122 px), and on a busy machine it can finish after any
+fixed number of frames: wait for the jobs to finish (`settle` in the smoke tests), not for frames.
 
 **Fixtures that leak into each other.** A "nothing here" path sat beside a fake game folder in the
 same temp directory, and game detection walked up and found the game. Give each case its own
@@ -357,6 +359,13 @@ browser outlived the CLI (the job isn't killed when closed) and held the shell's
 the command hung and old browsers piled up. Start programs that hand off with `.hands_off()`, and
 after a live run check that the command returned and nothing it started is still running.
 
+**A started program held our caller's pipe whatever its stdio was.** On Windows, std starts every
+child with handle inheritance on and no handle list, so the child inherits every inheritable
+handle we hold, including the output pipes our caller gave us, even when its own stdio is null or a
+log file; `project_play` left a game running and the CLI's command didn't return until it closed
+(#207). The CLI and the desktop app clear the inherit flag on their standard handles at start
+(`win_handles`); std still gives a child meant to share our output its own copy.
+
 **A live browser test that died on a line about crashpad.** On Ubuntu with
 `kernel.apparmor_restrict_unprivileged_userns=1`, a Chromium that has no AppArmor profile (Playwright's
 copy, Chrome for Testing) can't build its sandbox and exits at once; the only stderr line we kept was a
@@ -455,6 +464,12 @@ with $35 left of its daily limit was refused with 402 before the model ran (#121
 bills or reserves by a request's limits, find out what it assumes when one is missing; when it says
 what it can afford, ask again within that.
 
+**Our own words in an error are read as the service's.** A `ToolError` from `http::status_error`
+reads "<label> answered <status>: <what the service said>", so reading the most a service takes
+from it as "the largest number below what we sent" read the status, 400, as that most when the
+service named none (R5.3). Read a number from the service's own words, after the prefix, and only
+a standalone one: digits in a model's name ("gpt-4o-2024-08-06") or a size ("32k") aren't one.
+
 **A router that picks the provider for you.** OpenRouter sends each request to one of several
 upstream providers, and a provider without tool calling answered 400 "Provider returned error"
 (#369), which said nothing the person could act on. For a service that routes, say in the request
@@ -513,6 +528,15 @@ for `metal3.2`, the compiler stopped at 3.1, every shader failed and the window 
 upstream #10687). Our `[patch]` of wgpu-hal probes the compiler (`vendor/wgpu-hal/CRAFT_ANYTHING.md`).
 The advice on a lost device named `CRAFT_ANYTHING_RENDERER`, which only Windows reads: check that
 advice names only settings the platform actually reads. Not run on the reporter's Mac.
+
+**Indirect-call validation compute shaders failing on older Intel Macs.** `egui-wgpu` uses
+`wgpu::InstanceFlags::from_build_config()`, which turns on `VALIDATION_INDIRECT_CALL` even in
+release builds. `wgpu-core` then compiles internal indirect-validation compute pipelines at device
+creation; on older Intel Macs the Metal compiler aborts with `Compiler encountered an internal
+error` and loses the device before the window opens (#2752). Turn off wgpu features the app never
+uses rather than paying for them at device creation (`egui-wgpu` only draws indexed triangles), and
+apply `.with_env()` afterwards so `WGPU_VALIDATION_INDIRECT_CALL=1` still opts back in. Not run on
+the reporter's Mac.
 
 **A Mac app that couldn't find Claude Code, and offered a GitHub key instead.** An app opened from
 the Dock gets the system's short `PATH`, not the shell's, so `claude` in `~/.local/bin` wasn't
@@ -1275,6 +1299,14 @@ spaces, a link swapped before a `cd`, ordinary separator deletes, a shell name a
 unexpanded `$VAR`/`%VAR%` target, a `CDPATH` assignment, an attached `&`, a grouped command, a
 relative delete after each mover, and each spelling of `cd` and of the delete command.
 
+**A lexical check on an untrusted path.** The asset tools checked a builder's `save_as` (and a
+picture to read) only with `resolve` and `inside`, which compare text: a link inside app/ led out
+of it, `Reference/x.png` reached the project's `reference/` on macOS and Windows, and Windows reads
+`reference./`, `x.png:stream` and `REFERE~1` as other spellings of a name. For a path a builder or
+agent gives, also compare real paths (`real_path`, `really_inside`), compare Craft Anything's own
+names ignoring case, and refuse parts that end in a dot or space, contain `:` or look like a short
+name, on every system.
+
 **A filter written for one kind of text, run on another.** The stand-in's secret scan was written for
 API answers, then also ran on recorded scripts: `this.token=t` became `[dropped]` and the scripts
 broke, and "Basic Membership" lost a word. It also tested whole tokens, so a secret inside a URL or
@@ -1326,8 +1358,32 @@ any session lock is held (`AiHub::ensure_session_id`), and test a restart keeps 
 
 ## Agent tooling
 
+**A tool that loosens what the person allows took any caller's word.** `project_approvals_set`
+refused an agent's loosening, but `project_inbox_answer`, `project_assets_budget` and
+`project_assets_allow` didn't, and a CLI a builder ran honoured `--allow-run`: a builder could
+approve its own publish, spend past its budget or run code without the person. A tool that
+changes what the person allows must check `ctx.caller` and let `Mcp` and `Agent` only tighten
+it; a CLI flag that grants consent must do nothing under `CRAFT_ANYTHING_AGENT`. Test both
+callers and the person.
+
 **Shared CLI efforts reached Claude unchanged.** Keep CLI-only levels available for agents, but
 normalize at the provider boundary; test serialized requests for known and unknown model families.
+
+**A coding agent's own CLI could leave its run's Clean room.** The app gave an agent's tool server
+the run's mode, but `CRAFT_ANYTHING_AGENT` only said "an agent", so the agent could run
+`craft-anything-cli --deep` itself (or `mcp --deep`) and read the original. A mode the person
+chose must travel with everything the agent can start: the variable carries the run's mode, the
+CLI decides it in one place (`cli_run_mode`), and an unknown value takes the strict side. Test
+the flag before and after the tool name, `mcp`, and an older app's value. This holds only for a
+CLI that reads the variable: an agent on another computer may find an older CLI there (releases
+up to 0.5.0 don't read it), and that one still takes `--deep`.
+
+**Two worktrees sharing one `CARGO_TARGET_DIR` gave a false compile error.** Both checkouts build
+the same crates under the same names, so the one that built last leaves its copy, and the other
+sees it as fresh: an import that exists in the source was "unresolved". Give each worktree its own
+target folder, or touch the crate's `lib.rs` after switching. A piped test run can also wait
+forever on Windows when the test leaves a helper process holding the pipe: send the output to a
+file and read that.
 
 **A sender could exceed its MCP receiver's target limit.** Bound the handoff to the receiver's
 accepted count and retain the active target; test the boundary, truncation order and remote mode.
