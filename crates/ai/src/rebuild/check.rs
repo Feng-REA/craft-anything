@@ -166,13 +166,45 @@ pub(super) fn own_tests_check(
     };
     let says_none = |text: &str| tool.no_tests.iter().find(|n| text.contains(n.as_str())).cloned();
     if let Some(name) = &tool.test_script {
-        // shortcut: `workspaces=true` in .npmrc can give a root with no script tests; they aren't
-        // run, and the note says so. Read .npmrc if that turns up.
-        let script = craft_anything_engine::outputs::npm_script(app, name).unwrap_or_default();
-        if script.is_empty() || tool.no_tests.iter().any(|n| n == script.trim()) {
-            // No script is no suite only when there are no test files either: files with no runner
-            // configured are tests that nothing runs, which is unverified.
-            if has_test_evidence(app) {
+        // A broken manifest cannot prove the absence of a test suite. Read it once, bounded,
+        // without allowing a special file to block the check.
+        let manifest = craft_anything_platform::fs::read_file_capped(&app.join("package.json"), 1 << 20)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let Some(manifest) = manifest.filter(serde_json::Value::is_object) else {
+            return Ok((OwnTestsOutcome::NoneFound, "Tests not confirmed: package.json could not be read as an object.".into()));
+        };
+        let script = manifest.get("scripts").and_then(|v| v.get(name)).and_then(serde_json::Value::as_str).unwrap_or_default();
+        if script.trim().is_empty() || tool.no_tests.iter().any(|n| n == script.trim()) {
+            // A root without a test script can still run scripts from workspaces. Only inspect
+            // npmrc when this matters, using the same bounded regular-file reader.
+            let npmrc = app.join(".npmrc");
+            let workspace_config = match std::fs::symlink_metadata(&npmrc) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Ok(_) => {
+                    let text = craft_anything_platform::fs::read_file_capped(&npmrc, 1 << 20).ok().and_then(|bytes| String::from_utf8(bytes).ok());
+                    let Some(text) = text else {
+                        return Ok((OwnTestsOutcome::NoneFound, "Tests not confirmed: .npmrc could not be read.".into()));
+                    };
+                    text.lines().any(|line| {
+                        let line = line.trim();
+                        !line.starts_with('#')
+                            && !line.starts_with(';')
+                            && line.split_once('=').is_some_and(|(key, value)| {
+                                key.trim().eq_ignore_ascii_case("workspaces") && !matches!(value.trim().to_ascii_lowercase().as_str(), "false" | "0")
+                            })
+                    })
+                }
+                Err(_) => return Ok((OwnTestsOutcome::NoneFound, "Tests not confirmed: .npmrc could not be read.".into())),
+            };
+            if manifest.get("workspaces").is_some() || workspace_config {
+                return Ok((
+                    OwnTestsOutcome::NoneFound,
+                    "Tests not confirmed: workspace configuration may declare test scripts outside the root package.".into(),
+                ));
+            }
+            // A scan cut short or a test file with no runner cannot prove there is no suite.
+            if scan_for_test_files(app, TEST_SCAN_DEPTH, TEST_SCAN_ENTRIES) {
                 return Ok((OwnTestsOutcome::NoneFound, format!("No tests ran: package.json has no `{name}` script to run, but the project has test files.")));
             }
             return Ok((OwnTestsOutcome::NotApplicable, format!("No tests ran: package.json has no `{name}` script to run.")));
@@ -194,6 +226,9 @@ pub(super) fn own_tests_check(
             None if tool.tests_executed(&out) == Some(0) => {
                 Ok((OwnTestsOutcome::NoneFound, format!("No tests ran: `{}` exited 0 but executed no tests.", tool.test.join(" "))))
             }
+            None if tool.name == "Node.js" && node_reported_zero_tests(&out) => {
+                Ok((OwnTestsOutcome::NoneFound, format!("No tests ran: `{}` reported zero tests.", tool.test.join(" "))))
+            }
             None => Ok((OwnTestsOutcome::Passed, format!("`{}` passed.", tool.test.join(" ")))),
         },
         Ok((false, out)) => match says_none(&out).filter(|_| tool.test_script.is_none()) {
@@ -202,6 +237,23 @@ pub(super) fn own_tests_check(
         },
         Err(e) => step_error("tests", e).map(|(_, note)| (OwnTestsOutcome::Failed, note)),
     }
+}
+
+/// Recognize explicit zero totals from common Node test output. Unknown formats retain their
+/// existing exit-status behavior; they do not establish how many tests ran.
+fn node_reported_zero_tests(output: &str) -> bool {
+    let mut totals = Vec::new();
+    for line in output.lines().map(str::trim) {
+        if let Some(count) = line.strip_prefix("# tests ").and_then(|s| s.trim().parse::<u64>().ok()) {
+            totals.push(count);
+        } else if let Some(tail) = line.strip_prefix("Tests:") {
+            let words: Vec<_> = tail.split_whitespace().collect();
+            if let Some(count) = words.windows(2).find_map(|w| (w[1] == "total").then(|| w[0].trim_end_matches(',').parse::<u64>().ok()).flatten()) {
+                totals.push(count);
+            }
+        }
+    }
+    !totals.is_empty() && totals.iter().all(|&count| count == 0)
 }
 
 /// Whether a Cargo manifest in `app` declares a target with `harness = false`. The look is bounded
@@ -611,7 +663,11 @@ func TestAnswer(t *testing.T) {
         // A runner that exits 0 without running a test didn't pass.
         let (outcome, note) = tests(&stand_in("echo 'no tests here'; exit 0", &["no tests here"])).unwrap();
         assert!(outcome == OwnTestsOutcome::NoneFound && note.starts_with("No tests ran"), "exit 0 with no tests is not a pass: {note}");
-        assert_eq!(tests(&stand_in("echo 'adds: ok'; exit 0", &["no tests here"])).unwrap().0, OwnTestsOutcome::Passed, "other output still passes");
+        assert_eq!(
+            tests(&stand_in("echo 'adds: ok'; exit 0", &["no tests here"])).unwrap().0,
+            OwnTestsOutcome::Passed,
+            "unrecognized output keeps the existing exit-status behavior"
+        );
         // The toolchain's own count of executed tests, summed over the whole run (cargo, go).
         let cargo = || craft_anything_engine::toolchains::catalogue().iter().find(|t| t.name == "Rust").expect("the table has Rust").clone();
         let go = || craft_anything_engine::toolchains::catalogue().iter().find(|t| t.name == "Go").expect("the table has Go").clone();
@@ -749,6 +805,45 @@ func TestAnswer(t *testing.T) {
         let err = own_tests_check(d.path(), Some(&node), &stop, &[]).unwrap_err();
         assert_eq!(err.code, ErrorCode::EngineMissing, "it's started and fails as missing tool: {err:?}");
         assert!(err.message.starts_with("Couldn't run the tests"), "it's started: {err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_reports_zero_tests_without_changing_unrecognized_output() {
+        let (d, stop) = (tempfile::tempdir().unwrap(), CheckStop::default());
+        std::fs::write(d.path().join("package.json"), r#"{"scripts":{"test":"runner"}}"#).unwrap();
+        let table = stacks::toolchain_in(d.path()).expect("Node.js");
+        let run = |output: &str| {
+            let command = ["sh", "-c", "printf '%s\\n' \"$1\"", "sh", output].map(String::from).to_vec();
+            let node = stacks::Toolchain { test: command, windows_program: None, ..table.clone() };
+            own_tests_check(d.path(), Some(&node), &stop, &[]).unwrap().0
+        };
+        assert_eq!(run("Tests: 0 total"), OwnTestsOutcome::NoneFound);
+        assert_eq!(run("# tests 0"), OwnTestsOutcome::NoneFound);
+        assert_eq!(run("Tests: 1 passed, 1 total"), OwnTestsOutcome::Passed);
+        assert_eq!(run("# tests 1"), OwnTestsOutcome::Passed);
+        assert_eq!(run("# tests 0\n# tests 1"), OwnTestsOutcome::Passed);
+        assert_eq!(run("custom runner succeeded"), OwnTestsOutcome::Passed);
+    }
+
+    #[test]
+    fn unreadable_node_manifest_and_workspace_tests_are_not_declared_absent() {
+        let (d, stop) = (tempfile::tempdir().unwrap(), CheckStop::default());
+        std::fs::write(d.path().join("package.json"), "{").unwrap();
+        let table = stacks::toolchain_in(d.path()).expect("Node.js");
+        let node = stacks::Toolchain { test: vec!["no-such-program-here".into()], windows_program: None, ..table.clone() };
+        assert_eq!(own_tests_check(d.path(), Some(&node), &stop, &[]).unwrap().0, OwnTestsOutcome::NoneFound);
+        std::fs::write(d.path().join("package.json"), r#"{"name":"root","workspaces":["packages/*"]}"#).unwrap();
+        assert_eq!(own_tests_check(d.path(), Some(&node), &stop, &[]).unwrap().0, OwnTestsOutcome::NoneFound);
+        std::fs::write(d.path().join("package.json"), r#"{"name":"root"}"#).unwrap();
+        std::fs::write(d.path().join(".npmrc"), "workspaces=true\n").unwrap();
+        assert_eq!(own_tests_check(d.path(), Some(&node), &stop, &[]).unwrap().0, OwnTestsOutcome::NoneFound);
+        std::fs::write(d.path().join(".npmrc"), "workspaces=false\n").unwrap();
+        assert_eq!(own_tests_check(d.path(), Some(&node), &stop, &[]).unwrap().0, OwnTestsOutcome::NotApplicable);
+        std::fs::write(d.path().join(".npmrc"), vec![b'x'; (1 << 20) + 1]).unwrap();
+        assert_eq!(own_tests_check(d.path(), Some(&node), &stop, &[]).unwrap().0, OwnTestsOutcome::NoneFound);
+        std::fs::write(d.path().join("package.json"), r#"{"scripts":{"test":"real-runner"}}"#).unwrap();
+        assert_eq!(own_tests_check(d.path(), Some(&node), &stop, &[]).unwrap_err().code, ErrorCode::EngineMissing);
     }
 
     /// A person's own Unity project is opened in batch mode, not built through our execute

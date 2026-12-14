@@ -174,7 +174,7 @@ impl Workspace {
     /// Equal digests mean the same round would judge the same build against the same things.
     pub fn check_fingerprint(&self, cache: &mut AppFingerprintCache, extra: &[&str], stop: &CancelToken) -> Result<String, ToolError> {
         let mut hash = Sha256::new();
-        hash.update(b"craft-check-inputs-v1\0");
+        hash.update(b"craft-check-inputs-v2\0");
         hash.update(cache.scan(self, stop)?.as_bytes());
         for dir in [self.reference_dir(), self.capture_dir()] {
             hash.update(b"\0dir\0");
@@ -480,6 +480,25 @@ fn executable_mode(_metadata: &std::fs::Metadata) -> u32 {
 mod tests {
     use super::*;
     use crate::workspace::{ExistingFiles, TargetRef};
+
+    #[test]
+    fn old_check_rule_keys_do_not_reuse_a_saved_verdict() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Example", "Build an app", TargetRef::None).unwrap();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        let stop = CancelToken::default();
+        let mut cache = AppFingerprintCache::default();
+        let mut old = Sha256::new();
+        old.update(b"craft-check-inputs-v1\0");
+        old.update(cache.scan(&ws, &stop).unwrap().as_bytes());
+        for dir in [ws.reference_dir(), ws.capture_dir()] {
+            old.update(b"\0dir\0");
+            stamp_tree(&dir, &dir, &mut old, &mut 0, 0, &stop).unwrap();
+        }
+        let current = ws.check_fingerprint(&mut cache, &[], &stop).unwrap();
+        assert_ne!(current, hex::encode(old.finalize()));
+        assert_eq!(current, ws.check_fingerprint(&mut cache, &[], &stop).unwrap());
+    }
 
     fn fingerprint(ws: &Workspace) -> String {
         ws.app_fingerprint(&CancelToken::default()).unwrap()
