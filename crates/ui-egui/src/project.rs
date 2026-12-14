@@ -2048,6 +2048,8 @@ type SizeMark = (std::mem::Discriminant<FeedItem>, usize, usize);
 // shortcut: lengths, not the words; another item of the same kind and length keeps the old height until it's in view.
 fn size_mark(item: &FeedItem) -> Option<SizeMark> {
     let (a, b) = match item {
+        // A corrected message folds its original open and shut: measured each time it's drawn.
+        FeedItem::User(u) if u.edit().is_some() => return None,
         FeedItem::User(u) => (u.text().len(), 0),
         FeedItem::Step { text, .. } | FeedItem::Agent { text, streaming: false } => (text.len(), 0),
         FeedItem::Work { tools, notes } => (tools.len() + notes.len(), tools.iter().filter(|(_, d)| *d == Some(false)).count()),
@@ -2120,10 +2122,13 @@ fn draw_items(
     }
     heights.heights.resize(items.len(), None);
     let whole = needs_whole_feed(ui);
+    // The person's last message can be corrected (#2944); it has an Edit link the others don't.
+    let editable = editable_message(app, items);
+    let mut edit = None;
     for (i, item) in items.iter().enumerate() {
         questions_up_to(app, ui, i);
-        // The last item may still be growing.
-        let mark = size_mark(item).filter(|_| i + 1 < items.len());
+        // The last item may still be growing, and the editable one has a link the others lack.
+        let mark = size_mark(item).filter(|_| i + 1 < items.len() && editable != Some(i));
         if let Some((_, h)) = heights.heights[i].filter(|(m, _)| !whole && mark == Some(*m)) {
             let size = Vec2::new(width, h);
             if !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) {
@@ -2134,7 +2139,12 @@ fn draw_items(
             }
         }
         let drawn = ui.push_id(i, |ui| match item {
-            FeedItem::User(text) => chat::user_bubble(ui, text.text(), false),
+            FeedItem::User(user) => {
+                user_message(ui, user, &t);
+                if editable == Some(i) && edit_link(ui) {
+                    edit = Some((user.text().to_string(), user.pictures().to_vec()));
+                }
+            }
             FeedItem::Step { text, .. } => chat::activity_row(ui, RichText::new(text).color(t.text_dim).size(theme::SMALL)),
             FeedItem::Paused => chat::activity_row(ui, RichText::new(tr("Paused.")).color(t.text_dim).size(theme::SMALL)),
             FeedItem::Agent { text, streaming } => {
@@ -2204,6 +2214,48 @@ fn draw_items(
     }
     app.feed_heights = heights;
     questions_up_to(app, ui, usize::MAX);
+    if let Some((original, pictures)) = edit {
+        app.edit_message(None, original, pictures);
+    }
+}
+
+/// Which feed item is the person's last message, when it can be corrected: not while a question
+/// is being asked, nor while the project waits its turn or is being corrected already.
+fn editable_message(app: &CraftApp, items: &[FeedItem]) -> Option<usize> {
+    if app.state.just_ask || app.correcting.is_some() || app.queue_position().is_some() {
+        return None;
+    }
+    items.iter().rposition(|item| matches!(item, FeedItem::User(_)))
+}
+
+/// A message the person sent: its bubble, and for one they corrected, a line saying so with the
+/// original folded under it (#2944), never dropped.
+fn user_message(ui: &mut Ui, user: &UserItem, t: &Tokens) {
+    chat::user_bubble(ui, user.text(), false);
+    let Some(edit) = user.edit() else { return };
+    let said = match edit.delivery {
+        craft_anything_engine::feed::EditDelivery::Replaced => tr("Edited before the builder read it"),
+        craft_anything_engine::feed::EditDelivery::FollowUp => tr("Corrected after the builder read it: it's told what changed"),
+    };
+    ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+        ui.label(RichText::new(said).color(t.text_dim).size(theme::SMALL));
+        egui::CollapsingHeader::new(RichText::new(tr("Original")).color(t.text_dim).size(theme::SMALL))
+            .default_open(false)
+            .icon(widgets::disclosure_icon)
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(&edit.original).color(t.text_dim)).wrap());
+            });
+    });
+}
+
+/// What the Edit button under a message is called (it has an icon, not words).
+const EDIT_MESSAGE: &str = "Edit: fix a typo or a word in what you sent. The builder gets the corrected version.";
+
+/// The Edit button under one of the person's messages, right-aligned like the message: a real
+/// button, so the keyboard reaches it and shows where it is. True when pressed.
+fn edit_link(ui: &mut Ui) -> bool {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| icons::button(ui, "pencil", theme::ControlSize::Small, false, EDIT_MESSAGE).clicked())
+        .inner
 }
 
 fn work(ui: &mut Ui, tools: &[(String, Option<bool>)], notes: &[String], advanced: bool, t: &Tokens) {
@@ -2505,12 +2557,22 @@ fn check_card(app: &mut CraftApp, ui: &mut Ui, ctx: &egui::Context, ws: &Workspa
 /// Notes waiting for the builder's next step: each can be taken back, or all sent now.
 fn waiting_notes(app: &mut CraftApp, ui: &mut Ui, waiting: &[Note], t: &Tokens) {
     let mut take_back = None;
+    let mut edit = None;
+    let correcting = app.correcting.as_ref().and_then(|c| c.id);
     for (i, note) in waiting.iter().enumerate() {
         ui.push_id(("waiting-note", note.id), |ui| {
-            chat::user_bubble(ui, &note.shown, false);
+            let user = match &note.edit {
+                Some(e) => UserItem::edited(note.shown.clone(), note.pictures.clone(), e.clone()),
+                None => UserItem::new(note.shown.clone(), note.pictures.clone()),
+            };
+            user_message(ui, &user, t);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icons::button(ui, "x", theme::ControlSize::Small, false, "Take back: puts it in the box again").clicked() {
                     take_back = Some(note.id);
+                }
+                // Corrected where it waits, so it keeps its place; once read, a follow-up.
+                if correcting != Some(note.id) && icons::button(ui, "pencil", theme::ControlSize::Small, false, EDIT_MESSAGE).clicked() {
+                    edit = Some(note);
                 }
                 // Said once, under the last note.
                 if i + 1 == waiting.len() {
@@ -2533,6 +2595,9 @@ fn waiting_notes(app: &mut CraftApp, ui: &mut Ui, waiting: &[Note], t: &Tokens) 
     }
     if let Some(id) = take_back {
         app.unsend(id);
+    }
+    if let Some(note) = edit {
+        app.edit_message(Some(note.id), note.shown.clone(), note.pictures.clone());
     }
 }
 
@@ -2593,8 +2658,25 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
     if !running && let Some(root) = &open_root {
         app.pausing.remove(root);
     }
-    let pausing = running && open_root.is_some_and(|r| app.pausing.contains(&r));
-    let hint = if app.state.just_ask {
+    let pausing = running && open_root.as_ref().is_some_and(|r| app.pausing.contains(r));
+    // A correction belongs to the project it was started on.
+    if app.correcting.as_ref().is_some_and(|c| Some(&c.root) != open_root.as_ref()) {
+        app.correcting = None;
+    }
+    let correcting = app.correcting.is_some();
+    if correcting {
+        ui.horizontal_wrapped(|ui| {
+            icons::show(ui, "pencil", theme::icon::MD, t.accent_ink);
+            ui.label(RichText::new(tr("Correcting a message you sent. Send it to fix it.")).color(t.text_dim).size(theme::SMALL));
+            if widgets::link_sized(ui, "Cancel", theme::SMALL).on_hover_text(tr("Keep the message as it was sent.")).clicked() {
+                app.cancel_edit();
+            }
+        });
+        ui.add_space(theme::space::XS);
+    }
+    let hint = if correcting {
+        tr("Write the corrected message.")
+    } else if app.state.just_ask {
         cannot_answer(app).unwrap_or_else(|| tr("Ask about the build, e.g. \"where are the latest files?\" Nothing changes and no build starts."))
     } else if running {
         tr("Add more info. The builder reads it at its next step.")
@@ -2606,6 +2688,14 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
             .unwrap_or("Ask for a change, e.g. \"make the header blue\" or \"add a contact form\""))
     };
     ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
+        // Edit moves the keyboard to the words being corrected (the box's own id, as it makes it).
+        // Not on the frame Enter pressed Edit: the box would read that Enter as Send.
+        let enter = ui.input(|i| i.key_down(egui::Key::Enter) || i.key_pressed(egui::Key::Enter));
+        if let Some(c) = app.correcting.as_mut().filter(|c| c.focus && !enter) {
+            c.focus = false;
+            let id = ui.make_persistent_id(("prompt-box", "Ask for a change"));
+            ui.memory_mut(|m| m.request_focus(id));
+        }
         let previews = app.previews(ui.ctx(), &app.state.project_attachments.clone());
         let history = || {
             let asked = app.workspace.as_ref().and_then(|w| app.asked.get(&w.root)).map_or(&[][..], Vec::as_slice);
@@ -2630,7 +2720,7 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
                 stop_button: running.then_some("Pause"),
                 stopping: pausing,
                 send: true,
-                recall: last_waiting.is_some(),
+                recall: last_waiting.is_some() && !correcting,
                 history: Some(&history),
                 font_size: theme::BODY,
             },
@@ -2817,7 +2907,92 @@ pub struct Draft {
     pub attachments: Vec<PathBuf>,
 }
 
+/// A message the person is correcting after sending it (#2944): it's in the prompt box, and
+/// sending it corrects the message instead of adding a new one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Correcting {
+    pub root: PathBuf,
+    /// The waiting note it is, while the builder hasn't read it; `None` for a message in the feed.
+    pub id: Option<u64>,
+    /// What the message said, as it was shown.
+    pub original: String,
+    /// What was in the prompt box before, put back once the correction is sent or cancelled.
+    pub kept_input: String,
+    pub kept_attachments: Vec<PathBuf>,
+    /// The prompt box takes keyboard focus on the next frame, so the words can be fixed at once.
+    pub focus: bool,
+}
+
+/// A message's words without the "(1 picture attached)" line its shown text ends with.
+fn typed_words(shown: &str, pictures: &[PathBuf]) -> String {
+    let line = prompt_box::attached_line(pictures);
+    let words = if line.is_empty() { shown } else { shown.strip_suffix(&line).map_or(shown, |w| w.strip_suffix('\n').unwrap_or(w)) };
+    words.to_string()
+}
+
 impl CraftApp {
+    /// Correct a message already sent (#2944): a note still waiting for the builder (`id`), or the
+    /// person's last message in the feed. Its words go in the prompt box to be fixed; what was
+    /// typed there is kept aside and comes back afterwards. Sending corrects it: a note the
+    /// builder hasn't read is replaced, otherwise a short follow-up says what changed
+    /// (`RebuildRun::correct`, the call `rebuild_note_edit` makes).
+    pub fn edit_message(&mut self, id: Option<u64>, original: String, pictures: Vec<PathBuf>) {
+        let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else { return };
+        self.cancel_edit();
+        let (text, attachments) = match id.and_then(|id| self.drafts.get(&id)) {
+            Some(d) => (d.text.clone(), d.attachments.clone()),
+            None => (typed_words(&original, &pictures), Vec::new()),
+        };
+        let kept_input = std::mem::replace(&mut self.state.project_input, text);
+        let kept_attachments = std::mem::replace(&mut self.state.project_attachments, attachments);
+        self.state.just_ask = false;
+        self.correcting = Some(Correcting { root, id, original, kept_input, kept_attachments, focus: true });
+    }
+
+    /// Stop correcting: the box gets back what was typed before.
+    pub fn cancel_edit(&mut self) {
+        let Some(c) = self.correcting.take() else { return };
+        self.state.project_input = c.kept_input;
+        self.state.project_attachments = c.kept_attachments;
+    }
+
+    /// Send a correction (from [`Self::deliver`]): to the running build, or as a follow-up that
+    /// starts the next run when none is running.
+    fn deliver_correction(&mut self, ws: &Workspace, c: Correcting, draft: Draft, message: String, shown: String, files: Vec<PathBuf>) {
+        use craft_anything_engine::feed::{Edit, EditDelivery};
+        // The box gets back what was typed before the correction started.
+        self.state.project_input = c.kept_input;
+        self.state.project_attachments = c.kept_attachments;
+        // Sent as it was: nothing to correct.
+        if shown == c.original {
+            if let Some(id) = c.id {
+                self.drafts.insert(id, draft);
+            }
+            return;
+        }
+        match self.open_run() {
+            Some(run) if run.is_running() => match run.correct(c.id, Some(&c.original), message, shown, files) {
+                Ok(rebuild::Corrected::Replaced { id } | rebuild::Corrected::FollowUp { id }) => {
+                    self.drafts.insert(id, draft);
+                }
+                Err(e) => {
+                    self.state.project_input = draft.text;
+                    self.state.project_attachments = draft.attachments;
+                    self.toast(e.message, true);
+                }
+            },
+            _ => {
+                let edit = Edit { original: c.original.clone(), delivery: EditDelivery::FollowUp };
+                self.state.feed.push(FeedItem::User(UserItem::edited(shown.clone(), files.clone(), edit.clone())));
+                let message = rebuild::notes::correction(&c.original, &message);
+                let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
+                let opts = RunOptions { shown_edit: Some(edit), ..self.run_options(Some(backend), Some(message), Some(shown), files) };
+                let ws = Workspace::open(&ws.root).unwrap_or_else(|_| ws.clone());
+                self.start_run_with(ws, opts);
+            }
+        }
+    }
+
     /// Pictures and videos for the next message on the open project (once each). The size check
     /// runs on a worker.
     pub fn attach(&mut self, files: Vec<PathBuf>) {
@@ -2974,6 +3149,13 @@ impl CraftApp {
         };
         let message = craft_anything_engine::workspace::with_attachments(&text, &files, &ws.root);
         let shown = [text.clone(), prompt_box::attached_line(&files)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+        if let Some(c) = self.correcting.take() {
+            if c.root == ws.root {
+                return self.deliver_correction(&ws, c, Draft { root: ws.root.clone(), text, attachments }, message, shown, files);
+            }
+            // A correction for another project isn't this message's.
+            self.correcting = Some(c);
+        }
         match self.open_run() {
             Some(run) if run.is_running() => {
                 // It joins the feed when the builder reads it; until then it can be taken back.
@@ -2990,6 +3172,10 @@ impl CraftApp {
     /// Take back a note the builder hasn't read yet: what was typed (and its pictures) goes back
     /// in the prompt box, before anything typed since.
     pub fn unsend(&mut self, id: u64) {
+        // Taking back the note being corrected ends the correction first.
+        if self.correcting.as_ref().is_some_and(|c| c.id == Some(id)) {
+            self.cancel_edit();
+        }
         let Some(note) = self.open_run().and_then(|r| r.unsend(id)) else { return };
         let (text, attachments) = self.drafts.remove(&id).map_or((note.shown, Vec::new()), |d| (d.text, d.attachments));
         let input = &mut self.state.project_input;
@@ -4143,6 +4329,7 @@ mod tests {
                 shown: "Use this blue".into(),
                 pictures: vec![ws.root.join("blue.png")],
                 added: None,
+                edit: None,
             };
             let id = app.runs.get(&ws.root).unwrap().add_note(left.text.clone(), left.shown.clone(), left.pictures.clone());
             left.added = Some(app.runs.get(&ws.root).unwrap().waiting().into_iter().find(|note| note.id == id).unwrap().added);
@@ -4153,6 +4340,75 @@ mod tests {
             assert_eq!(seen[1].0.as_deref(), Some(left.text.as_str()));
             assert_eq!(seen[1].1, [rebuild::notes::Carried { id, note: left }]);
         }
+    }
+
+    /// #2944: Edit on a waiting note replaces it where it waits, and Edit on the last message of a
+    /// finished build starts a follow-up that says what changed; the box gets back what was typed.
+    #[test]
+    fn editing_a_sent_message_corrects_it_and_keeps_the_original() {
+        use craft_anything_ai::{AiConfig, BackendConfig, BackendEntry, BackendKind};
+        use craft_anything_engine::feed::{Edit, EditDelivery};
+        use craft_anything_platform::sync::Mutex;
+        use std::sync::Arc;
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let engine = Arc::new(craft_anything_engine::Engine::new(craft_anything_engine::testing::session()));
+        let mut app = crate::demo::app(engine);
+        let backend =
+            BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        app.backends = vec![backend.clone()];
+        let mut cfg = AiConfig::default();
+        cfg.upsert(BackendEntry { config: backend, options: Default::default() });
+        app.hub.save_config(&cfg).unwrap();
+        let fake = rebuild::StandIns::new();
+        let mut start = fake.starter();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = seen.clone();
+        app.runs = rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+            requests.lock().unwrap().push((opts.message.clone(), opts.shown.clone(), opts.shown_edit.clone()));
+            start(hub, ws, opts)
+        }));
+        app.open_workspace(ws.clone());
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+
+        // A note waiting for the builder, corrected while it waits.
+        app.deliver(ws.root.clone(), "Make it bleu".into(), Vec::new(), Ok(Vec::new()));
+        let id = app.runs.get(&ws.root).unwrap().waiting()[0].id;
+        app.state.project_input = "half a thought".into();
+        app.edit_message(Some(id), "Make it bleu".into(), Vec::new());
+        assert_eq!(app.state.project_input, "Make it bleu", "the words to fix are in the box");
+        app.state.project_input = "Make it blue".into();
+        app.send_message();
+        assert_eq!(app.state.project_input, "half a thought", "what was typed before comes back");
+        assert!(app.correcting.is_none());
+        let waiting = app.runs.get(&ws.root).unwrap().waiting();
+        assert_eq!(waiting.len(), 1, "replaced, not added: {waiting:?}");
+        assert_eq!((waiting[0].id, waiting[0].text.as_str()), (id, "Make it blue"));
+        assert_eq!(waiting[0].edit, Some(Edit { original: "Make it bleu".into(), delivery: EditDelivery::Replaced }));
+        // Cancel leaves the note as it is.
+        app.edit_message(Some(id), "Make it blue".into(), Vec::new());
+        app.state.project_input = "Make it green".into();
+        app.cancel_edit();
+        assert_eq!(app.state.project_input, "half a thought");
+        assert_eq!(app.runs.get(&ws.root).unwrap().waiting()[0].text, "Make it blue");
+        assert!(app.runs.get(&ws.root).unwrap().unsend(id).is_some());
+
+        // The build finished; its last message is corrected with a follow-up.
+        fake.finish(&ws.root);
+        app.poll_run();
+        app.state.project_input.clear();
+        app.state.feed.push(FeedItem::User(UserItem::Text("Use drak mode".into())));
+        assert_eq!(editable_message(&app, &app.state.feed), Some(app.state.feed.len() - 1));
+        app.edit_message(None, "Use drak mode".into(), Vec::new());
+        assert_eq!(editable_message(&app, &app.state.feed), None, "one correction at a time");
+        app.state.project_input = "Use dark mode".into();
+        app.send_message();
+        let follow_up = Edit { original: "Use drak mode".into(), delivery: EditDelivery::FollowUp };
+        assert_eq!(app.state.feed.last(), Some(&FeedItem::User(UserItem::edited("Use dark mode".into(), Vec::new(), follow_up.clone()))));
+        let seen = seen.lock().unwrap();
+        let (message, shown, edit) = seen.last().unwrap();
+        assert!(message.as_deref().is_some_and(|m| m.contains("> Use drak mode") && m.contains("> Use dark mode")), "{message:?}");
+        assert_eq!((shown.as_deref(), edit.as_ref()), (Some("Use dark mode"), Some(&follow_up)));
     }
 
     /// Counting again after a reset reads the new record but keeps a running build's clock.

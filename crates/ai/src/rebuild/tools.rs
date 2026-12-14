@@ -81,6 +81,17 @@ pub fn specs() -> Vec<ToolSpec> {
             run: rebuild_note_withdraw,
         },
         ToolSpec {
+            id: "rebuild_note_edit",
+            title: "Correct a sent message",
+            summary: "Correct something the person sent to a running build (a typo, a wrong word). Pass `id` (from rebuild_note) for a note: if the agent hasn't read it yet, its words are replaced where it waits; otherwise, and for any message without an `id`, pass `original` (the words it had) and the correction is sent as a short follow-up that says what changed. The conversation keeps the original. With no build running, use rebuild_start with `corrects`.",
+            beginner: "Fixes a message you already sent, such as a typo.",
+            toolset: Toolset::Projects,
+            effects: Effects::CHANGES_UI_STATE.union(Effects::WRITES_FILESYSTEM),
+            requires: Requires::Nothing,
+            input_schema: schema_of::<EditNoteParams>,
+            run: rebuild_note_edit,
+        },
+        ToolSpec {
             id: "rebuild_stop",
             title: "Stop a rebuild",
             summary: "Pause a project's running build. Its work so far is kept; a follow-up continues it.",
@@ -177,6 +188,11 @@ pub struct StartParams {
     /// into the project's reference/ folder for the builder.
     #[serde(default)]
     pub pictures: Vec<PathBuf>,
+    /// With `project`: `request` corrects an earlier message the builder already acted on (a
+    /// typo, a wrong word); this is what that message said. The builder is told what changed,
+    /// and the conversation shows the correction with the original kept.
+    #[serde(default)]
+    pub corrects: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -235,6 +251,22 @@ pub struct NoteParams {
     pub project: PathBuf,
     /// What to tell the builder.
     pub text: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EditNoteParams {
+    /// The project's folder.
+    pub project: PathBuf,
+    /// The corrected message.
+    pub text: String,
+    /// The note's id, as rebuild_note returned it, when the correction is to a note.
+    #[serde(default)]
+    pub id: Option<u64>,
+    /// What the message said before, as it was sent. Needed without `id`; with one, used when the
+    /// agent has already read the note.
+    #[serde(default)]
+    pub original: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -401,6 +433,11 @@ fn rebuild_start(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     if let Some(name) = p.backend.as_deref() {
         builder_backend(&cfg, Some(name))?;
     }
+    if p.corrects.as_ref().is_some_and(|_| p.project.is_none() || p.resume) {
+        return Err(
+            ToolError::invalid("corrects is for a follow-up on an existing project.").with_remediation("Pass its folder as `project`, without `resume`.")
+        );
+    }
     let mut assets_ignored = false;
     let (ws, message) = match &p.project {
         Some(dir) => {
@@ -461,9 +498,18 @@ fn rebuild_start(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
             .with_remediation("Add to it with rebuild_note, or stop it with rebuild_stop."));
     }
     let root = ws.root.clone();
+    // A correction is sent as what changed; the feed shows the corrected words with the original.
+    let shown_edit =
+        p.corrects.clone().map(|original| craft_anything_engine::feed::Edit { original, delivery: craft_anything_engine::feed::EditDelivery::FollowUp });
+    let shown = message.clone();
+    let message = match (&p.corrects, message) {
+        (Some(original), Some(m)) => Some(super::notes::correction(original, &m)),
+        (_, m) => m,
+    };
     let opts = RunOptions {
         backend: p.backend,
-        shown: message.clone(),
+        shown,
+        shown_edit,
         message,
         continuing: p.resume,
         max_rounds: p.rounds.unwrap_or(2),
@@ -540,6 +586,29 @@ fn rebuild_note(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
         None => Err(ToolError::new(ErrorCode::BadInput, "No build is running for this project in this session.")
             .with_remediation("Start a follow-up with rebuild_start (pass project and your message).")),
     }
+}
+
+fn rebuild_note_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: EditNoteParams = parse_params(params)?;
+    if p.text.trim().is_empty() {
+        return Err(ToolError::invalid("The corrected message is empty.").with_remediation("To take a note back instead, use rebuild_note_withdraw."));
+    }
+    if p.id.is_none() && p.original.is_none() {
+        return Err(ToolError::invalid("Say which message this corrects.").with_remediation("Pass `id` (from rebuild_note) or `original` (the words it had)."));
+    }
+    let ws = open(&p.project)?;
+    let runs = runs(ctx);
+    let mut set = runs.0.lock().unwrap_or_else(PoisonError::into_inner);
+    refresh(ctx, &mut set);
+    let Some(run) = set.get(&ws.root).filter(|r| r.is_running()) else {
+        return Err(ToolError::new(ErrorCode::BadInput, "No build is running for this project in this session.").with_remediation(
+            "Send the correction as a follow-up with rebuild_start: pass project, the corrected words as request, and the original as corrects.",
+        ));
+    };
+    Ok(ToolOutput::Value(match run.correct(p.id, p.original.as_deref(), p.text.clone(), p.text, Vec::new())? {
+        super::Corrected::Replaced { id } => json!({"id": id, "replaced": true, "queued": run.queued()}),
+        super::Corrected::FollowUp { id } => json!({"id": id, "replaced": false, "follow_up": true, "queued": run.queued()}),
+    }))
 }
 
 fn rebuild_note_withdraw(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {

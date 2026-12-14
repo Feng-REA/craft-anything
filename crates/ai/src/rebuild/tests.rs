@@ -599,6 +599,7 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         pictures: Vec::new(),
         questions: Vec::new(),
         added: std::time::SystemTime::now(),
+        edit: None,
     };
     // A note left waiting when the person pressed Stop was asked before it: Ghidra stays off.
     notes.lock().unwrap().push(note(9, "Older"));
@@ -694,7 +695,7 @@ fn a_note_written_for_the_hook_carries_its_answers() {
 }
 
 /// A run as `RebuildRun::start` makes it, without a builder.
-fn bare_run(ws: &Workspace) -> RebuildRun {
+pub(super) fn bare_run(ws: &Workspace) -> RebuildRun {
     let (_tx, rx) = std::sync::mpsc::channel();
     let feed = Arc::new(Mutex::new(feed::FeedLog::open(ws)));
     let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
@@ -778,7 +779,7 @@ fn a_note_left_before_a_stop_keeps_it_across_a_restart() {
     let d = tempfile::tempdir().unwrap();
     let mut ws = Workspace::create(d.path(), "x", "Copy this game", TargetRef::None).unwrap();
     deep::stop_for(&ws.root).unwrap();
-    let old = notes::Left { text: "make it blue".into(), shown: "make it blue".into(), pictures: Vec::new(), added: None };
+    let old = notes::Left { text: "make it blue".into(), shown: "make it blue".into(), pictures: Vec::new(), added: None, edit: None };
     notes::hand_over(&notes::notes_dir(&ws.inbox_dir()), 1, "make it blue", Some(&old)).unwrap();
     assert!(!restart(&mut ws), "a note with no time is a new request");
 }
@@ -1648,7 +1649,7 @@ fn needs_an_agent_app() {
     previous.add_turn(10, 5, false, Some(0.4), false);
     ProjectUsage::update(&root, |u| u.last_run = Some(previous)).unwrap();
     let dir = notes::notes_dir(&ws.inbox_dir());
-    let left = notes::Left { text: "make it blue".into(), shown: "make it blue".into(), pictures: Vec::new(), added: None };
+    let left = notes::Left { text: "make it blue".into(), shown: "make it blue".into(), pictures: Vec::new(), added: None, edit: None };
     notes::hand_over(&dir, 1, "make it blue", Some(&left)).unwrap();
     let err = RebuildRun::start(&hub, ws, RunOptions::default()).err().unwrap();
     assert!(err.message.contains("coding agent"), "{}", err.message);
@@ -2371,7 +2372,7 @@ mod picking_up_a_build {
         let ws = worked_on(&b);
         let picture = ws.root.join("attachments/search.png");
         let words = "Add a search box and keep the current layout";
-        let left = notes::Left { text: "Add a search box".into(), shown: "Add search".into(), pictures: vec![picture.clone()], added: None };
+        let left = notes::Left { text: "Add a search box".into(), shown: "Add search".into(), pictures: vec![picture.clone()], added: None, edit: None };
         // The UI already carries these old waiting notes in the queued message. Recovery must
         // not feed them a second time from inbox/notes, or send the old brief instead.
         notes::hand_over(&notes::notes_dir(&ws.inbox_dir()), 7, "Add a search box", Some(&left)).unwrap();
@@ -2403,7 +2404,8 @@ mod picking_up_a_build {
             let b = bench();
             let ws = worked_on(&b);
             let picture = ws.root.join("attachments/colors.png");
-            let left = notes::Left { text: "Make the header blue".into(), shown: "Use this blue".into(), pictures: vec![picture.clone()], added: None };
+            let left =
+                notes::Left { text: "Make the header blue".into(), shown: "Use this blue".into(), pictures: vec![picture.clone()], added: None, edit: None };
             notes::hand_over(&notes::notes_dir(&ws.inbox_dir()), 7, &left.text, Some(&left)).unwrap();
             if version == 1 {
                 std::fs::write(ws.inbox_dir().join("queued-request.json"), r#"{"version":1,"message":"Add a search box","shown":null,"shown_pictures":[]}"#)
@@ -2897,7 +2899,7 @@ mod picking_up_a_build {
         use crate::model::{Block, ChatModel, Delta, Stop, StopReason, TurnRequest, TurnResult};
         type Notes = Arc<Mutex<Vec<Note>>>;
         fn note(text: &str) -> Note {
-            Note { id: 42, text: text.into(), shown: text.into(), pictures: Vec::new(), questions: Vec::new(), added: std::time::SystemTime::now() }
+            Note { id: 42, text: text.into(), shown: text.into(), pictures: Vec::new(), questions: Vec::new(), added: std::time::SystemTime::now(), edit: None }
         }
         struct NoteModel {
             script: Scripted,
@@ -5130,6 +5132,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
                 pictures: Vec::new(),
                 questions: vec![asked],
                 added: std::time::SystemTime::now() + Duration::from_secs(1),
+                edit: None,
             },
             Note {
                 id: 2,
@@ -5138,6 +5141,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
                 pictures: Vec::new(),
                 questions: Vec::new(),
                 added: std::time::SystemTime::now() + Duration::from_secs(1),
+                edit: None,
             },
         ])),
         feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),

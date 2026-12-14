@@ -623,6 +623,9 @@ pub struct CraftApp {
     /// What was typed for each note still waiting for a builder, by note id, to put back in the
     /// prompt box when the note is taken back.
     pub drafts: std::collections::HashMap<u64, project::Draft>,
+    /// A sent message the person is correcting in the prompt box (#2944), until they send or
+    /// cancel it. Not kept with the UI state: it's about this run's notes.
+    pub correcting: Option<project::Correcting>,
     /// A picture still being pasted into the open project's prompt box (`paste_pictures`).
     pub pending_paste: Option<project::PendingPaste>,
     /// Picture-size checks still running for each project's prompt box, and for Make. Send and
@@ -840,6 +843,7 @@ impl CraftApp {
             server_form: ServerForm::default(),
             runs: craft_anything_ai::rebuild::RunSet::new(craft_anything_engine::settings::BuildSettings::default().parallel),
             drafts: Default::default(),
+            correcting: None,
             pending_paste: None,
             pending_attach_checks: Default::default(),
             pending_make_checks: 0,

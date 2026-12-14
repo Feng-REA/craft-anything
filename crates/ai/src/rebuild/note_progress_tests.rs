@@ -10,6 +10,7 @@ fn consumed_notes(notes: &Mutex<Vec<Note>>, dir: &Path) {
             pictures: Vec::new(),
             questions: Vec::new(),
             added: std::time::SystemTime::now(),
+            edit: None,
         });
         notes::hand_over(dir, id, text, None).unwrap();
     }
@@ -195,6 +196,7 @@ fn consumed_note_resets_survive_failed_and_cancelled_turns() {
                 pictures: Vec::new(),
                 questions: Vec::new(),
                 added: std::time::SystemTime::now(),
+                edit: None,
             });
             notes::hand_over(&self.notes_dir, 73, self.text, None).unwrap();
             assert_eq!(notes::claim(&self.notes_dir), [self.text]);
@@ -460,6 +462,7 @@ impl Conversation for LostAfterTakingANote {
                 pictures: Vec::new(),
                 questions: self.note_questions.clone(),
                 added: std::time::SystemTime::now(),
+                edit: None,
             };
             self.notes.lock().unwrap().push(note);
             notes::hand_over(&self.notes_dir, 81, text, None).unwrap();

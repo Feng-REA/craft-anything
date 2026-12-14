@@ -57,7 +57,7 @@ fn a_snapshot_keeps_visual_events_once_and_returns_all_bookkeeping() {
     let (again, drained) = run.try_snapshot().unwrap();
     assert_eq!(again, items);
     assert!(drained.is_empty());
-    let later = RunEvent::Note { shown: "After the snapshot".into(), pictures: Vec::new() };
+    let later = RunEvent::Note { shown: "After the snapshot".into(), pictures: Vec::new(), edit: None };
     emit_event(&feed, &tx, &Wake::default(), later.clone());
     let after = run.poll();
     assert_eq!(after, vec![later]);
