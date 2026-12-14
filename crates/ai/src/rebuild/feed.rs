@@ -58,9 +58,13 @@ pub fn apply(feed: &mut Vec<FeedItem>, e: &RunEvent) {
             feed.push(FeedItem::Error { message: message.clone(), remediation: remediation.clone(), log: log.clone() });
         }
         RunEvent::Agent(_) => end_stream(feed),
-        RunEvent::Note { shown, pictures } => {
+        RunEvent::Note { shown, pictures, edit } => {
             end_stream(feed);
-            feed.push(FeedItem::User(UserItem::new(shown.clone(), pictures.clone())));
+            let item = match edit {
+                Some(edit) => UserItem::edited(shown.clone(), pictures.clone(), edit.clone()),
+                None => UserItem::new(shown.clone(), pictures.clone()),
+            };
+            feed.push(FeedItem::User(item));
         }
         RunEvent::Ask(r) => {
             // An answer worker may have persisted this request before the relay emits it.

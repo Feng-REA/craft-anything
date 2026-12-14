@@ -19,10 +19,10 @@ pub const FEED_FILE: &str = "feed.json";
 /// may be an older project's app file and must never become one of our records.
 pub const FEED_LOCK: &str = "inbox/feed.lock";
 
-/// The format written today (6 binds saved replies to delivery receipts; 5 marks open plan steps
+/// The format written today (7 keeps a corrected message's original, `UserItem::Edited`; 6 binds saved replies to delivery receipts; 5 marks open plan steps
 /// stopped at a run's end; 4 saves a dismissed plan; 3 saved pictures); unversioned files are a bare
 /// list. An older Craft Anything won't rewrite a file it can't read (`save` refuses a newer version).
-pub const FEED_VERSION: u32 = 6;
+pub const FEED_VERSION: u32 = 7;
 
 /// What the person sent: as the feed shows it, and the pictures attached to it (their copies in
 /// the project's `attachments/`).
@@ -31,6 +31,15 @@ pub const FEED_VERSION: u32 = 6;
 pub enum UserItem {
     /// No pictures: saved as a plain string, as every earlier feed was.
     Text(String),
+    /// A message the person corrected after sending it (#2944): `text` is what it says now, and
+    /// the original is kept in `edit` so it's never silently lost. Before `WithPictures`, which
+    /// it would also match without its `edit`.
+    Edited {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pictures: Vec<PathBuf>,
+        edit: Edit,
+    },
     WithPictures {
         text: String,
         pictures: Vec<PathBuf>,
@@ -44,7 +53,20 @@ impl UserItem {
 
     pub fn text(&self) -> &str {
         match self {
-            UserItem::Text(text) | UserItem::WithPictures { text, .. } => text,
+            UserItem::Text(text) | UserItem::WithPictures { text, .. } | UserItem::Edited { text, .. } => text,
+        }
+    }
+
+    /// A corrected message: what it says now, its pictures and how it was corrected.
+    pub fn edited(text: String, pictures: Vec<PathBuf>, edit: Edit) -> Self {
+        UserItem::Edited { text, pictures, edit }
+    }
+
+    /// How the message was corrected, if it was.
+    pub fn edit(&self) -> Option<&Edit> {
+        match self {
+            UserItem::Edited { edit, .. } => Some(edit),
+            _ => None,
         }
     }
 
@@ -53,9 +75,30 @@ impl UserItem {
     pub fn pictures(&self) -> &[PathBuf] {
         match self {
             UserItem::Text(_) => &[],
-            UserItem::WithPictures { pictures, .. } => pictures,
+            UserItem::WithPictures { pictures, .. } | UserItem::Edited { pictures, .. } => pictures,
         }
     }
+}
+
+/// A correction the person made to a message after sending it (#2944).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Edit {
+    /// What the message first said, as the feed showed it. Kept, folded, beside the correction.
+    pub original: String,
+    /// How the builder got the corrected words.
+    pub delivery: EditDelivery,
+}
+
+/// How a correction reached the builder: decided by whether it had read the message, never by
+/// the words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum EditDelivery {
+    /// The builder hadn't read the message yet: the corrected words replaced it, so the builder
+    /// only ever saw them.
+    Replaced,
+    /// The builder had already read the original: the correction was sent after it as a short
+    /// follow-up saying what changed, and the history it acted on is left as it was.
+    FollowUp,
 }
 
 impl From<String> for UserItem {
@@ -968,6 +1011,34 @@ mod tests {
         assert_eq!(super::save(&ws.root, &mut loaded).unwrap_err().code, ErrorCode::NotSupported);
         assert_eq!(std::fs::read(path).unwrap(), future);
         assert!(!ws.root.join(BACKUP_DIR).exists());
+    }
+
+    /// A corrected message keeps its original through a save, and the earlier shapes (a plain
+    /// string, text with pictures) still read as they did (#2944).
+    #[test]
+    fn an_edited_message_keeps_its_original_through_a_save() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "x", "Edits", TargetRef::None).unwrap();
+        let replaced = UserItem::edited("Make it blue".into(), Vec::new(), Edit { original: "Make it bleu".into(), delivery: EditDelivery::Replaced });
+        let followed = UserItem::edited(
+            "Add a contact form".into(),
+            vec![PathBuf::from("attachments/a.png")],
+            Edit { original: "Add a contcat form".into(), delivery: EditDelivery::FollowUp },
+        );
+        let items = vec![
+            FeedItem::User(UserItem::Text("Clone it".into())),
+            FeedItem::User(UserItem::new("With this".into(), vec![PathBuf::from("attachments/b.png")])),
+            FeedItem::User(replaced.clone()),
+            FeedItem::User(followed.clone()),
+        ];
+        save(&ws.root, &items).unwrap();
+        let loaded = load(&ws);
+        assert_eq!(loaded, items);
+        assert_eq!(replaced.edit().map(|e| e.original.as_str()), Some("Make it bleu"));
+        assert_eq!(followed.pictures(), [PathBuf::from("attachments/a.png")]);
+        assert!(matches!(&loaded[1], FeedItem::User(UserItem::WithPictures { .. })), "text with pictures isn't read as an edit");
+        let saved = std::fs::read_to_string(ws.root.join(FEED_FILE)).unwrap();
+        assert!(saved.contains("\"version\":7") && saved.contains("Make it bleu"), "{saved}");
     }
 
     #[test]

@@ -13,9 +13,9 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const FILE: &str = "inbox/queued-request.json";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
-const STEPS: &[versioned::Step<Value>] = &[v1_to_v2, v2_to_v3];
+const STEPS: &[versioned::Step<Value>] = &[v1_to_v2, v2_to_v3, v3_to_v4];
 const _: () = assert!(1 + STEPS.len() == VERSION as usize);
 
 fn v1_to_v2(doc: &mut Value) -> Result<(), String> {
@@ -52,6 +52,9 @@ pub(super) struct QueuedRequest {
     shown_pictures: Vec<PathBuf>,
     #[serde(default)]
     carried_notes: Vec<notes::Carried>,
+    /// The request corrects a message the builder had already read (#2944).
+    #[serde(default)]
+    shown_edit: Option<craft_anything_engine::feed::Edit>,
 }
 
 impl QueuedRequest {
@@ -64,8 +67,20 @@ impl QueuedRequest {
             shown: opts.shown.clone(),
             shown_pictures: opts.shown_pictures.clone(),
             carried_notes: opts.carried_notes.clone(),
+            shown_edit: opts.shown_edit.clone(),
         })
     }
+}
+
+fn v3_to_v4(doc: &mut Value) -> Result<(), String> {
+    let doc = doc.as_object_mut().ok_or("the queued request is not an object")?;
+    if doc.contains_key("shown_edit") {
+        return Err("version 3 did not record corrections".into());
+    }
+    // A request from before corrections corrects nothing.
+    doc.insert("shown_edit".into(), Value::Null);
+    doc.insert("version".into(), Value::from(4));
+    Ok(())
 }
 
 fn unreadable(reason: impl std::fmt::Display) -> ToolError {
@@ -116,6 +131,7 @@ pub(super) fn restore(ws: &Workspace, opts: &mut RunOptions) -> Result<Option<Qu
         opts.shown.clone_from(&saved.shown);
         opts.shown_pictures.clone_from(&saved.shown_pictures);
         opts.carried_notes.clone_from(&saved.carried_notes);
+        opts.shown_edit.clone_from(&saved.shown_edit);
     }
     Ok(saved)
 }
@@ -188,6 +204,7 @@ mod tests {
 
     #[test]
     fn a_saved_request_restores_its_carried_note_identities() {
+        use craft_anything_engine::feed::{Edit, EditDelivery};
         let (_dir, ws) = project();
         let asked = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(1_234_567_890);
         let note = notes::Carried {
@@ -197,13 +214,17 @@ mod tests {
                 shown: "Add search".into(),
                 pictures: vec![PathBuf::from("attachments/search.png")],
                 added: Some(asked),
+                edit: Some(Edit { original: "Add serch".into(), delivery: EditDelivery::Replaced }),
             },
         };
-        let opts = RunOptions { carried_notes: vec![note.clone()], asked, ..request("Add a search box") };
+        // A correction of a message the builder had read keeps its original while it waits (#2944).
+        let shown_edit = Some(Edit { original: "Add a serch box".into(), delivery: EditDelivery::FollowUp });
+        let opts = RunOptions { carried_notes: vec![note.clone()], asked, shown_edit: shown_edit.clone(), ..request("Add a search box") };
         save(&ws, &opts).unwrap();
         let mut restored = RunOptions::default();
         restore(&Workspace::open(&ws.root).unwrap(), &mut restored).unwrap();
         assert_eq!(restored.carried_notes, [note]);
+        assert_eq!(restored.shown_edit, shown_edit);
         assert_eq!(restored.message, opts.message);
         assert_eq!(restored.asked, asked, "the queued request keeps its original time, including subsecond precision");
         assert_eq!(load(&ws).unwrap().unwrap().version, VERSION);

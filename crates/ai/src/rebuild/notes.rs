@@ -37,6 +37,9 @@ pub struct Left {
     /// ([`craft_anything_engine::tools::deep::resume_for`]). An older version's note has none.
     #[serde(default)]
     pub added: Option<std::time::SystemTime>,
+    /// The person corrected it before the builder read it (#2944): the original stays beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<craft_anything_engine::feed::Edit>,
 }
 
 /// A saved waiting note already included in a following request. Both its id and its original
@@ -50,7 +53,16 @@ pub struct Carried {
 
 impl From<&super::Note> for Carried {
     fn from(note: &super::Note) -> Self {
-        Self { id: note.id, note: Left { text: note.text.clone(), shown: note.shown.clone(), pictures: note.pictures.clone(), added: Some(note.added) } }
+        Self {
+            id: note.id,
+            note: Left {
+                text: note.text.clone(),
+                shown: note.shown.clone(),
+                pictures: note.pictures.clone(),
+                added: Some(note.added),
+                edit: note.edit.clone(),
+            },
+        }
     }
 }
 
@@ -155,6 +167,17 @@ pub fn claim(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// What the builder is sent when the person corrects a message it has already read (#2944): a
+/// short follow-up that says what changed, so the history it acted on stays as it was.
+pub fn correction(original: &str, corrected: &str) -> String {
+    let quote = |t: &str| t.trim().lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n");
+    format!(
+        "Correction to an earlier message (the person fixed what they wrote). It said:\n{}\nIt should say:\n{}\nFollow the corrected version from here on, and change anything you did because of the original wording.",
+        quote(original),
+        quote(corrected)
+    )
+}
+
 /// The notes as context for the builder's next step, or nothing: what a coding agent's hook
 /// prints, and what the API-backend loop adds after a step's tool results.
 pub fn context(texts: &[String]) -> Option<String> {
@@ -202,7 +225,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let dir = notes_dir(d.path());
         assert!(left(&dir, &[]).unwrap().is_empty(), "no folder, nothing left");
-        let note = |text: &str| Left { text: text.into(), shown: format!("{text} (shown)"), pictures: vec![PathBuf::from("pictures/a.png")], added: None };
+        let note =
+            |text: &str| Left { text: text.into(), shown: format!("{text} (shown)"), pictures: vec![PathBuf::from("pictures/a.png")], added: None, edit: None };
         hand_over(&dir, 10, "add a form, with what was asked in Just ask", Some(&note("add a form"))).unwrap();
         hand_over(&dir, 2, "make it blue", Some(&note("make it blue"))).unwrap();
         hand_over(&dir, 3, "taken by the hook", Some(&note("taken by the hook"))).unwrap();
@@ -221,7 +245,7 @@ mod tests {
         // When it was added goes with it, so a run after a restart doesn't take it for a request
         // made after a stop of Ghidra (#1903 review).
         let added = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(1_794_000_000_123_456_789);
-        let note = Left { text: "make it blue".into(), shown: "make it blue".into(), pictures: Vec::new(), added: Some(added) };
+        let note = Left { text: "make it blue".into(), shown: "make it blue".into(), pictures: Vec::new(), added: Some(added), edit: None };
         assert!(take_left(&dir, true).is_empty(), "no folder, nothing left");
         hand_over(&dir, 1, "make it blue", Some(&note)).unwrap();
         assert!(take_left(&dir, false).is_empty() && !dir.exists(), "a run with its own message clears them");
@@ -244,7 +268,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let dir = notes_dir(d.path());
         let added = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
-        let note = Left { text: "make it blue".into(), shown: "Blue".into(), pictures: vec![PathBuf::from("blue.png")], added: Some(added) };
+        let note = Left { text: "make it blue".into(), shown: "Blue".into(), pictures: vec![PathBuf::from("blue.png")], added: Some(added), edit: None };
         let carried = Carried::from(&super::super::Note {
             id: 7,
             text: note.text.clone(),
@@ -252,6 +276,7 @@ mod tests {
             pictures: note.pictures.clone(),
             questions: Vec::new(),
             added,
+            edit: None,
         });
         hand_over(&dir, 7, &note.text, Some(&note)).unwrap();
         hand_over(&dir, 8, &note.text, Some(&note)).unwrap();
@@ -259,6 +284,13 @@ mod tests {
         let changed = Left { pictures: vec![PathBuf::from("another-blue.png")], ..note };
         hand_over(&dir, 7, &changed.text, Some(&changed)).unwrap();
         assert_eq!(take_uncarried(&dir, &[carried]), [changed], "reusing an id must not discard different content");
+    }
+
+    #[test]
+    fn a_correction_quotes_both_versions_line_by_line() {
+        let text = correction("Make the header bleu\nand the footer", "Make the header blue\nand the footer");
+        assert!(text.starts_with("Correction to an earlier message"), "{text}");
+        assert!(text.contains("It said:\n> Make the header bleu\n> and the footer\nIt should say:\n> Make the header blue\n> and the footer\n"), "{text}");
     }
 
     #[test]

@@ -2,7 +2,7 @@ use super::*;
 use craft_anything_engine::workspace::WebsiteLanguage;
 
 fn note(id: u64, text: &str) -> Note {
-    Note { id, text: text.into(), shown: text.into(), pictures: Vec::new(), questions: Vec::new(), added: std::time::SystemTime::now() }
+    Note { id, text: text.into(), shown: text.into(), pictures: Vec::new(), questions: Vec::new(), added: std::time::SystemTime::now(), edit: None }
 }
 
 #[test]

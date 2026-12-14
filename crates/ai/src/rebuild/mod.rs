@@ -41,6 +41,8 @@ use std::time::{Duration, Instant};
 pub mod activity;
 mod brief;
 mod check;
+#[cfg(test)]
+mod correct_tests;
 pub mod feed;
 mod kept_check;
 pub mod kinds;
@@ -94,7 +96,9 @@ pub enum RunEvent {
     UsageSaved { attempt: Option<u64> },
     /// A note the person added while it worked, now read by the agent (as the feed shows it),
     /// with the pictures attached to it (their copies in the project).
-    Note { shown: String, pictures: Vec<PathBuf> },
+    /// `edit` is set when the person corrected it after sending (#2944): the feed shows the
+    /// corrected words with the original folded beside them.
+    Note { shown: String, pictures: Vec<PathBuf>, edit: Option<craft_anything_engine::feed::Edit> },
     /// A question or approval waiting for the person.
     Ask(Request),
     /// A check finished.
@@ -145,6 +149,9 @@ pub struct RunOptions {
     /// The pictures attached to `shown` (their copies in the project), so the feed keeps them
     /// with the message for Up to bring back.
     pub shown_pictures: Vec<PathBuf>,
+    /// `shown` corrects a message the builder had already read (#2944): the feed marks it as a
+    /// correction and keeps the original beside it.
+    pub shown_edit: Option<craft_anything_engine::feed::Edit>,
     /// Waiting notes already included in `message`, with their saved identities. Other waiting
     /// notes must still be delivered, including after a queued request is restored.
     pub carried_notes: Vec<notes::Carried>,
@@ -180,6 +187,7 @@ impl Default for RunOptions {
             message: None,
             shown: None,
             shown_pictures: Vec::new(),
+            shown_edit: None,
             carried_notes: Vec::new(),
             continuing: false,
             max_rounds: 6,
@@ -211,6 +219,30 @@ pub struct Note {
     pub questions: Vec<AskedQuestion>,
     /// When the person added it: a note from before they stopped Ghidra doesn't start it again.
     pub added: std::time::SystemTime,
+    /// How the person corrected it after sending it, if they did (#2944).
+    pub edit: Option<craft_anything_engine::feed::Edit>,
+}
+
+impl Note {
+    /// The feed's event for this note once the builder has it.
+    fn read_event(&self) -> RunEvent {
+        RunEvent::Note { shown: self.shown.clone(), pictures: self.pictures.clone(), edit: self.edit.clone() }
+    }
+
+    /// What the hand-over file gives the builder: the Just-ask answers it carries, then the text.
+    fn hand_over_text(&self) -> String {
+        if self.questions.is_empty() { self.text.clone() } else { format!("{}{}", just_asked(&self.questions), self.text) }
+    }
+}
+
+/// What a correction did (#2944), decided by whether the builder had read the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Corrected {
+    /// The builder hadn't read the note: its words were replaced where it waits, keeping its id.
+    Replaced { id: u64 },
+    /// The builder had already read the original (or it wasn't a waiting note): a follow-up note
+    /// with this id says what changed.
+    FollowUp { id: u64 },
 }
 
 /// The note text with the latest Just-ask answers this mode may show. `skip` holds answers an
@@ -431,7 +463,11 @@ impl RebuildRun {
         // The project's conversation: the run keeps it in the folder as it goes.
         let feed = Arc::new(Mutex::new(feed::FeedLog::open(&ws)));
         if let Some(shown) = opts.shown.clone() {
-            feed.lock().unwrap_or_else(PoisonError::into_inner).push(feed::FeedItem::User(feed::UserItem::new(shown, opts.shown_pictures.clone())));
+            let item = match opts.shown_edit.clone() {
+                Some(edit) => feed::UserItem::edited(shown, opts.shown_pictures.clone(), edit),
+                None => feed::UserItem::new(shown, opts.shown_pictures.clone()),
+            };
+            feed.lock().unwrap_or_else(PoisonError::into_inner).push(feed::FeedItem::User(item));
         }
         let ctx = Worker {
             wake: opts.wake.clone(),
@@ -490,7 +526,7 @@ impl RebuildRun {
     fn restore_left(&self, left: Vec<notes::Left>) {
         for n in left {
             let added = n.added.unwrap_or_else(std::time::SystemTime::now);
-            self.add_note_at(n.text, n.shown, n.pictures, added);
+            self.add_note_at(n.text, n.shown, n.pictures, added, n.edit);
         }
     }
 
@@ -503,11 +539,18 @@ impl RebuildRun {
     /// The in-memory text stays raw, and the answers are marked told only when the note is read or
     /// sent.
     pub fn add_note(&self, text: String, shown: String, pictures: Vec<PathBuf>) -> u64 {
-        self.add_note_at(text, shown, pictures, std::time::SystemTime::now())
+        self.add_note_at(text, shown, pictures, std::time::SystemTime::now(), None)
     }
 
     /// [`Self::add_note`] for a note the person added at `added` (one an earlier run left).
-    fn add_note_at(&self, text: String, shown: String, pictures: Vec<PathBuf>, added: std::time::SystemTime) -> u64 {
+    fn add_note_at(
+        &self,
+        text: String,
+        shown: String,
+        pictures: Vec<PathBuf>,
+        added: std::time::SystemTime,
+        edit: Option<craft_anything_engine::feed::Edit>,
+    ) -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut file_text = text.clone();
@@ -525,12 +568,69 @@ impl RebuildRun {
         // Also left for an agent that takes notes at its next step; without it, after the turn.
         // The in-memory note keeps the raw text: if a later run takes it, that run filters the
         // answers by its own mode instead of inheriting this run's.
-        let left = notes::Left { text: text.clone(), shown: shown.clone(), pictures: pictures.clone(), added: Some(added) };
+        let left = notes::Left { text: text.clone(), shown: shown.clone(), pictures: pictures.clone(), added: Some(added), edit: edit.clone() };
         if let Err(e) = notes::hand_over(&notes::notes_dir(self.inbox.dir()), id, &file_text, Some(&left)) {
             log::warn!("A note waits for the builder's turn to end: {}", e.message);
         }
-        self.notes.lock().unwrap_or_else(PoisonError::into_inner).push(Note { id, text, shown, pictures, questions, added });
+        self.notes.lock().unwrap_or_else(PoisonError::into_inner).push(Note { id, text, shown, pictures, questions, added, edit });
         id
+    }
+
+    /// Correct something the person sent while this run works (#2944). `id` names a waiting note,
+    /// if the correction is to one; `original` is the message as the feed or the waiting list
+    /// showed it, and `text`/`shown`/`pictures` are the corrected message.
+    ///
+    /// A note the builder hasn't read is replaced where it waits, so the hook and the after-turn
+    /// path both hand over only the corrected words; the feed shows them as edited, with the
+    /// original kept. Its file is taken back first, the same single hand-over moment "take back"
+    /// uses, so either the correction wins or the builder already has the original, never a mix.
+    /// When the builder has read it (or it isn't a waiting note), the correction goes as a short
+    /// follow-up note that says what changed, and nothing it already acted on is rewritten. That
+    /// needs the original's words: from the read note itself, else `original`; with neither, it's
+    /// refused and nothing changes.
+    pub fn correct(&self, id: Option<u64>, original: Option<&str>, text: String, shown: String, pictures: Vec<PathBuf>) -> Result<Corrected, ToolError> {
+        use craft_anything_engine::feed::{Edit, EditDelivery};
+        let mut original = original.map(str::to_string);
+        if let Some(id) = id {
+            let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
+            let dir = notes::notes_dir(self.inbox.dir());
+            if let Some(note) = notes.iter_mut().find(|n| n.id == id) {
+                let had_file = notes::take_back(&dir, id);
+                // No file and not read: its hand-over failed, so it waits only here, for after
+                // the turn. Either way the builder hasn't seen it.
+                if had_file || !notes::was_read(&dir, id) {
+                    // The first words stay the original through any number of corrections.
+                    let first = note.edit.take().map_or_else(|| note.shown.clone(), |e| e.original);
+                    note.text = text;
+                    note.shown = shown;
+                    note.pictures = pictures;
+                    note.edit = Some(Edit { original: first, delivery: EditDelivery::Replaced });
+                    if had_file {
+                        let left = notes::Left {
+                            text: note.text.clone(),
+                            shown: note.shown.clone(),
+                            pictures: note.pictures.clone(),
+                            added: Some(note.added),
+                            edit: note.edit.clone(),
+                        };
+                        if let Err(e) = notes::hand_over(&dir, id, &note.hand_over_text(), Some(&left)) {
+                            log::warn!("The corrected note waits for the builder's turn to end: {}", e.message);
+                        }
+                    }
+                    return Ok(Corrected::Replaced { id });
+                }
+                // The builder read this note's words, which may differ from the caller's copy.
+                original = Some(note.shown.clone());
+            }
+        }
+        let original = original.filter(|o| !o.trim().is_empty()).ok_or_else(|| {
+            ToolError::new(ErrorCode::BadInput, "The builder has already read that message, and its words aren't known here.")
+                .with_remediation("Pass the words it had as `original`: the correction is then sent as a follow-up.")
+        })?;
+        let message = notes::correction(&original, &text);
+        let edit = Edit { original, delivery: EditDelivery::FollowUp };
+        let id = self.add_note_at(message, shown, pictures, std::time::SystemTime::now(), Some(edit));
+        Ok(Corrected::FollowUp { id })
     }
 
     /// The notes still waiting for the agent, oldest first.
@@ -994,7 +1094,7 @@ impl Worker {
         }
         resume_ghidra(ws, &notes);
         for n in &notes {
-            self.emit(RunEvent::Note { shown: n.shown.clone(), pictures: n.pictures.clone() });
+            self.emit(n.read_event());
         }
         // A cancelled step can't be reported, but the notes go in either way.
         let _ = self.step(ws, Step::Build, Status::Building, "Reading what you added…");
@@ -2275,7 +2375,7 @@ impl Worker {
                 log::warn!("couldn't record which questions the builder was told: {}", e.message);
             }
             notes::forget(&dir, n.id);
-            self.emit(RunEvent::Note { shown: n.shown, pictures: n.pictures });
+            self.emit(n.read_event());
         }
         Ok(())
     }

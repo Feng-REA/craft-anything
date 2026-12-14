@@ -187,7 +187,7 @@ mod tests {
         record_runs(
             &mut raw,
             &[
-                (a.clone(), RunEvent::Note { shown: "make it faster".into(), pictures: Vec::new() }),
+                (a.clone(), RunEvent::Note { shown: "make it faster".into(), pictures: Vec::new(), edit: None }),
                 (a.clone(), delta("Snake ")),
                 (b.clone(), delta("Notes ")),
                 (a.clone(), delta("game.")),

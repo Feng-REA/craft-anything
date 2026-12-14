@@ -3435,9 +3435,53 @@ fn a_note_waiting_for_the_builder_can_be_taken_back_into_the_prompt_box() {
     assert_eq!(h.state().state.project_input, "Make them blue\ndraft");
     assert!(h.query_by_label("Make them blue").is_none());
     // The builder reads the other: it joins the conversation and can't be taken back.
-    assert!(runs.send(&a.root, RunEvent::Note { shown: "And sortable".into(), pictures: Vec::new() }));
+    assert!(runs.send(&a.root, RunEvent::Note { shown: "And sortable".into(), pictures: Vec::new(), edit: None }));
     h.run_steps(2);
     assert!(in_feed(h.state(), "And sortable"));
+    h.state_mut().pause();
+    assert!(runs.finish(&a.root));
+    h.run_steps(2);
+}
+
+/// #2944: Edit on a waiting note is a link a keyboard reaches; it puts the words in the box with
+/// the keyboard there, and the corrected note shows the original folded under "Original".
+#[test]
+fn a_waiting_note_is_edited_from_the_keyboard_and_keeps_its_original() {
+    use craft_anything_ai::rebuild::StandIns;
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let d = tempfile::tempdir().unwrap();
+    let a = Workspace::create(d.path(), "Alpha", "A notes app", TargetRef::None).unwrap();
+    let runs = StandIns::new();
+    let (dir, r) = (d.path().to_path_buf(), runs.clone());
+    let mut h = harness(move || stand_in_app(dir, &r));
+    h.run_steps(2);
+    h.state_mut().open_workspace(a.clone());
+    h.state_mut().follow_up(Some("Add tags".into()));
+    assert!(wait_for_user(&mut h, "A notes app"), "the running conversation's saved history is loaded");
+    h.run_steps(2);
+    h.state_mut().state.project_input = "Make them bleu".into();
+    h.state_mut().send_message();
+    h.run_steps(3);
+    h.state_mut().state.project_input = "a draft".into();
+    // A screen reader and the keyboard find it by its name; pressing it is the click.
+    let edit = h.get_all_by_label("Edit").last().unwrap();
+    edit.focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().state.project_input, "Make them bleu");
+    assert!(h.get_by_label("Ask for a change").is_focused(), "the keyboard is in the box, on the words to fix");
+    h.get_by_label("Correcting a message you sent. Send it to fix it.");
+    h.state_mut().state.project_input = "Make them blue".into();
+    h.state_mut().send_message();
+    h.run_steps(3);
+    assert_eq!(h.state().state.project_input, "a draft", "what was typed comes back");
+    h.get_by_label("Make them blue");
+    assert!(h.query_by_label("Make them bleu").is_none(), "the original is folded until it's opened");
+    h.get_by_label("Edited before the builder read it");
+    h.get_by_label("Original").click();
+    h.run_steps(3);
+    h.get_by_label("Make them bleu");
     h.state_mut().pause();
     assert!(runs.finish(&a.root));
     h.run_steps(2);

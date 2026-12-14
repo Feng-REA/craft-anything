@@ -2938,6 +2938,13 @@ Gaps found while using the app for real projects.
 - [x] Esc closes the Check for Updates window, after Settings or a dialog drawn over it; only the
       mouse could close it (#2957). An update that is installing keeps it open
       — claimed: justinjohn0306, branch bugfix/r2.9-esc-update-window
+- [x] Correct a message after sending it (#2944): a waiting note is replaced before the builder
+      reads it, and a read one gets a follow-up that says what changed; the original stays folded
+      in the conversation. `rebuild_note_edit`, `rebuild_start` `corrects`, Edit in the app
+      - claimed: ilijachrchev, branch feature/2944-correct-a-sent-message
+- [ ] Run a correction live with a coding agent's hook (Claude Code) and with an API builder, and
+      check what the builder did with the follow-up (#2944)
+- [ ] Offer Edit on earlier messages too, not only the last one and waiting notes (#2944)
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress
