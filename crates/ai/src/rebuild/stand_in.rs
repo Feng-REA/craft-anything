@@ -106,6 +106,14 @@ impl StandIns {
         true
     }
 
+    /// The project's latest run, seen finishing, is now seen to have stopped.
+    pub fn stopped(&self, root: &Path) -> bool {
+        let all = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(h) = all.iter().rev().find(|h| h.root == root) else { return false };
+        h.running.store(false, Ordering::SeqCst);
+        true
+    }
+
     /// The project's latest run finishes well ("Done.").
     pub fn finish(&self, root: &Path) -> bool {
         self.send(root, RunEvent::Finished { ok: true, message: "Done.".into(), paused: false })

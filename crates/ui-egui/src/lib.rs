@@ -638,6 +638,8 @@ pub struct CraftApp {
     pub workspace: Option<craft_anything_engine::workspace::Workspace>,
     /// Conversation reads and answer writes never wait for the filesystem while drawing.
     conversation_jobs: project::ConversationJobs,
+    /// Runs that reported their end and haven't stopped yet.
+    ending: Vec<project::Ending>,
     /// Every project in the projects folder, newest first.
     pub projects: Vec<craft_anything_engine::workspace::Workspace>,
     /// A preview server for a project opened without a run.
@@ -840,6 +842,7 @@ impl CraftApp {
             last_run: Default::default(),
             workspace: None,
             conversation_jobs: Default::default(),
+            ending: Vec::new(),
             projects: Vec::new(),
             preview: None,
             pins: Vec::new(),
@@ -1907,7 +1910,7 @@ impl CraftApp {
     }
 
     pub fn busy(&self) -> bool {
-        self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() || self.runs.any_busy()
+        self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() || self.runs.any_busy() || !self.ending.is_empty()
     }
 
     fn poll_conversation(&mut self) {
@@ -2558,7 +2561,7 @@ impl CraftApp {
         // A busy session needs another snapshot attempt even when the workbench is empty.
         // A conversation and jobs are checked on a timer; runs repaint the window themselves
         // (`RunOptions::wake`), so only a slow check covers them.
-        if self.view_dirty || self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() {
+        if self.view_dirty || self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() || !self.ending.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else if self.runs.any_busy() {
             ctx.request_repaint_after(Duration::from_secs(1));
