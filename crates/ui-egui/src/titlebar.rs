@@ -156,7 +156,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         ui.add_space(if NATIVE_FRAME { NATIVE_BUTTONS_WIDTH } else { 12.0 } * s);
         let home = ui.add(crate::app_icon(22.0 * s).sense(egui::Sense::click()));
         // A button to Home, named as its tooltip says; egui gave the picture no name (#2813).
-        home.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr("Home")));
+        home.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr("Home")));
         if home.on_hover_text(tr("Home")).clicked() {
             app.state.screen = Screen::Home;
         }
