@@ -1674,9 +1674,11 @@ impl Worker {
     }
 
     /// The turn of a new conversation the person asked for (#2436) is done: clear the request, and
-    /// the old session when the agent reported none of its own, so no later run continues it.
+    /// the old session when the agent reported none of its own, so no later run continues it. The
+    /// project keeps one session with the mode it ran in, so clearing both forgets it in either
+    /// mode, and a mode left over without a session can't outlive the request.
     fn fresh_conversation_started(&self, ws: &mut Workspace, agent: &dyn Conversation) {
-        if agent.session_id().is_none() && ws.manifest.agent_session.is_some() {
+        if agent.session_id().is_none() {
             ws.manifest.agent_session = None;
             ws.manifest.agent_session_deep = None;
         }

@@ -3144,6 +3144,36 @@ mod picking_up_a_build {
         }
     }
 
+    /// #2436 review: a new conversation asked for in either mode forgets the saved session,
+    /// whichever mode it was saved in (a Deep-only project included), when the agent reports none
+    /// of its own; the next build in that mode doesn't resume the old one.
+    #[test]
+    fn a_new_builder_conversation_forgets_the_saved_session_in_either_mode() {
+        for (saved, deep) in [(Some(true), true), (None, true), (Some(false), false), (Some(true), false), (Some(false), true)] {
+            let b = bench();
+            let mut ws = worked_on(&b);
+            ws.manifest.agent_session_by = Some("stand-in".into());
+            ws.manifest.agent_session_deep = saved;
+            ws.manifest.capture_deep = Some(deep);
+            ws.save().unwrap();
+            b.hub.engine.session().settings.deep_mode = deep;
+            ws.start_fresh_conversation().unwrap();
+            let seen = Arc::new(craft_anything_platform::sync::Mutex::new(Vec::new()));
+            let mut adapters = crate::cli_agents::AgentAdapters::built_in();
+            adapters.register(Arc::new(ResumingStandIn { seen: seen.clone() }));
+            let (ok, feed) = try_with(&b, &ws, RunOptions { adapters: adapters.clone(), message: Some("Add a score".into()), ..Default::default() });
+            assert!(ok, "saved={saved:?}, deep={deep}: {feed:?}");
+            let m = Workspace::open(&ws.root).unwrap().manifest;
+            assert!(!m.fresh_conversation, "saved={saved:?}, deep={deep}: the request is cleared");
+            assert_eq!((m.agent_session.as_deref(), m.agent_session_deep), (None, None), "saved={saved:?}, deep={deep}: the old session is forgotten");
+            seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            let (ok, feed) = try_with(&b, &ws, RunOptions { adapters, message: Some("Add sound".into()), ..Default::default() });
+            assert!(ok, "saved={saved:?}, deep={deep}: {feed:?}");
+            let seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            assert!(!seen.is_empty() && seen.iter().all(Option::is_none), "saved={saved:?}, deep={deep}: the next build resumed {seen:?}");
+        }
+    }
+
     /// R2.9: a session saved in one mode is never continued in the other — a Clean room build
     /// must not carry what a Deep one read — and one saved before the mode was kept counts as
     /// Deep, so only Deep continues it.
