@@ -940,7 +940,7 @@ fn v5_answers_remain_legacy_and_v6_preserves_submission_identity() {
     assert_eq!(saved_answer(&feed::for_display(&ws), &id), Some(("Old answer".into(), None)));
     let submission = inbox.answer_recorded(&ws, &id, &reply("New answer"), "New answer").unwrap();
     let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(ws.root.join(feed::FEED_FILE)).unwrap()).unwrap();
-    assert_eq!(raw["version"], 6);
+    assert_eq!(raw["version"], feed::FEED_VERSION, "an answer saves the conversation in the current format");
     assert_eq!(saved_answer(&feed::load(&ws), &id), Some(("New answer".into(), Some(submission))));
 }
 
