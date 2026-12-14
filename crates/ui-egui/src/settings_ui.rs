@@ -2103,6 +2103,56 @@ mod tests {
         assert!(ko.source.contains("Couldn't save your settings.\t설정을 저장하지 못했습니다."));
     }
 
+    /// #2857: a title that wraps in the fixed label column is as tall as its lines (the child UI
+    /// the row allocates is a minimum size and doesn't clip), inside its row and the scroll area's
+    /// clip, with the explanation below its last line; the control column starts where a one-line
+    /// row's does.
+    #[test]
+    fn a_wrapped_row_title_gets_the_height_of_its_lines() {
+        const LONG: &str = "A row title long enough that it needs a second and then a third line in the Settings label column, as a translation can";
+        const SUB: &str = "The explanation under the long title";
+        let context = egui::Context::default();
+        crate::theme::install_fonts(&context);
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))), ..Default::default() };
+        // (top, bottom) of each row and the left edge of its control.
+        let mut rows = Vec::new();
+        let mut output = context.run_ui(input, |ui| {
+            egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                for (title, sub) in [("Short", ""), (LONG, SUB), ("Short after", "")] {
+                    let top = ui.cursor().top();
+                    let mut left = f32::NAN;
+                    row_with_subtitle(ui, title, sub, |ui| {
+                        left = ui.add_sized(Vec2::new(CONTROL_W, widgets::control_height()), egui::Button::new("x")).rect.left();
+                    });
+                    rows.push((top, ui.cursor().top(), left));
+                }
+            });
+        });
+        output.textures_delta.clear();
+        let text = |wanted: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == wanted => Some((t.galley.rect.translate(t.pos.to_vec2()), clipped.clip_rect)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{wanted:?} wasn't drawn"))
+        };
+        let (title, clip) = text(LONG);
+        let (sub, _) = text(SUB);
+        let (short, _) = text("Short");
+        let (top, bottom, left) = rows[1];
+        assert!(title.height() > widgets::control_height() && title.height() >= 2.0 * short.height() - 0.5, "title {title:?} isn't wrapped ({short:?})");
+        assert!(title.width() <= theme::SETTINGS_LABEL_W + 0.5, "title {title:?} is wider than its column");
+        assert!(title.top() >= top - 0.5 && title.bottom() <= bottom + 0.5, "title {title:?} outside its row {top}..{bottom}");
+        assert!(clip.contains_rect(title), "title {title:?} clipped by {clip:?}");
+        assert!(sub.top() >= title.bottom() - 0.5 && sub.bottom() <= bottom + 0.5, "explanation {sub:?} not below title {title:?}");
+        assert!((left - rows[0].2).abs() <= 0.5 && (left - rows[2].2).abs() <= 0.5, "control columns {rows:?}");
+        // The row after starts below the whole title, not over its second line.
+        assert!(rows[2].0 >= sub.bottom() - 0.5, "next row at {} over {sub:?}", rows[2].0);
+    }
+
     /// R5.2: a renderer chosen in Settings that the start set aside is said beside the choice, and
     /// only while it is still the choice (another one is tried at the next start).
     #[test]
