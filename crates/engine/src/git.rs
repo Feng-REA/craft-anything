@@ -6,6 +6,7 @@
 //! (a write), and with `core.fsmonitor` off, so a repository's config can't start another
 //! program. Every run goes through [`Process`]: stdin closed, a deadline, no prompt.
 
+use crate::workspace::{OWN_NAMES, Workspace, inside};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::cancel::CancelToken;
 use craft_anything_platform::process::{self, Process};
@@ -42,7 +43,8 @@ pub struct GitStatus {
     pub ahead: Option<u64>,
     /// Commits on the upstream, as last fetched, that the branch doesn't have.
     pub behind: Option<u64>,
-    /// Files with changes added for the next commit.
+    /// Files with changes added for the next commit. This and the other counts leave out Craft
+    /// Anything's own files when the working copy is a project's ([`project_status`]).
     pub staged: usize,
     /// Files with changes not added yet.
     pub unstaged: usize,
@@ -55,6 +57,14 @@ pub struct GitStatus {
     pub changed: usize,
     /// The output was longer than read, so the counts are a lower bound.
     pub counts_capped: bool,
+    /// Craft Anything's own files in the project folder (`craft.json`, `feed.json`, `inbox/`…,
+    /// [`OWN_NAMES`]) that differ from the last commit, untracked ones included. They are left
+    /// out of every count above: they are the project's records, not the app's code.
+    #[serde(default)]
+    pub own_changed: usize,
+    /// How many of [`GitStatus::own_changed`] git doesn't track.
+    #[serde(default)]
+    pub own_untracked: usize,
 }
 
 impl GitStatus {
@@ -79,6 +89,24 @@ pub fn status(dir: &Path, cancel: &CancelToken) -> Result<GitStatus, ToolError> 
 
 /// The git state of `dir` with the `git` program at `git` (`None`: git wasn't found).
 pub fn status_with(git: Option<&Path>, dir: &Path, cancel: &CancelToken) -> Result<GitStatus, ToolError> {
+    read(git, dir, None, cancel)
+}
+
+/// [`project_status_with`] using the `git` on this computer's search path.
+pub fn project_status(ws: &Workspace, cancel: &CancelToken) -> Result<GitStatus, ToolError> {
+    project_status_with(find_git(None).as_deref(), ws, cancel)
+}
+
+/// The git state of a project's app folder, with Craft Anything's own files in the project
+/// folder ([`OWN_NAMES`]) left out of the counts and counted in `own_changed` instead. They are
+/// in the working copy when the app is the project folder itself, or when the working copy's
+/// top folder is the project's.
+pub fn project_status_with(git: Option<&Path>, ws: &Workspace, cancel: &CancelToken) -> Result<GitStatus, ToolError> {
+    read(git, &ws.app_dir(), Some(&ws.root), cancel)
+}
+
+/// Read `dir`'s git state; with `project`, paths under that folder's [`OWN_NAMES`] are its own.
+fn read(git: Option<&Path>, dir: &Path, project: Option<&Path>, cancel: &CancelToken) -> Result<GitStatus, ToolError> {
     if !dir.is_dir() {
         return Err(ToolError::new(ErrorCode::NotFound, format!("{} doesn't exist yet.", dir.display()))
             .with_remediation("A project's app folder is made by its first build."));
@@ -110,10 +138,19 @@ pub fn status_with(git: Option<&Path>, dir: &Path, cancel: &CancelToken) -> Resu
         }
         return Err(process::nonzero_error_with("git", &out, Some(&format!("git -C \"{}\" status", dir.display()))));
     }
-    let mut status = parse_porcelain_v2(&out.stdout);
+    let root = root_of(dir).unwrap_or_else(|| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    let project = project.map(|p| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
+    // git gives every path relative to the working copy's top folder.
+    let own = |path: &str| project.as_ref().is_some_and(|p| is_own(p, &root.join(path)));
+    let mut status = parse_porcelain_v2_with(&out.stdout, &own);
     status.counts_capped |= out.stdout_truncated;
-    status.root = root_of(dir).unwrap_or_else(|| dir.to_path_buf());
+    status.root = root;
     Ok(status)
+}
+
+/// Whether `path` is one of Craft Anything's own files or folders in `project` ([`OWN_NAMES`]).
+fn is_own(project: &Path, path: &Path) -> bool {
+    OWN_NAMES.iter().any(|n| inside(&project.join(n), path))
 }
 
 /// Whether `dir` or a folder above it holds a `.git` entry (a folder, or a file pointing at one).
@@ -130,6 +167,12 @@ fn root_of(dir: &Path) -> Option<PathBuf> {
 /// Read `git status --porcelain=v2 --branch -z` output. Unknown lines are skipped (a newer git
 /// may add some); `root` is left empty for the caller.
 pub fn parse_porcelain_v2(out: &[u8]) -> GitStatus {
+    parse_porcelain_v2_with(out, &|_| false)
+}
+
+/// [`parse_porcelain_v2`], counting the entries whose path (relative to the working copy's top
+/// folder) `own` accepts in `own_changed` and `own_untracked` instead of the other counts.
+pub fn parse_porcelain_v2_with(out: &[u8], own: &dyn Fn(&str) -> bool) -> GitStatus {
     let mut s = GitStatus::default();
     let mut records = out.split(|b| *b == 0);
     while let Some(record) = records.next() {
@@ -141,6 +184,24 @@ pub fn parse_porcelain_v2(out: &[u8]) -> GitStatus {
         let mut fields = line.splitn(3, ' ');
         let kind = fields.next().unwrap_or_default();
         let xy = fields.next().unwrap_or_default().as_bytes();
+        // The path is the last field: after 8 fields for "1", 9 for "2" and 10 for "u".
+        let path = match kind {
+            "?" => line.get(2..),
+            "1" => line.splitn(9, ' ').nth(8),
+            "2" => line.splitn(10, ' ').nth(9),
+            "u" => line.splitn(11, ' ').nth(10),
+            _ => None,
+        };
+        if path.is_some_and(own) {
+            s.own_changed = s.own_changed.saturating_add(1);
+            if kind == "?" {
+                s.own_untracked = s.own_untracked.saturating_add(1);
+            }
+            if kind == "2" {
+                records.next();
+            }
+            continue;
+        }
         if matches!(kind, "1" | "2" | "u" | "?") {
             s.changed = s.changed.saturating_add(1);
         }
@@ -351,6 +412,57 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc merge.txt\0\
         assert_eq!((s.staged, s.unstaged, s.untracked, s.conflicted), (3, 2, 2, 1), "the rename's old path isn't another file");
         assert_eq!(s.changed, 7, "a file staged and changed again counts once");
         assert!(!s.clean());
+    }
+
+    /// #1789 review: in a project edited in place, Craft Anything's own records (craft.json,
+    /// feed.json, build-activity.log, inbox/, investigation.cany/…) are untracked files of the
+    /// working copy; they're counted apart, so one real new file reads as one.
+    #[test]
+    fn craft_anythings_own_files_are_left_out_of_the_counts() {
+        use crate::workspace::{ExistingFiles, TargetRef};
+        let Some(git) = git_or_skip("craft_anythings_own_files_are_left_out_of_the_counts") else { return };
+        let d = tempfile::tempdir().unwrap();
+        committed(&git, d.path());
+        let ws = Workspace::create_at(d.path(), "Notes", "A notes app", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
+        assert_eq!(ws.app_dir(), ws.root, "the app is the project folder");
+        for own in ["feed.json", "build-activity.log", "inbox/a.json", "investigation.cany/journal.jsonl", "reference/picture-1.png", "checks/round-1/notes.md"]
+        {
+            let p = ws.root.join(own);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        assert!(ws.root.join(crate::workspace::MANIFEST).is_file());
+        let ours = project_status_with(Some(&git), &ws, &CancelToken::default()).unwrap();
+        assert!(ours.clean(), "only our own files are new: {ours:?}");
+        assert!(ours.own_untracked >= 7 && ours.own_changed == ours.own_untracked, "{ours:?}");
+
+        std::fs::write(ws.root.join("todo.txt"), "a real new file").unwrap();
+        let s = project_status_with(Some(&git), &ws, &CancelToken::default()).unwrap();
+        assert_eq!((s.untracked, s.changed, s.clean()), (1, 1, false), "{s:?}");
+        std::fs::write(ws.root.join("feed.json.bak"), "not ours: a name beside ours").unwrap();
+        let s = project_status_with(Some(&git), &ws, &CancelToken::default()).unwrap();
+        assert_eq!((s.untracked, s.changed), (2, 2), "{s:?}");
+        assert_eq!((s.own_untracked, s.own_changed), (ours.own_untracked, ours.own_changed));
+        // A committed record that changes is ours too, and still not in the counts.
+        run(&git, d.path(), &["add", "feed.json"]);
+        assert_eq!(project_status_with(Some(&git), &ws, &CancelToken::default()).unwrap().staged, 0);
+        // Read as a plain folder, nothing is left out.
+        let plain = status_with(Some(&git), d.path(), &CancelToken::default()).unwrap();
+        assert_eq!(plain.changed, s.changed + s.own_changed, "{plain:?}");
+        assert_eq!(plain.own_changed, 0);
+    }
+
+    #[test]
+    fn own_paths_are_counted_apart_in_every_kind_of_entry() {
+        let out = b"1 M. N... 100644 100644 100644 aaa bbb craft.json\0\
+1 .M N... 100644 100644 100644 aaa bbb src/main.rs\0\
+2 R. N... 100644 100644 100644 aaa bbb R100 inbox/new.json\0inbox/old.json\0\
+u UU N... 100644 100644 100644 100644 aaa bbb ccc feed.json\0\
+? inbox/\0? notes.txt\0";
+        let own = |p: &str| ["craft.json", "inbox/new.json", "feed.json", "inbox/"].contains(&p);
+        let s = parse_porcelain_v2_with(out, &own);
+        assert_eq!((s.staged, s.unstaged, s.untracked, s.conflicted, s.changed), (0, 1, 1, 0, 2), "{s:?}");
+        assert_eq!((s.own_changed, s.own_untracked), (4, 1), "the rename's old path isn't another file");
     }
 
     #[test]

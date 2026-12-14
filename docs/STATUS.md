@@ -883,12 +883,16 @@ on loopback, and `project_open_folder` opens its folder. A preview lasts for the
 
 `project_git_status` reads a project's app folder when it's a git working copy: branch, commit,
 staged, changed, untracked and conflicted file counts, and ahead/behind its upstream as this
-computer last fetched it (it never fetches, takes no lock and turns fsmonitor off). It runs in
+computer last fetched it (it never fetches, takes no lock and turns fsmonitor off). Craft
+Anything's own records in the project folder (`OWN_NAMES`: craft.json, feed.json, inbox/,
+investigation.cany/...) are left out of those counts and reported apart (`own_changed`,
+`own_untracked`), so a project edited in place doesn't look full of new files. It runs in
 Clean room. A missing git or a folder that isn't a working copy is an error that says so. The
 Project screen shows the same state under "Built with", read on its facts worker; it leaves out
 a working copy whose top folder is above the project's own. Checked with real git 2.43 on Linux
-(clean, dirty, ahead and behind a local bare remote, not a repository, git not found); not run
-on Windows or macOS, and not checked in the running app. Pull, commit, push, branches and
+(clean, dirty, ahead and behind a local bare remote, not a repository, git not found, our own
+files beside a real new file); a reviewer ran it in the app on Windows; not run on macOS.
+Pull, commit, push, branches and
 `.gitignore` are still to come (#1789).
 
 `core_report_write` lists up to 30 distinct limitations and then says how many it omitted, in both

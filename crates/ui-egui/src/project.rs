@@ -1188,7 +1188,7 @@ impl Facts {
 /// installed, the folder isn't a working copy, or the working copy isn't the project's: one whose
 /// top folder is above the project's own (a home folder kept in git) says nothing about it.
 fn project_git(ws: &Workspace, app: &Path) -> Option<GitStatus> {
-    let s = craft_anything_engine::git::status(app, &craft_anything_engine::tool::CancelToken::default()).ok()?;
+    let s = craft_anything_engine::git::project_status(ws, &craft_anything_engine::tool::CancelToken::default()).ok()?;
     let top = std::path::absolute(&s.root).unwrap_or_else(|_| s.root.clone());
     let mine = [&ws.root, app].iter().any(|d| std::path::absolute(d).is_ok_and(|d| top.starts_with(&d)));
     mine.then_some(s)

@@ -106,7 +106,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: crate::git::STATUS_TOOL,
             title: "Show a project's git state",
-            summary: "When a project's app folder is a git working copy: its branch, the commit checked out, how many files are staged, changed, untracked or conflicted, and how far the branch is ahead of or behind its upstream as this computer last fetched it. Read-only and offline: it runs `git status` (with no optional locks and no fsmonitor) and never fetches. Says so when git isn't installed or the folder isn't a working copy.",
+            summary: "When a project's app folder is a git working copy: its branch, the commit checked out, how many files are staged, changed, untracked or conflicted (Craft Anything's own records in the project folder are counted apart), and how far the branch is ahead of or behind its upstream as this computer last fetched it. Read-only and offline: it runs `git status` (with no optional locks and no fsmonitor) and never fetches. Says so when git isn't installed or the folder isn't a working copy.",
             beginner: "Shows whether the project's files are saved in git.",
             toolset: Toolset::Projects,
             effects: Effects::READ_ONLY.union(Effects::LAUNCHES_PROCESS),
@@ -967,9 +967,8 @@ pub struct GitParams {
 fn project_git_status(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: GitParams = parse_params(params)?;
     let ws = open(&p.project)?;
-    let app = ws.app_dir();
-    let s = crate::git::status(&app, &ctx.cancel)?;
-    Ok(ToolOutput::Value(git_json(&app, &s)))
+    let s = crate::git::project_status(&ws, &ctx.cancel)?;
+    Ok(ToolOutput::Value(git_json(&ws.app_dir(), &s)))
 }
 
 /// What `project_git_status` returns for the app folder `app`.
@@ -988,10 +987,12 @@ fn git_json(app: &std::path::Path, s: &crate::git::GitStatus) -> Value {
         "untracked": s.untracked,
         "conflicted": s.conflicted,
         "changed": s.changed,
+        "own_changed": s.own_changed,
+        "own_untracked": s.own_untracked,
         "clean": s.clean(),
         "counts_capped": s.counts_capped,
         "fetched": false,
-        "note": "Ahead and behind compare with the upstream as this computer last fetched it; nothing was fetched.",
+        "note": "Ahead and behind compare with the upstream as this computer last fetched it; nothing was fetched. Craft Anything's own files in the project folder (craft.json, feed.json, inbox/...) are left out of the counts and counted in own_changed and own_untracked.",
     })
 }
 
