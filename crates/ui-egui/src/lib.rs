@@ -52,7 +52,7 @@ pub mod workbench;
 use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendOptions, Conversation, Detected};
 use craft_anything_engine::evidence::{ErrorCode, Evidence, ToolError, Unknown};
 use craft_anything_engine::tools::site_sign_in::{self, SIGN_IN_TOOL, SIGN_OUT_TOOL};
-use craft_anything_engine::{CallOptions, Caller, Consent, Engine, Mode, Settings, TargetKind, ToolOutput, clean_room};
+use craft_anything_engine::{CallOptions, Caller, Consent, Effects, Engine, Mode, Settings, TargetKind, ToolOutput, clean_room};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use state::{CenterTab, ChatItem, ConsentAnswer, Fill, GameJob, RailKind, Screen, UiState};
@@ -308,8 +308,13 @@ pub enum Done {
         /// draft edited while the SSH check runs is newer than this and must not be cleared.
         submitted_command: Option<String>,
     },
-    /// The projects folder was listed.
-    Projects(Vec<craft_anything_engine::workspace::Workspace>),
+    /// The projects folder was listed, with the active workspace it saw when the read began,
+    /// and the read's place in the order they started (`read`).
+    Projects {
+        projects: Vec<craft_anything_engine::workspace::Workspace>,
+        active: Option<Box<craft_anything_engine::workspace::Workspace>>,
+        read: u64,
+    },
     /// A new project's folder was made (see `CraftApp::start_make`).
     Created {
         ws: Box<craft_anything_engine::workspace::Workspace>,
@@ -333,6 +338,8 @@ pub enum Done {
         id: String,
         shown: String,
         result: Result<String, ToolError>,
+        /// It picked "Start, and use these for every new project" on a limits card.
+        every_new_project: bool,
     },
     /// A message's pictures were copied into its project (see `CraftApp::deliver`).
     Attached {
@@ -516,6 +523,17 @@ struct FirstFrames {
     done: Box<dyn FnOnce() + Send>,
 }
 
+/// Why the renderer chosen in Settings isn't used this start (Windows; the app's start decides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RendererSetAside {
+    /// The start before this one used it and never opened its window.
+    JustFailed,
+    /// An earlier start with it never opened its window, and it is still the choice.
+    Failed,
+    /// This start couldn't keep a note of what it drew with, so the choice is set aside.
+    NotRecorded,
+}
+
 pub struct CraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates: updates::Updates,
@@ -526,6 +544,9 @@ pub struct CraftApp {
     pub settings: Settings,
     /// Run once after the first frames have been drawn and shown (see [`CraftApp::after_first_frames`]).
     first_frames: Option<FirstFrames>,
+    /// The renderer chosen in Settings that this start set aside, as a start with it never opened
+    /// the window (Windows; see [`CraftApp::renderer_choice_set_aside`]).
+    pub(crate) renderer_set_aside: Option<(craft_anything_engine::settings::RendererChoice, RendererSetAside)>,
     /// Write settings to disk (off in tests and snapshots).
     pub persist: bool,
     /// Never open native dialogs (tests and snapshots).
@@ -618,10 +639,23 @@ pub struct CraftApp {
     pub session_usage: craft_anything_engine::workspace::ProjectUsage,
     /// What each project's latest run has used so far, shown beside Try again when it fails.
     last_run: std::collections::HashMap<PathBuf, usage::RunTally>,
+    /// The latest saved build attempt a run reported, kept so a late TurnDone carries the
+    /// attempt from when the run saved it, not when the UI received the event.
+    usage_attempt: std::collections::HashMap<PathBuf, u64>,
     /// The project shown on the Project screen.
     pub workspace: Option<craft_anything_engine::workspace::Workspace>,
     /// Conversation reads and answer writes never wait for the filesystem while drawing.
     conversation_jobs: project::ConversationJobs,
+    /// The newest projects read started. Reads can finish out of order, so one that began
+    /// earlier must not put its older list (or active workspace) back over a newer one.
+    projects_read: u64,
+    /// Project-list writes this app started but hasn't seen finish, by job. A projects read
+    /// started while one is in flight could see a project's entry from before it, so no read
+    /// starts until the last write finishes (see `refresh_projects` and `handle_done`).
+    workspace_writes: std::collections::HashSet<u64>,
+    /// Projects whose last local start was refused, so the previous failure's Try again line
+    /// isn't shown on the refusal card. A start that begins clears it.
+    start_refused: std::collections::HashSet<PathBuf>,
     /// Every project in the projects folder, newest first.
     pub projects: Vec<craft_anything_engine::workspace::Workspace>,
     /// A preview server for a project opened without a run.
@@ -701,6 +735,9 @@ pub struct CraftApp {
     roles_floor: u64,
     /// A website sign-in window open from Make (one at a time; Start waits for it).
     pub signing_in: Option<u64>,
+    /// A change to the open project's build limits still being saved, by its tool: its control
+    /// waits for it, so the last choice is the one saved (two jobs could finish in either order).
+    pub(crate) limit_jobs: std::collections::HashMap<&'static str, u64>,
     /// The site Make last asked about (its sign-in key) and whether a sign-in is saved for it:
     /// read from disk once, not every frame, and read again after any job or chat tool ends.
     sign_in_known: Option<(String, bool)>,
@@ -731,6 +768,15 @@ impl CraftApp {
         self.updates.startup();
     }
 
+    /// Look for a newer release once the native window begins drawing, when the person allows it
+    /// (Settings → General). Home offers one that is found; no answer says nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn check_for_updates_on_start(&mut self) {
+        if self.settings.check_for_updates {
+            self.updates.check_at_start();
+        }
+    }
+
     /// Initialize UI state from the shared engine's saved settings, waiting rather than substituting defaults.
     pub fn new(engine: Arc<Engine>, hub: Arc<AiHub>) -> Self {
         // Wait for the engine if it's busy: defaults here would show Clean room and no AI, and the
@@ -748,6 +794,7 @@ impl CraftApp {
             state: UiState::default(),
             settings,
             first_frames: None,
+            renderer_set_aside: None,
             persist: true,
             headless: false,
             #[cfg(target_os = "macos")]
@@ -801,8 +848,12 @@ impl CraftApp {
             usage: Default::default(),
             session_usage: Default::default(),
             last_run: Default::default(),
+            usage_attempt: Default::default(),
             workspace: None,
             conversation_jobs: Default::default(),
+            projects_read: 0,
+            workspace_writes: Default::default(),
+            start_refused: Default::default(),
             projects: Vec::new(),
             preview: None,
             pins: Vec::new(),
@@ -835,6 +886,7 @@ impl CraftApp {
             saving: None,
             creating: None,
             signing_in: None,
+            limit_jobs: std::collections::HashMap::new(),
             sign_in_known: None,
             chat_jobs: Vec::new(),
             asking: Default::default(),
@@ -882,6 +934,26 @@ impl CraftApp {
     /// a graphics driver that crashes while presenting does so after that (#74).
     pub fn after_first_frames(&mut self, done: impl FnOnce() + Send + 'static) {
         self.first_frames = Some(FirstFrames { drawn: 0, done: Box::new(done) });
+    }
+
+    /// Windows, at start: the renderer `chosen` in Settings isn't used this start, for `why`, and the
+    /// window draws as Automatic would. Settings says so beside the choice; when it is news (the
+    /// start before this one failed with it, or its mark couldn't be saved) it is also said here.
+    pub fn renderer_choice_set_aside(&mut self, chosen: craft_anything_engine::settings::RendererChoice, why: RendererSetAside) {
+        self.renderer_set_aside = Some((chosen, why));
+        let renderer = tr(chosen.title());
+        let said = match why {
+            RendererSetAside::Failed => return,
+            RendererSetAside::JustFailed => i18n::trf(
+                "The window couldn't open with {renderer}, the renderer chosen in Settings, so Craft Anything draws it as Automatic would until you choose another one in Settings › General and start Craft Anything again.",
+                &[("renderer", &renderer)],
+            ),
+            RendererSetAside::NotRecorded => i18n::trf(
+                "Your choice of {renderer} in Settings was set aside at this start: Craft Anything couldn't save a note beside its settings, which it needs in case the window doesn't open. The window draws as Automatic would until that note can be saved.",
+                &[("renderer", &renderer)],
+            ),
+        };
+        self.toast(said, true);
     }
 
     /// Restore remembered preferences.
@@ -1204,6 +1276,7 @@ impl CraftApp {
         let title = spec.title.to_string();
         self.log(false, format!("Running {id}"));
         let chat = matches!(route, Route::Chat { .. });
+        let writes = self.changes_project_list(tool, &params);
         let job = self.jobs.spawn(title, true, move |j| {
             let detached_no_target = if detach_workspace {
                 let mut s = engine.session();
@@ -1224,6 +1297,11 @@ impl CraftApp {
             let result = engine.call(&id, params.clone(), opts);
             Ok(Done::Tool { tool: id, params, route, result, detach_workspace, detached_no_target: false })
         });
+        if writes {
+            self.workspace_writes.insert(job);
+            // A read already under way may have opened the file before this write.
+            self.refresh_projects();
+        }
         if chat {
             self.chat_jobs.push(job);
         }
@@ -1243,10 +1321,14 @@ impl CraftApp {
         self.act_with(tool, params, title, true)
     }
 
+    /// As [`CraftApp::act`], letting the caller decide whether to detach any attached build
+    /// workspace's `investigation.cany` before the tool runs. A tool that writes the open project
+    /// is tracked until it finishes, so project reads don't race it.
     pub(crate) fn act_with(&mut self, tool: &'static str, params: Value, title: String, detach_workspace: bool) -> u64 {
         let engine = self.engine.clone();
         let scope = params.clone();
-        self.jobs.spawn(title, false, move |j| {
+        let writes = self.changes_project_list(tool, &params);
+        let job = self.jobs.spawn(title, false, move |j| {
             if detach_workspace {
                 engine.session().detach_workspace_investigation();
             }
@@ -1254,7 +1336,21 @@ impl CraftApp {
             let opts = CallOptions::new(Caller::Ui).with_consent(Consent::Granted).with_cancel(j.cancel.clone()).with_progress(&progress);
             let result = engine.call(tool, params, opts).map(|o| o.to_json().get("result").cloned().unwrap_or(Value::Null));
             Ok(Done::Acted { tool, params: scope, result })
-        })
+        });
+        if writes {
+            self.workspace_writes.insert(job);
+            // A read already under way may have opened the file before this write.
+            self.refresh_projects();
+        }
+        job
+    }
+
+    /// Whether a tool call changes a project's saved entry or membership, which the project list
+    /// must read again. A write inside a project that leaves its `craft.json` alone (a pin copy,
+    /// an answer in the inbox, a usage reset) doesn't hold the list back.
+    fn changes_project_list(&self, tool: &str, params: &Value) -> bool {
+        let Some(spec) = self.engine.registry().get(tool) else { return false };
+        spec.effects.intersects(Effects::MUTATES_PROJECT) && params.get("project").and_then(Value::as_str).is_some()
     }
 
     /// Open a browser window on a website for the person to sign in to it themselves, so studies
@@ -1297,7 +1393,13 @@ impl CraftApp {
             ("project_play", Ok(v)) if !v["closed_at_once"].is_null() => self.toast(pins::quit_at_once(&v), true),
             ("project_play", Ok(_)) => self.toast(tr("Starting… it opens in its own window."), false),
             ("project_play", Err(e)) => self.toast(format!("{} {}", tr("Couldn't start it."), e.for_people()), true),
-            ("project_assets_budget" | "project_assets_allow", Ok(_)) => self.assets_changed(),
+            (
+                "project_assets_budget"
+                | "project_assets_allow"
+                | craft_anything_engine::tools::project_tools::BUILD_BUDGET_TOOL
+                | craft_anything_engine::tools::project_tools::COMMAND_LIMIT_TOOL,
+                Ok(_),
+            ) => self.assets_changed(),
             (craft_anything_engine::tools::project_tools::USAGE_RESET_TOOL, r) => self.usage_reset(r),
             ("rebuild_question_ask", r) => self.question_done(r),
             ("project_build_finish", Ok(v)) => {
@@ -1985,6 +2087,12 @@ impl CraftApp {
     /// Apply a completed background job, reporting failures and accepting picker results only for matching requests.
     fn handle_done(&mut self, done: jobs::Finished<Done>) {
         let job = done.job;
+        // A project write that just finished may have changed the open project's saved entry.
+        // A projects read started before it could hold the file from before it, so start a new
+        // one now (or when the last of several writes finishes, see `refresh_projects`).
+        if self.workspace_writes.remove(&job) {
+            self.refresh_projects();
+        }
         let checked_agent = self.agent_connection_jobs.remove(&job);
         let model_save = self.model_save_jobs.iter().find_map(|(name, id)| (*id == job).then(|| name.clone()));
         if let Some(name) = &model_save {
@@ -2004,6 +2112,7 @@ impl CraftApp {
         if self.creating == Some(job) {
             self.creating = None;
         }
+        self.limit_jobs.retain(|_, id| *id != job);
         if self.signing_in == Some(job) {
             self.signing_in = None;
         }
@@ -2079,22 +2188,43 @@ impl CraftApp {
         };
         match done {
             Done::Nothing => {}
-            Done::Projects(mut p) => {
-                p.retain(|w| self.settings.lists_project(&w.root));
-                if let Some(ws) = &self.workspace
-                    && self.settings.lists_project(&ws.root)
-                    && !p.iter().any(|w| w.root == ws.root)
-                {
-                    p.insert(0, ws.clone());
+            Done::Projects { mut projects, active, read } => {
+                // Reads can finish out of order. One that began before the newest read is
+                // already older than what the newest one will deliver, even if both began from
+                // the same workspace, so it can't put its list or active entry back.
+                if read == self.projects_read {
+                    projects.retain(|w| self.settings.lists_project(&w.root));
+                    // The disk listing is authoritative: a project deleted or moved outside the
+                    // app isn't put back from the open workspace's cached copy.
+                    // Only take the refreshed active project when it still matches the workspace
+                    // the read began with. A person-field change such as a budget through
+                    // `try_set_person` may not move `manifest.updated_ms`, so compare the
+                    // workspace itself; an unlisted active project stays as it is.
+                    let unchanged = match (active.as_deref(), &self.workspace) {
+                        (Some(snapshot), Some(current)) => snapshot == current,
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if unchanged
+                        && let Some(root) = self.workspace.as_ref().map(|ws| ws.root.clone())
+                        && let Some(refreshed) = projects.iter().find(|w| w.root == root).cloned()
+                    {
+                        self.workspace = Some(refreshed);
+                    }
+                    self.projects = projects;
+                    self.refresh_pins();
+                    if !unchanged {
+                        // The workspace changed while this read ran, so the active entry it saw
+                        // is old. Read again from the workspace as it is now.
+                        self.refresh_projects();
+                    }
                 }
-                self.projects = p;
-                self.refresh_pins();
             }
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
             Done::Created { ws, request, backend, pictures, attached, feed } => self.created(*ws, request, backend, pictures, attached, feed),
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
-            Done::ProjectAnswer { root, id, shown, result } => self.answer_written(job, root, id, shown, result),
+            Done::ProjectAnswer { root, id, shown, result, every_new_project } => self.answer_written(job, root, id, shown, result, every_new_project),
             Done::Thumb { path, image } => self.thumb_ready(path, image),
             Done::Preview { path, image } => self.preview_ready(path, image),
             Done::Tool { tool, params, route, result, detach_workspace, detached_no_target } => {
@@ -2166,7 +2296,16 @@ impl CraftApp {
                 self.agent_connections.insert(name, Some(result));
             }
             Done::Backends(snapshot) => {
-                self.apply_backends(snapshot, job, roles_saved);
+                // An agent app found by an earlier look isn't saved: with nothing set up that can
+                // build, look again, or "Automatic (Claude Code)" from setup is gone after a restart.
+                // Not when an agent app is saved: one the person turned off stays off.
+                if self.apply_backends(snapshot, job, roles_saved)
+                    && self.detected.is_none()
+                    && !self.can_build()
+                    && !self.backends.iter().any(|b| b.kind == craft_anything_ai::BackendKind::AgentCli)
+                {
+                    self.detect_backends();
+                }
             }
             Done::BackendKeys { request, keys } => {
                 if request == self.backend_keys_request {
@@ -2593,7 +2732,7 @@ impl CraftApp {
         let mut dismiss = None;
         // Where each card keeps room for its close button.
         let mut close_at = Vec::with_capacity(self.state.toasts.len());
-        egui::Area::new(egui::Id::new("toasts"))
+        egui::Area::new(egui::Id::unique("toasts"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, titlebar::HEIGHT + theme::space::SM))
             .interactable(false)
@@ -2638,7 +2777,7 @@ impl CraftApp {
                 }
             });
         for (i, slot) in close_at {
-            egui::Area::new(egui::Id::new(("toast-close", i))).order(egui::Order::Tooltip).fixed_pos(slot.min).show(ctx, |ui| {
+            egui::Area::new(egui::Id::unique(("toast-close", i))).order(egui::Order::Tooltip).fixed_pos(slot.min).show(ctx, |ui| {
                 if icons::button(ui, "x", theme::ControlSize::Small, false, "Dismiss").clicked() {
                     dismiss = Some(i);
                 }
@@ -2658,7 +2797,7 @@ impl CraftApp {
         }
         let t = theme::Tokens::get(ctx);
         let rect = ctx.content_rect();
-        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
         painter.rect_filled(rect, 0.0, t.shadow);
         let inner = rect.shrink(40.0);
         painter.rect_stroke(inner, t.radius_lg, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
@@ -2670,7 +2809,7 @@ impl CraftApp {
     }
 
     /// Keys that work on every screen: Ctrl/⌘ K for the palette, and Esc to close what's on top
-    /// (the palette, a dialog, Settings) or go back home.
+    /// (the palette, a dialog, Settings, the update window) or go back home.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let (palette, esc) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::K), i.key_pressed(egui::Key::Escape)));
         if palette {
@@ -2705,6 +2844,8 @@ impl CraftApp {
                 home::dismiss(self);
             } else if self.state.settings_open {
                 self.state.settings_open = false;
+            } else if self.updates.dismiss() {
+                // After the dialogs and Settings: they are Modals, drawn over the update window.
             } else if !matches!(self.state.screen, Screen::Home | Screen::Workbench) && !self.text_was_focused {
                 // Back to Home, unless Esc was meant for a text field. egui has already let go of
                 // the field's focus this frame, so ask the last one; the field keeps its text,
@@ -3188,6 +3329,42 @@ mod backend_snapshot_tests {
         assert_eq!(app.backends.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["New"]);
         app.handle_done(jobs::Finished { job: 3, result: Ok(snapshot(11, "Newer")) });
         assert_eq!(app.backends.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Newer"]);
+    }
+
+    /// The coding agent setup found is only remembered while the app runs. After a restart, a
+    /// backends read with nothing that can build looks on this computer again; one with a builder
+    /// set up doesn't.
+    #[test]
+    fn a_restart_with_nothing_set_up_looks_for_coding_agents_again() {
+        let snapshot = |read: u64, backends: Vec<BackendConfig>| {
+            Done::Backends(BackendSnapshot {
+                read,
+                backends,
+                builder: None,
+                extractor: None,
+                options: Default::default(),
+                replaced: Default::default(),
+                missing_key: Default::default(),
+            })
+        };
+        let mut app = demo::app(demo::engine(Mode::Experienced, true));
+        app.detected = None;
+        app.detecting = false;
+        let agent = BackendConfig {
+            name: "Fixture agent".into(),
+            kind: craft_anything_ai::BackendKind::AgentCli,
+            model: "claude-code".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
+        app.handle_done(jobs::Finished { job: 1, result: Ok(snapshot(10, vec![agent.clone()])) });
+        assert!(!app.detecting, "a builder that is set up needs no look");
+        let off = BackendConfig { enabled: false, ..agent };
+        app.handle_done(jobs::Finished { job: 2, result: Ok(snapshot(11, vec![off])) });
+        assert!(!app.detecting, "an agent app the person turned off isn't looked for and offered again");
+        app.handle_done(jobs::Finished { job: 3, result: Ok(snapshot(12, Vec::new())) });
+        assert!(app.detecting, "nothing set up can build: look for coding agents again");
     }
 
     /// #2341: opening a file (`open_path`) or website (`run_tool("web_site_open", Route::Chat)`)
