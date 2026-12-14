@@ -52,7 +52,7 @@ pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
             ui.horizontal_top(|ui| {
                 ui.set_max_height(h);
                 ui.vertical(|ui| {
-                    ui.set_width(150.0);
+                    ui.set_width(theme::SETTINGS_RAIL_W);
                     egui::ScrollArea::vertical().id_salt("settings-tabs-vertical").auto_shrink([false, false]).min_scrolled_height(h).max_height(h).show(
                         ui,
                         |ui| {
@@ -234,13 +234,15 @@ fn row_with_subtitle(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut 
         ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique(("settings-row-controls", title))), add);
     };
     let labels = |ui: &mut Ui| -> egui::Id {
-        ui.set_width(if narrow { ui.available_width() } else { 280.0 });
+        ui.set_width(if narrow { ui.available_width() } else { theme::SETTINGS_LABEL_W });
         let title = RichText::new(tr(title)).font(theme::medium(theme::BODY));
+        // A label in a left-to-right layout doesn't wrap by default: a long translated title
+        // would widen the column and push the controls right (#2857). It wraps in the column.
         let label_id = if narrow {
-            ui.label(title).id
+            ui.add(egui::Label::new(title).wrap()).id
         } else {
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), widgets::control_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(title).id
+                ui.add(egui::Label::new(title).wrap()).id
             })
             .inner
         };
@@ -342,7 +344,7 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
     }
     one_control(ui, "When a folder you pick has files", "Whether they're the app to edit in place, or material the app starts from beside them.", |ui| {
         let current = crate::folders::EXISTING_CHOICES.iter().find(|(_, v)| *v == app.settings.existing_files).map_or("Ask each time", |(l, _)| *l);
-        let r = widgets::dropdown("existing-files").selected_text(tr(current)).show_ui(ui, |ui| {
+        let r = widgets::combo(ui, widgets::dropdown("existing-files"), ui.spacing().combo_width, tr(current), |ui| {
             for (label, value) in crate::folders::EXISTING_CHOICES {
                 if widgets::menu_item(ui, app.settings.existing_files == value, tr(label)).clicked() {
                     app.settings.existing_files = value;
@@ -459,7 +461,7 @@ fn renderer(app: &mut CraftApp, ui: &mut Ui) {
         sub = format!("{said} {sub}");
     }
     one_control_with_subtitle(ui, "Draw the window with", &sub, |ui| {
-        let r = widgets::dropdown("renderer").selected_text(label(app.settings.renderer)).show_ui(ui, |ui| {
+        let r = widgets::combo(ui, widgets::dropdown("renderer"), ui.spacing().combo_width, label(app.settings.renderer), |ui| {
             for choice in RendererChoice::ALL {
                 if widgets::menu_item(ui, app.settings.renderer == choice, label(choice)).clicked() && app.settings.renderer != choice {
                     app.settings.renderer = choice;
@@ -475,7 +477,7 @@ fn language(app: &mut CraftApp, ui: &mut Ui) {
     one_control(ui, "Language", "", |ui| {
         let selected = (!app.settings.language.trim().is_empty()).then(|| crate::i18n::language_from_tag(&app.settings.language).unwrap_or("en"));
         let current = LANGUAGES.iter().find(|l| Some(l.code) == selected).map(|l| l.name).unwrap_or("System");
-        let r = widgets::dropdown("lang").selected_text(tr(current)).show_ui(ui, |ui| {
+        let r = widgets::combo(ui, widgets::dropdown("lang"), ui.spacing().combo_width, tr(current), |ui| {
             if widgets::menu_item(ui, app.settings.language.trim().is_empty(), tr("System")).clicked() {
                 app.settings.language.clear();
                 crate::i18n::set_language("");
