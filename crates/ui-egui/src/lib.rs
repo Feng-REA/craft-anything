@@ -742,6 +742,9 @@ pub struct CraftApp {
     chat_failed: bool,
     /// The person stopped the answer being worked on.
     chat_stopped: bool,
+    /// A message was sent and the end of its answer hasn't arrived. An AI can stop counting as
+    /// busy a moment before or after it says so.
+    chat_waiting: bool,
     /// Jobs whose result goes into the conversation (a first look, an answer without an AI):
     /// what the Ask screen waits on and its Stop cancels.
     chat_jobs: Vec<u64>,
@@ -887,6 +890,7 @@ impl CraftApp {
             system_notices: false,
             chat_failed: false,
             chat_stopped: false,
+            chat_waiting: false,
             view_dirty: true,
             last_view: None,
             applied_theme: None,
@@ -1878,6 +1882,7 @@ impl CraftApp {
                 None => sent,
             };
             self.raw.record_sent(&raw_view::console_agent(self.state.backend.as_deref()), &sent);
+            self.chat_waiting = true;
             c.send(&sent);
             return;
         }
@@ -1896,7 +1901,8 @@ impl CraftApp {
     /// downloads and other jobs carry on.
     pub fn stop(&mut self) {
         if let Some(c) = self.conversation.as_mut() {
-            self.chat_stopped |= c.is_busy();
+            // Not one whose end has arrived: there is nothing left to keep quiet about.
+            self.chat_stopped |= self.chat_waiting && c.is_busy();
             c.stop();
         }
         for id in &self.chat_jobs {
@@ -1933,6 +1939,7 @@ impl CraftApp {
                     // Here, not from "busy" between two frames: a short answer can begin and end in one.
                     // A turn ends this way whatever happened, so an error in it is told apart.
                     let failed = std::mem::take(&mut self.chat_failed);
+                    self.chat_waiting = false;
                     // Nothing to say about one the person stopped: they're here.
                     if !std::mem::take(&mut self.chat_stopped) {
                         self.notices.push(if failed { i18n::tr("The answer ended with an error.") } else { i18n::tr("The answer is ready.") });
@@ -2563,7 +2570,7 @@ impl CraftApp {
         // (`RunOptions::wake`), so only a slow check covers them.
         if self.view_dirty || self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() || !self.ending.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if self.runs.any_busy() {
+        } else if self.runs.any_busy() || (self.chat_waiting && self.conversation.is_some()) {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         // Dropped pictures go to the prompt box on Make or a project (videos too, on a project);
@@ -2589,6 +2596,7 @@ impl CraftApp {
     pub(crate) fn safe_to_install(&self) -> bool {
         !self.jobs.busy()
             && !self.runs.any_busy()
+            && self.ending.is_empty()
             && !self.conversation.as_ref().is_some_and(|c| c.is_busy())
             && !self.settings_dirty
             && self.save_due.is_none()
@@ -3846,8 +3854,59 @@ mod notice_tests {
             AgentEvent::TurnDone { backend: "x".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false, cost_usd: None, cost_is_estimate: false };
         let mut app = demo::app(demo::engine(Mode::Beginner, true));
         app.conversation = Some(Box::new(Answer(vec![vec![done]])));
+        app.send("go", false);
         app.stop();
         app.poll_conversation();
         assert!(app.notices.is_empty(), "{:?}", app.notices);
+    }
+
+    #[test]
+    fn stopping_as_an_answer_ends_does_not_silence_the_next_one() {
+        let done =
+            AgentEvent::TurnDone { backend: "x".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false, cost_usd: None, cost_is_estimate: false };
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.conversation = Some(Box::new(Answer(vec![vec![done.clone()], vec![done]])));
+        app.send("first", false);
+        app.poll_conversation();
+        // Still busy: the worker says the turn is done a moment before it takes the next one.
+        app.stop();
+        app.send("second", false);
+        app.poll_conversation();
+        assert_eq!(app.notices.len(), 2, "{:?}", app.notices);
+    }
+
+    /// An answer whose end hasn't arrived, from an AI that no longer counts as busy.
+    struct Unheard;
+
+    impl Conversation for Unheard {
+        fn send(&mut self, _text: &str) {}
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            Vec::new()
+        }
+        fn answer_consent(&mut self, _call_id: &str, _allow: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn the_window_looks_again_for_the_end_of_an_answer() {
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.conversation = Some(Box::new(Unheard));
+        app.send("go", false);
+        let ctx = egui::Context::default();
+        CraftApp::setup_context(&ctx);
+        // Past the first frames and whatever the app reads as it opens, when nothing else is going on.
+        let mut delay = Duration::ZERO;
+        for frame in 0..200 {
+            let raw = egui::RawInput { time: Some(f64::from(frame)), ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| app.tick(ui.ctx()));
+            output.textures_delta.clear();
+            delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.busy(), "nothing else is going on");
+        assert!(delay <= Duration::from_secs(1), "{delay:?}");
     }
 }

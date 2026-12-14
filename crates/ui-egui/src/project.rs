@@ -658,7 +658,11 @@ impl CraftApp {
             return;
         }
         self.refresh_projects();
-        for (Ending { root, .. }, _) in &finished {
+        for (Ending { root, .. }, replaced) in &finished {
+            // The drafts and notes there now are the newer run's.
+            if *replaced {
+                continue;
+            }
             let root = root.clone();
             // Every note of a finished run was read or goes next: none can be taken back now.
             self.drafts.retain(|_, d| d.root != root);
@@ -3193,6 +3197,37 @@ mod tests {
         app.poll_run();
         assert_eq!(app.notices.len(), 1, "{:?}", app.notices);
         app.runs.stop_all();
+    }
+
+    #[test]
+    fn an_end_of_a_replaced_run_leaves_the_new_runs_notes() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        runs.finishing(&ws.root);
+        app.poll_run();
+        runs.stopped(&ws.root);
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        app.runs.get(&ws.root).unwrap().add_note("Add search".into(), "Add search".into(), Vec::new());
+        app.poll_run();
+        assert_eq!(app.runs.get(&ws.root).unwrap().take_notes().len(), 1);
+        app.runs.stop_all();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_update_waits_for_what_follows_a_runs_end() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        runs.finishing(&ws.root);
+        app.poll_run();
+        runs.stopped(&ws.root);
+        assert!(!app.safe_to_install(), "a note left for the builder hasn't gone yet");
     }
 
     #[test]
