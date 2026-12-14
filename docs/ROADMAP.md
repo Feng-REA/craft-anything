@@ -1781,6 +1781,14 @@ Owner: open · Status: in progress
       setup); the watch above only ends them sooner. Run a live Hermes turn through the watch
 - [ ] A silent turn over SSH is still judged on output alone, by the idle deadline: the project's
       files are on the other computer
+- [x] A look at the project folder cut short by its 20,000-entry bound no longer reads as "no
+      change": tools' stores and caches (`silent::UNWATCHED_FOLDERS`) get a bounded glance of their
+      own, and a look still cut short (`silent::Look::Partial`) hands the turn back to the idle
+      deadline instead of ending it as `NoProgress` (#1692 review)
+- [ ] Watch the agent's process tree's CPU time as a third sign of work for a silent turn
+      (suggested in #1692). `craft_anything_platform` reports no CPU time today: it needs a reading
+      for the whole tree on Linux, macOS, Windows and FreeBSD first, and a turn waiting on a remote
+      model uses none, so it can add signs but not tell a slow answer from a stall
 
 **Approvals:**
 - [ ] **decision** One approval behaviour across agents, and whether we want an auto-approve mode
