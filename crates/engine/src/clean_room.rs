@@ -61,6 +61,8 @@ pub const TOOLS: &[&str] = &[
     "project_command_limit",
     "project_usage_reset",
     "project_rename",
+    "project_quality_check",
+    "project_quality_tighten",
     "project_duplicate",
     "project_delete",
     "project_questions_set",

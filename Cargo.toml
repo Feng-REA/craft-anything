@@ -56,6 +56,8 @@ craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "7
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
 craft-update = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
 craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+# Calendar dates for quality-mark exceptions; only today's date and date arithmetic are used.
+chrono = { version = "0.4", default-features = false, features = ["now"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"

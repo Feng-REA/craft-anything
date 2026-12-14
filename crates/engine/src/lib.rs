@@ -26,6 +26,7 @@ pub mod outputs;
 pub mod pins;
 pub mod plugins;
 pub mod project;
+pub mod quality_marks;
 pub mod questions;
 pub mod registry;
 pub mod self_test;

@@ -31,6 +31,34 @@ pub fn open_regular_file(path: &Path) -> Result<(std::fs::File, std::fs::Metadat
     Ok((file, metadata))
 }
 
+/// Open an existing regular file without following its final component if it is a link.
+pub fn open_regular_file_nofollow(path: &Path) -> Result<(std::fs::File, std::fs::Metadata), ToolError> {
+    let invalid = || ToolError::invalid(format!("{} is not a regular file", path.display()));
+    let before = std::fs::symlink_metadata(path).map_err(|e| ToolError::io(path.display(), e))?;
+    if !before.is_file() || before.file_type().is_symlink() {
+        return Err(invalid());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|e| ToolError::io(path.display(), e))?;
+    let metadata = file.metadata().map_err(|e| ToolError::io(path.display(), e))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(invalid());
+    }
+    Ok((file, metadata))
+}
+
 /// Open an owner-only regular file for an OS lock, without following a symlink or creating
 /// its parent directory. A lock file's identity must remain in place while anyone may use it.
 /// `create` is false when the existing file itself (such as an inbox request) owns the lock.
