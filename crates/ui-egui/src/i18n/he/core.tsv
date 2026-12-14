@@ -158,7 +158,7 @@ Ask about the build	שאלה על תהליך הבנייה
 Ask about the build, e.g. "where are the latest files?" Nothing changes and no build starts.	שאלה על תהליך הבנייה, למשל "איפה הקבצים העדכניים ביותר?" הפעולה אינה משנה דבר ואינה מתחילה בנייה.
 Ask about this game	שאלה על המשחק הזה
 Ask anything, e.g. "What does this program do?"	אפשר לשאול כל שאלה, למשל "מה התוכנית הזו עושה?"
-Ask before running anything	בקשת אישור לפני הפעלת כל פעולה
+Ask before running anything	בקשת אישור לפני הרצה
 Ask each time	בקשת אישור בכל פעם
 Ask first	בקשת אישור מראש
 Ask for a change	בקשת שינוי
@@ -170,7 +170,7 @@ Ask me	לשאול אותי
 Ask the agent about this	שאלה לסוכן על כך
 Ask the agent about this target. It cites evidence for every claim.	ניתן לשאול את הסוכן על היעד הזה. הוא מצרף ראיות לכל טענה.
 Ask the agent…	שאלה לסוכן…
-Ask the person	לשאול את המשתמש
+Ask the person	שאילת המשתמש
 Ask: "How does the % key work?"	שאלה: "איך פועל מקש ה-%?"
 Ask: "Is it safe to run?"	שאלה: "האם בטוח להפעיל את זה?"
 Ask: "What does it send over the internet?"	שאלה: "מה הוא שולח דרך האינטרנט?"
@@ -599,7 +599,7 @@ Pick your project's folder first.	יש לבחור תחילה את תיקיית �
 Pick your project's folder	בחירת תיקיית הפרויקט
 That folder is empty. Pick the folder your project's files are in.	תיקייה זו ריקה. יש לבחור את התיקייה שבה נמצאים קובצי הפרויקט.
 Keep going without asking	המשך עבודה ללא בקשת אישור
-Keep it	להשאיר
+Keep it	השארה
 Keep it in the sidebar to open any time, whatever later builds change.	שמירת הגרסה בסרגל הצד כדי שיהיה אפשר לפתוח אותה בכל עת, גם לאחר שינויים בתהליכי בנייה עתידיים.
 Keep the build as it is and stop offering to carry on.	השארת הבנייה כפי שהיא והפסקת ההצעה להמשיך.
 Keep this version in the sidebar to open any time.	שמירת גרסה זו בסרגל הצד לפתיחה בכל עת.
@@ -609,28 +609,28 @@ Keyed archive	ארכיון מפתחות (Keyed archive)
 Kind	סוג
 Language	שפה
 Last: {what}	אחרון: {what}
-Launch an app	להפעיל אפליקציה
+Launch an app	הפעלת אפליקציה
 Leave a few GB for the rest of your computer.	יש להשאיר כמה GB עבור שאר המחשב.
 Leave a path empty to use the managed install. We never need environment variables.	יש להשאיר נתיב ריק כדי להשתמש בהתקנה המנוהלת. לעולם איננו זקוקים למשתני סביבה.
 Leave empty to use the one Craft Anything sets up.	יש להשאיר ריק כדי להשתמש בזו ש-Craft Anything מגדירה.
-Let a project generate assets	לאפשר לפרויקט ליצור נכסים
+Let a project generate assets	הרשאה לפרויקט ליצור נכסים
 Let's go	קדימה
 Lets the builder make realistic 3D models and textures for games, {model} a model, with a {budget} budget per project.	מאפשר לבונה ליצור מודלים תלת-ממדיים וטקסטורות במראה מציאותי למשחקים, בעלות של {model} למודל ועם תקציב של {budget} לפרויקט.
 Library resolution	פענוח ספריות
 Light copy: shares big files with the project	עותק קל: משתף קבצים גדולים עם הפרויקט
 Likeness	דמיון
-Line up code and behaviour	להתאים בין הקוד להתנהגות
-Line up source with the bundle	להתאים את המקור ל-bundle
+Line up code and behaviour	התאמה בין הקוד להתנהגות
+Line up source with the bundle	התאמת המקור ל-bundle
 List Electron pages	הצגת רשימת דפי Electron
 List JEB units	הצגת רשימת יחידות JEB
 List JS runtime targets	הצגת רשימת יעדי זמן ריצה של JS
-List a Unity assets file	לפרט את תוכן קובץ ה-assets של Unity
-List a Unity bundle	לפרט את תוכן ה-bundle של Unity
+List a Unity assets file	פירוט תוכן קובץ ה-assets של Unity
+List a Unity bundle	פירוט תוכן ה-bundle של Unity
 List a game's archives	הצגת רשימת ארכיונים של משחק
 List a node's event listeners	הצגת רשימת מאזיני אירועים של צומת
 List an AI's models	הצגת רשימת מודלים של AI
-List an Unreal IoStore container	לפרט את תוכן קונטיינר ה-IoStore של Unreal
-List an Unreal pak	לפרט את תוכן קובץ ה-pak של Unreal
+List an Unreal IoStore container	פירוט תוכן קונטיינר ה-IoStore של Unreal
+List an Unreal pak	פירוט תוכן קובץ ה-pak של Unreal
 List bookmarks	הצגת רשימת סימניות
 List browser pages	הצגת רשימת דפי דפדפן
 List documents	הצגת רשימת מסמכים
@@ -648,18 +648,18 @@ List segments	הצגת רשימת מקטעים
 List shared Cutter sessions	הצגת רשימת הפעלות Cutter משותפות
 List strings	הצגת רשימת מחרוזות
 Live: the project's latest build	פעיל: הגרסה העדכנית של הפרויקט
-Load a picture	לטעון תמונה
+Load a picture	טעינת תמונה
 Load a screenshot	טעינת צילום מסך
-Load model options	לטעון אפשרויות מודל
+Load model options	טעינת אפשרויות מודל
 Loading…	טעינה…
 Log	יומן
-Look again	לבדוק שוב
-Look at a game	לבחון משחק
-Look at a website	לבחון אתר
+Look again	בדיקה חוזרת
+Look at a game	בחינת משחק
+Look at a website	בחינת אתר
 Look at the game	בחינת המשחק
-Look for AI on this computer	לחפש AI במחשב זה
-Look for game engines	לחפש מנועי משחק
-Look for projects again	לחפש פרויקטים שוב
+Look for AI on this computer	חיפוש AI במחשב זה
+Look for game engines	חיפוש מנועי משחק
+Look for projects again	חיפוש פרויקטים שוב
 Looked at everything	הכול נבדק
 Looked at part of it	חלק נבדק
 Looked at {a} of {b}	נבדקו {a} מתוך {b}
@@ -681,18 +681,18 @@ Make my own version	ליצור גרסה משלי
 Make my own version of this app	ליצור גרסה משלי של האפליקציה הזו
 Making my own thing talk to something else.	לגרום ליצירה שלי לתקשר עם משהו אחר.
 Many source files packed into one big file so an app or web page loads faster.	קובצי מקור רבים הארוזים יחד בקובץ גדול אחד כדי שאפליקציה או דף אינטרנט ייטענו מהר יותר.
-Map a HarmonyOS app	למפות אפליקציית HarmonyOS
-Map a page's module graph	למפות את גרף המודולים של דף
-Map an Android app	למפות אפליקציית Android
-Map an Apple app	למפות אפליקציית Apple
+Map a HarmonyOS app	מיפוי אפליקציית HarmonyOS
+Map a page's module graph	מיפוי גרף המודולים של דף
+Map an Android app	מיפוי אפליקציית Android
+Map an Apple app	מיפוי אפליקציית Apple
 Markdown	Markdown
 Match functions between two builds	התאמת פונקציות בין שתי בניות
-Match my pictures	להתאים לתמונות שלי
-Match static code to what ran	להתאים קוד סטטי למה שרץ
+Match my pictures	התאמה לתמונות שלי
+Match static code to what ran	התאמת קוד סטטי למה שרץ
 Maximise	הגדלה
 May I run "{title}"?	אפשר להריץ את "{title}"?
 May I {action}?	אפשר {action}?
-Measure which code ran	למדוד איזה קוד רץ
+Measure which code ran	מדידת הקוד שרץ
 Medium	בינוני
 Memory for Ghidra	זיכרון עבור Ghidra
 Minimise	מזעור
@@ -706,9 +706,9 @@ More detail	יותר פרטים
 More makes a big program's first look faster.	יותר זיכרון הופך את הבדיקה הראשונה של תוכנית גדולה למהירה יותר.
 More memory makes Ghidra's first look at a big program faster; leave some for the rest of the computer. Used from the next time Ghidra starts.	יותר זיכרון הופך את הבדיקה הראשונה של Ghidra בתוכנית גדולה למהירה יותר; חשוב להשאיר קצת לשאר המחשב. נכנס לתוקף בהפעלה הבאה של Ghidra.
 Name (optional)	שם (אופציונלי)
-Name an address	לתת שם לכתובת
+Name an address	מתן שם לכתובת
 Name at address	שם בכתובת
-Name many addresses	לתת שמות לכתובות רבות
+Name many addresses	מתן שמות לכתובות רבות
 Names the program's author gave to functions or variables that survived in the file.	שמות שיוצר התוכנית נתן לפונקציות או למשתנים ושנשמרו בקובץ.
 Needs a fal.ai key. Until then the game is built without them.	נדרש מפתח fal.ai. עד אז המשחק נבנה ללא תמונות ומודלים מותאמים אישית.
 Needs you	דרושה התערבות
@@ -758,7 +758,7 @@ Now	עכשיו
 Now: {what} ({time})	עכשיו: {what} ({time})
 Objective-C classes	מחלקות Objective-C
 Objective-C protocols	פרוטוקולים של Objective-C
-Observe a JS runtime	לעקוב אחר זמן ריצה של JS
+Observe a JS runtime	מעקב אחר זמן ריצה של JS
 Of this, {cost} was charged to an API key.	מתוך סכום זה, {cost} חויב בגין שימוש במפתח API.
 Off	כבוי
 Ollama or LM Studio on another computer, or any service that speaks the OpenAI API.	Ollama או LM Studio במחשב אחר, או כל שירות שמדבר ב-OpenAI API.
@@ -816,7 +816,7 @@ Other pages of a website studied and compared besides the one you gave.	דפים
 Overview	סקירה כללית
 Packet capture overview	סקירת לכידת מנות
 Packet fields	שדות מנה
-Page through evidence	לדפדף בין הראיות
+Page through evidence	דפדוף בין הראיות
 Part of the app got stuck, so it was stopped and the rest carried on. Your work is kept.	חלק מהאפליקציה נתקע, ולכן הוא נעצר והשאר המשיך. העבודה נשמרה.
 Part of the app is stuck. Restarting clears it, and your work is kept.	חלק מהאפליקציה תקוע. הפעלה מחדש תפתור זאת, והעבודה נשמרת.
 Part of this screen hit a bug and was skipped. Your work is safe.	חלק ממסך זה נתקל בבאג ודולג עליו. העבודה בטוחה.
@@ -839,7 +839,7 @@ Pick the app or game folder	בחירת תיקיית האפליקציה או המ
 Pick the app, game or file to rebuild	בחירת האפליקציה, המשחק או הקובץ לבנייה מחדש
 Pick the folder for this project	בחירת התיקייה עבור פרויקט זה
 Pick the game's folder	בחירת תיקיית המשחק
-Picture a program's window	לצלם את חלון התוכנית
+Picture a program's window	צילום חלון התוכנית
 Picture model	מודל תמונות
 Pictures	תמונות
 Pictures can't be saved from IoStore containers yet; you can see what's inside.	עדיין אי אפשר לשמור תמונות מתוך קונטיינרים של IoStore; אפשר לראות מה יש בפנים.
@@ -857,9 +857,9 @@ Pinned: {name}. Open it from the sidebar any time.	הגרסה הוצמדה: {nam
 Plain words, big buttons, and I'll explain everything.	מילים פשוטות, כפתורים גדולים, ואני אסביר הכול.
 Plain words, short sentences, and every technical word explained.	מילים פשוטות, משפטים קצרים, וכל מונח טכני מוסבר.
 Plan	תוכנית
-Plan connecting agent apps	לתכנן חיבור אפליקציות סוכנים
-Play a project's result	להפעיל את תוצר הפרויקט
-Play the game	לשחק במשחק
+Plan connecting agent apps	תכנון חיבור אפליקציות סוכנים
+Play a project's result	הפעלת תוצר הפרויקט
+Play the game	הפעלת המשחק
 Plugin added. Read its tools to start using them.	התוסף נוסף. יש לקרוא את הכלים שלו כדי להתחיל להשתמש בהם.
 Plugin arguments	ארגומנטים של התוסף
 Plugin command or address	פקודה או כתובת של התוסף
@@ -887,16 +887,16 @@ Purpose	מטרה
 Raise the asset budget	הגדלת תקציב הנכסים
 Raise the budget by {amount}	הגדלת התקציב ב-{amount}
 Raw machine code	קוד מכונה גולמי
-Read AI settings	לקרוא הגדרות AI
-Read a Unity game's IL2CPP metadata	לקרוא מטא-נתוני IL2CPP של משחק Unity
-Read a game's files	לקרוא קובצי משחק
-Read a project file	לקרוא קובץ פרויקט
-Read a setting	לקרוא הגדרה
-Read a text file	לקרוא קובץ טקסט
-Read an app's screen	לקרוא מסך של אפליקציה
-Read bytes	לקרוא בתים
-Read comment	לקרוא הערה
-Read inline comment	לקרוא הערה בשורה
+Read AI settings	קריאת הגדרות AI
+Read a Unity game's IL2CPP metadata	קריאת מטא-נתוני IL2CPP של משחק Unity
+Read a game's files	קריאת קובצי משחק
+Read a project file	קריאת קובץ פרויקט
+Read a setting	קריאת הגדרה
+Read a text file	קריאת קובץ טקסט
+Read an app's screen	קריאת מסך של אפליקציה
+Read bytes	קריאת בתים
+Read comment	קריאת הערה
+Read inline comment	קריאת הערה בשורה
 Read its tools	קריאת הכלים שלו
 Read pinned builds	קריאת רשימת הגרסאות המוצמדות
 Read projects	קריאת פרויקטים
@@ -1150,8 +1150,8 @@ Those aren't pictures we can use (PNG, JPEG, WebP or GIF, up to 20 MB).	אלו �
 Time spent	זמן שהושקע
 Tip: press Ctrl/⌘ K to run any tool.	טיפ: יש להקיש Ctrl/⌘ K כדי להריץ כל כלי.
 Tokens	טוקנים
-Tools may now run code from what you open without asking. Turn this back on unless you're sure.	הכלים יכולים כעת להריץ קוד מתוך התכנים שייפתחו ללא בקשת אישור. יש להפעיל מחדש את דרישת האישור אלא אם ברור שהמקור בטוח.
-Tools that run code from a target or change a phone always ask first, unless you allowed them for a project.	כלים שמריצים קוד מיעד או משנים טלפון תמיד שואלים תחילה, אלא אם התרת אותם עבור פרויקט.
+Tools may now run code from what you open without asking. Turn this back on unless you're sure.	הכלים יכולים כעת להריץ קוד מיעדים שנפתחים ללא בקשת אישור. אם אין ודאות לגבי בטיחות ההרצה, יש להפעיל מחדש את דרישת האישור.
+Tools that run code from a target or change a phone always ask first, unless you allowed them for a project.	כלים שמריצים קוד מהיעד או מבצעים שינויים בטלפון מבקשים אישור מראש, אלא אם ניתנה להם הרשאה בפרויקט.
 Trace a UI action	מעקב אחר פעולת ממשק
 Trace a feature	מעקב אחר תכונה
 Try again	ניסיון חוזר
@@ -1444,7 +1444,7 @@ Bring all to front	הבאת הכול לחזית
 Drag to give the plan more or less room; double-click to reset	גרירה נותנת לתוכנית יותר או פחות מקום; לחיצה כפולה מאפסת
 Copy the message	העתקת ההודעה
 Copy the version	העתקת הגרסה
-Choose what the builder's approvals get	בחירת אופן הטיפול באישורי הבונה
+Choose what the builder's approvals get	הגדרת מדיניות האישור לפעולות הבונה
 Reading the web	קריאה מהאינטרנט
 Other commands	פקודות אחרות
 Files outside the project	קבצים מחוץ לפרויקט
@@ -1461,7 +1461,7 @@ Approvals	אישורים
 In this project, {kind}: {choice}.	בפרויקט הזה, {kind}: {choice}.
 Couldn't change the approvals:	לא ניתן היה לשנות את האישורים:
 What the builder may do without asking you, in this project.	מה שמותר לבונה לעשות בפרויקט זה ללא בקשת אישור.
-Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	ברירת המחדל עוקבת אחרי מצב אוטומטי: כשהוא פועל, פעולות שניתן לבטל ממשיכות והשאר נדחות; כשהוא כבוי, הבונה שואל.
+Default follows Auto mode: with it on, what can be undone goes ahead and the rest is refused; with it off, the builder asks.	ברירת המחדל נקבעת לפי המצב האוטומטי: כשהוא מופעל, פעולות הפיכות מתבצעות והיתר נדחות; כשהוא כבוי, הבונה מבקש אישור.
 Connecting to {name}… {seconds} s	התחברות אל {name}… {seconds} שנ'
 Stopped adding {name}.	הוספת {name} הופסקה.
 It isn't there any more, so {program} runs in its place.	הוא כבר לא נמצא שם, ולכן {program} פועל במקומו.
