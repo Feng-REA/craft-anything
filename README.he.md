@@ -211,7 +211,6 @@ craft-anything-cli rebuild - "Add a contact form" --project-folder "<your folder
 > - **עובד היום:** אפליקציית שולחן העבודה (פשוט ומתקדם), ה-CLI ושרת ה-MCP; תהליך חקירה ← בנייה ← בדיקה ← מוכן עבור אתרים, אפליקציות ומשחקים עם Claude Code כבונה; בדיקות אתרים בשלושה רוחבי מסך; שחזורי משחקים ב-Unity, Unreal או Godot; מצב Deep עם Ghidra; תמונות ומודלי תלת-ממד מיוצרים (אופציונלי, עם מפתח fal.ai אישי); תוספים (שרתי MCP, ורכיבי WASM בבניות עם האפשרות `wasm-plugins`).
 > - **חלקי:** בנייה עם מפתחות API וסוכני קידוד אחרים (מוכן בקוד, טרם הורץ בשידור חי), בדיקות התנהגות לאפליקציות ומשחקים, וכמה כלי מנוע שנבדקו רק מול דגימות מדומות.
 > - **פורסם:** גרסאות פומביות עם מתקינים ל-Windows, macOS, Linux ו-FreeBSD מפורסמות ב-[דף הגרסאות (Releases)](https://github.com/storytold/craft-anything/releases); הן עדיין בגרסת אלפא.
-> - **הבא בתור:** השכבה המנוהלת.
 >
 > ב-[docs/STATUS.md](docs/STATUS.md) נמצאים הפירוט וכיצד כל חלק נבדק,
 > ב-[docs/tool-status.md](docs/tool-status.md) נמצאת הרשימה כלי-אחר-כלי,
@@ -241,11 +240,19 @@ craft-anything-cli rebuild - "Add a contact form" --project-folder "<your folder
 | בנייה | קובץ | הערות |
 |---|---|---|
 | אפליקציה, אוניברסלית (Apple silicon + Intel) | `craft-anything-<ver>-macos-universal.dmg` | חתומה ומאושרת נוטריזציה |
-| כלי שורת פקודה, אוניברסלי | `craft-anything-cli-<ver>-macos-universal.zip` | חתום ומאושר נוטריזציה; ראו מטה אם macOS חוסם אותו |
+| כלי שורת פקודה, אוניברסלי | `craft-anything-cli-<ver>-macos-universal.zip` | חתום ומאושר נוטריזציה; דורש בדיקה מקוונת, ולכן עדיף להשתמש בעותק שבתוך האפליקציה (מטה) |
 
-גרסאות שאחרי 0.2.0 כוללות את כלי שורת הפקודה בתוך האפליקציה, כך שבניות חדשות אינן זקוקות לקובץ ה-zip הנפרד. תצטרכו אותו רק כדי להשתמש בשורת הפקודה בלי האפליקציה.
+גרסאות שאחרי 0.2.0 כוללות את כלי שורת הפקודה בתוך האפליקציה, כך שבניות חדשות אינן זקוקות לקובץ ה-zip הנפרד. כדי להשתמש בשורת הפקודה, ניתן לקשר אל העותק שבתוך האפליקציה. הוא מכוסה בנוטריזציה של האפליקציה עצמה, כך ש-macOS פותחת אותו ללא בדיקה מקוונת:
 
-הורדה של קובץ ה-zip דרך הדפדפן עלולה להיעצר עם ההודעה "Apple could not verify craft-anything-cli" (תוכנה בודדת אינה יכולה לשאת איתה את כרטיס הנוטריזציה, ולכן macOS נדרשת לבדוק אותו מקוונת). הורדה מהמסוף אינה נבדקת בדרך זו, ולכן השתמשו בפקודות הבאות:
+```sh
+mkdir -p ~/.local/bin
+ln -sf "/Applications/Craft Anything.app/Contents/MacOS/craft-anything-cli" ~/.local/bin/craft-anything-cli
+~/.local/bin/craft-anything-cli --version
+```
+
+פקודה זו מניחה שהאפליקציה נמצאת ב-`/Applications`; אם היא מותקנת במקום אחר, יש להציב את הנתיב שלה בפקודה (את תיקיית הבית יש לכתוב כ-`$HOME`, למשל `"$HOME/Applications/Craft Anything.app/…"`: התו `~` אינו מתרחב בתוך מירכאות). `ln -sf` מחליף קובץ `craft-anything-cli` שכבר קיים ב-`~/.local/bin`, כגון קובץ מה-zip. הקישור יפסיק לעבוד אם האפליקציה תועבר או ששמה ישתנה; במקרה כזה יש להריץ את הפקודה שוב עם המיקום החדש.
+
+ה-zip הנפרד נדרש רק לשימוש בשורת הפקודה ללא האפליקציה. הורדה של קובץ ה-zip דרך הדפדפן עלולה להיעצר עם ההודעה "Apple could not verify craft-anything-cli" (תוכנה בודדת אינה יכולה לשאת איתה את כרטיס הנוטריזציה, ולכן macOS נדרשת לבדוק אותו מקוונת). הורדה מהמסוף אינה נבדקת בדרך זו, ולכן ניתן להשתמש בפקודות הבאות:
 
 ```sh
 ver=0.2.0   # החליפו בגרסה הרצויה
@@ -262,7 +269,7 @@ mv "craft-anything-cli-$ver-macos-universal/craft-anything-cli" ~/.local/bin/
 
 #### בדיקה שהורדה ל-Mac חתומה ומאושרת נוטריזציה
 
-כל גרסה ל-Mac חתומה באישור Developer ID ומאושרת נוטריזציה על ידי Apple. כדי לבדוק הורדה בעצמכם, הריצו את הפקודות הבאות במסוף (החליפו את `<ver>` בגרסה ואת הנתיבים בנתיבים שלכם):
+כל גרסה ל-Mac חתומה בתעודת Developer ID ומאושרת נוטריזציה על ידי Apple. כדי לבדוק הורדה בעצמכם, הריצו את הפקודות הבאות במסוף (החליפו את `<ver>` בגרסה ואת הנתיבים בנתיבים שלכם):
 
 ```sh
 # תמונת הדיסק: "accepted" ו-"source=Notarized Developer ID" משמעותם שהבדיקה עברה
@@ -279,14 +286,14 @@ codesign --verify --strict --verbose=2 ~/.local/bin/craft-anything-cli
 codesign -dv --verbose=4 ~/.local/bin/craft-anything-cli 2>&1 | grep Authority
 ```
 
-שורות ה-`Authority` צריכות לציין אישור מסוג "Developer ID Application". אם אחת הבדיקות נכשלת, אל תריצו את הקובץ; דווחו על כך בצירוף הפלט ותג הגרסה.
+שורות ה-`Authority` צריכות לציין תעודה מסוג "Developer ID Application". אם אחת הבדיקות נכשלת, אין להריץ את הקובץ; יש לדווח על כך בצירוף הפלט ותג הגרסה.
 
 ### Linux
 
 | פורמט | x86_64 | aarch64 (ARM64) | הערות |
 |---|---|---|---|
 | AppImage | `craft-anything-<ver>-linux-x86_64.AppImage` | `craft-anything-<ver>-linux-aarch64.AppImage` | רץ מכל מקום; מתעדכן עצמאית עם [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (קובצי `.zsync`) |
-| Flatpak | `craft-anything-<ver>-linux-x86_64.flatpak` | `craft-anything-<ver>-linux-aarch64.flatpak` | רץ בארגז חול, ולכן אינו יכול להפעיל דפדפן במחשבכם, דבר שנדרש לבדיקת אתרים (השתמשו בחבילה אחרת לכך); `flatpak install --user <file>` |
+| Flatpak | `craft-anything-<ver>-linux-x86_64.flatpak` | `craft-anything-<ver>-linux-aarch64.flatpak` | רץ בארגז חול, ולכן אינו יכול להפעיל דפדפן במחשב (הנדרש לבחינת אתרים) או להשתמש במהדרים ובשרשראות הכלים המקומיות (Rust, מהדר C, Unity או Unreal), הנדרשים לבנייה — יש להשתמש בחבילה אחרת לכך; `flatpak install --user <file>` |
 | Debian/Ubuntu | `craft-anything-<ver>-linux-x86_64.deb` | `craft-anything-<ver>-linux-aarch64.deb` | |
 | Fedora/RHEL/openSUSE | `craft-anything-<ver>-linux-x86_64.rpm` | `craft-anything-<ver>-linux-aarch64.rpm` | |
 | Tarball | `craft-anything-<ver>-linux-x86_64.tar.gz` | `craft-anything-<ver>-linux-aarch64.tar.gz` | פריסה לכל תיקייה |
@@ -296,6 +303,8 @@ codesign -dv --verbose=4 ~/.local/bin/craft-anything-cli 2>&1 | grep Authority
 קובץ ה-AppImage מכיל גם את ה-CLI: הריצו `<AppImage> --cli <command>` (לדוגמה `<AppImage> --cli mcp` עבור לקוח MCP), או צרו קישור אל ה-AppImage בשם `craft-anything-cli` והריצו אותו.
 
 ### FreeBSD
+
+גרסת FreeBSD המינימלית הנתמכת כיום היא 15.1. הארכיונים המובנים מראש נבנים כעת מול FreeBSD 15.1-STABLE; גרסאות FreeBSD ישנות יותר אינן נתמכות.
 
 | בנייה | קובץ |
 |---|---|
@@ -353,6 +362,12 @@ codesign -dv --verbose=4 ~/.local/bin/craft-anything-cli 2>&1 | grep Authority
 | <img src="https://raw.githubusercontent.com/storytold/materialcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.materialcraft.png" alt="" width="32" height="32"> | **MaterialCraft** | חומרים פרוצדורליים מבוססי צמתים | [GitHub](https://github.com/storytold/materialcraft) | [אתר](https://getartcraft.com/apps/materialcraft) |
 | <img src="https://raw.githubusercontent.com/storytold/craft-anything/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.craft-anything.png" alt="" width="32" height="32"> | **Craft Anything** | לראות איך כל תוכנה עובדת ולבנות אחת משלכם | [GitHub](https://github.com/storytold/craft-anything) | [אתר](https://getartcraft.com/apps/craft-anything) |
 | <img src="https://raw.githubusercontent.com/tangency-labs/solidcraft/main/assets/icons/app/linux/exports/hicolor/64x64/apps/io.tangencylabs.solidcraft.png" alt="" width="32" height="32"> | **SolidCraft** | תיב״ם תלת-ממד פרמטרי מבית Tangency Labs (אפליקציה קהילתית) | [GitHub](https://github.com/tangency-labs/solidcraft) | |
+| <img src="https://raw.githubusercontent.com/storytold/anicraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.anicraft.png" alt="" width="32" height="32"> | **AniCraft** | אנימציה וקטורית בדו-ממד | [GitHub: AniCraft](https://github.com/storytold/anicraft) | [אתר](https://getartcraft.com/apps/anicraft) |
+|  | **ArtCraft** | יצירת תמונות ווידאו בסיוע בינה מלאכותית | [GitHub: ArtCraft](https://github.com/storytold/artcraft) | [אתר](https://getartcraft.com/) |
+| <img src="https://raw.githubusercontent.com/storytold/craft-launcher/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.artcraft-launcher.png" alt="" width="32" height="32"> | **ArtCraft Launcher** | גילוי והתקנת אפליקציות Craft | [GitHub: ArtCraft Launcher](https://github.com/storytold/craft-launcher) | [גרסאות](https://github.com/storytold/craft-launcher/releases) |
+| <img src="https://raw.githubusercontent.com/storytold/fontcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.fontcraft.png" alt="" width="32" height="32"> | **FontCraft** | עיון, השוואה וניהול גופנים | [GitHub: FontCraft](https://github.com/storytold/fontcraft) |  |
+| <img src="https://raw.githubusercontent.com/storytold/loopcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.loopcraft.png" alt="" width="32" height="32"> | **LoopCraft** | מקצבים, תבניות ושירים | [GitHub: LoopCraft](https://github.com/storytold/loopcraft) |  |
+| <img src="https://raw.githubusercontent.com/storytold/stencilcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.stencilcraft.png" alt="" width="32" height="32"> | **StencilCraft** | עיצוב שבלונות והכנה לחיתוך | [GitHub: StencilCraft](https://github.com/storytold/stencilcraft) |  |
 
 ## רישיון וקרדיטים
 
