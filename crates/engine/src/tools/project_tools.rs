@@ -895,7 +895,9 @@ fn project_play(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
     let p: PlayParams = parse_params(params)?;
     let ws = open(&p.project)?;
     let app = ws.app_dir();
-    if crate::outputs::site_dir(&app).is_some() {
+    // A desktop build can leave a web page beside its program (#2815): the program is started
+    // when there is one; only a build with nothing but a site is sent to project_preview.
+    if crate::outputs::site_dir(&app).is_some() && crate::outputs::launch(&app, super::pin_tools::godot(ctx).as_deref()).is_none() {
         return Err(ToolError::new(ErrorCode::NotSupported, "This project made a website.").with_remediation("Use project_preview to see it."));
     }
     let out = super::pin_tools::start(ctx, &app, &crate::pins::play_log(&ws), p.another, "the finished project")?;
@@ -1304,6 +1306,30 @@ mod tests {
         assert!(err.remediation.unwrap_or_default().contains("project_preview"));
         // Playing runs the builder's code: refused without consent.
         assert!(e.call("project_play", json!({"project": ws.root}), CallOptions::new(Caller::Mcp)).is_err());
+    }
+
+    /// A desktop build that also left a web page behind starts its program; it isn't sent to the
+    /// page (#2815).
+    #[cfg(unix)]
+    #[test]
+    fn a_build_with_a_page_and_a_program_starts_the_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A desktop notes app", TargetRef::None).unwrap();
+        let app = ws.app_dir();
+        std::fs::create_dir_all(app.join("dist")).unwrap();
+        std::fs::write(app.join("dist").join("index.html"), b"<h1>notes</h1>").unwrap();
+        // A packaged program that exits at once: nothing is left running.
+        std::fs::create_dir_all(app.join("Build")).unwrap();
+        let program = app.join("Build").join("notes");
+        std::fs::write(&program, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = Engine::new(crate::testing::session());
+        let out = e
+            .call("project_play", json!({"project": ws.root}), CallOptions::new(Caller::Cli).with_consent(crate::Consent::Granted))
+            .map(|o| o.to_json()["result"].clone())
+            .unwrap();
+        assert!(out["started"].as_str().is_some_and(|s| s.ends_with("notes")), "{out}");
     }
 
     #[test]

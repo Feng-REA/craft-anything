@@ -950,6 +950,13 @@ of the names it read has a build, the project's own target folder may hold the p
 it didn't read. A workspace member glob or member manifest must report a failed read too: an
 unread member list leaves the names incomplete, so the own-target fallback still applies.
 
+**A web page opened because it was looked for first.** The Project screen and `project_play`
+checked for a built site before a program, so an Electron app bundled with Vite, which leaves
+`dist/index.html`, opened in the browser although the person asked for a desktop app (#2815).
+When a build can have more than one result, choose from what the project records about the
+request (`rebuild::opens`), not from which file a check happens to find first; when nothing
+recorded decides, say which one opens and offer the other.
+
 **More than one way to build the engine.** The CLI's `commands` listing built its own engine
 from default settings, so it missed the plugins (and the person's settings) every other command
 had. Build the engine through one function per app (`make_engine` in the CLI) and add new layers'

@@ -878,7 +878,13 @@ builder runs gets `no_permission`). These tools are available through the engine
 Godot and pinned engines. Unity and Unreal still need their vendor's installer and account:
 the tool opens an installer where supported, or reports the download page and requirements.
 `project_play` launches a built app or game with consent, `project_preview` serves a built website
-on loopback, and `project_open_folder` opens its folder. A preview lasts for the session; use
+on loopback, and `project_open_folder` opens its folder. A build with both a program and a web page
+(an Electron app bundled with Vite leaves `dist/index.html`) is opened as the person asked
+(#2815): `rebuild_status`'s `opens` and the Project screen choose from the stack the request names,
+its words ("desktop", "website"), the stack it was built with (`desktop` or `site` in
+`stacks.toml`) and a website target, in that order; when none decides, the program opens, the
+screen says so, and the other is one click away. `project_play` starts the program even beside a
+site. Pins still open the site first. A preview lasts for the session; use
 `wait` to keep a CLI preview serving until cancellation. The desktop app calls these tools too.
 
 `core_report_write` lists up to 30 distinct limitations and then says how many it omitted, in both

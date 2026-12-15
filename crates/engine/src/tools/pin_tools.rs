@@ -165,7 +165,7 @@ fn open_project(project: &Path) -> Result<Workspace, ToolError> {
 }
 
 /// The Godot a Godot project opens in.
-pub(crate) fn godot(ctx: &Ctx<'_>) -> Option<PathBuf> {
+pub fn godot(ctx: &Ctx<'_>) -> Option<PathBuf> {
     let store = ctx.session.settings.engine_store_dir();
     craft_anything_engines::game::inventory(&craft_anything_engines::game::Places::here(store))
         .best(craft_anything_engines::game::Builder::Godot)

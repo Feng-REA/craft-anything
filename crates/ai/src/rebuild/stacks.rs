@@ -35,6 +35,9 @@ pub struct Stack {
     /// Its build is a website: a project built with it and nothing to recreate is one.
     #[serde(default)]
     pub site: bool,
+    /// Its build is a program started on this computer (in a window or a console), not a website.
+    #[serde(default)]
+    pub desktop: bool,
     /// The program its build can't run without (`cargo`), and how to get it.
     #[serde(default)]
     pub program: Option<String>,

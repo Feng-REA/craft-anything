@@ -22,6 +22,9 @@
 # `site` marks a stack whose build is a website, so a project built with it and with nothing to
 # recreate is one, whatever its request says.
 #
+# `desktop` marks a stack whose build is a program started on this computer (in a window or a
+# console), not a website: when a project has both, "Open the app" starts the program.
+#
 # A `[[library]]` is a component or styling library asked for on top of a stack ("shadcn",
 # "tailwind"): its `steps` are added to the stack's for the `stacks` it works with.
 #
@@ -39,6 +42,7 @@ steps = "Use Phaser for the game. Create its browser project in app/ with Phaser
 
 [[stack]]
 name = "Bevy"
+desktop = true
 toolchains = ["Rust"]
 program = "cargo"
 program_from = "Install Rust from https://rustup.rs"
@@ -48,6 +52,7 @@ steps = "Use Bevy for the game. Put Cargo.toml and src/main.rs directly in app/,
 
 [[stack]]
 name = "Electron"
+desktop = true
 toolchains = ["Node.js"]
 asked_by = [" electron "]
 uses = ["electron"]
@@ -112,6 +117,7 @@ steps = "Use plain HTML, CSS and a little JavaScript only if the page needs it: 
 
 [[stack]]
 name = "Rust (console)"
+desktop = true
 toolchains = ["Rust"]
 program = "cargo"
 program_from = "Install Rust from https://rustup.rs"
@@ -120,6 +126,7 @@ steps = "Use Rust for a console program: create a cargo project in app/ itself (
 
 [[stack]]
 name = "Rust + macroquad"
+desktop = true
 toolchains = ["Rust"]
 program = "cargo"
 program_from = "Install Rust from https://rustup.rs"
@@ -129,6 +136,7 @@ steps = "Use Rust with macroquad (a small game library). Create a cargo project 
 
 [[stack]]
 name = "Rust + egui (eframe)"
+desktop = true
 toolchains = ["Rust"]
 program = "cargo"
 program_from = "Install Rust from https://rustup.rs"
@@ -137,18 +145,21 @@ steps = "Use Rust with eframe/egui for the window and UI. Create a cargo project
 
 [[stack]]
 name = "Unity"
+desktop = true
 engine = "unity"
 found_by = ["ProjectSettings/ProjectVersion.txt"]
 steps = "Use Unity (the editor is {editor}). Create the project in app/: Assets/, Packages/manifest.json (built-in packages unless you need more) and ProjectSettings/ProjectVersion.txt with the editor's version. Write the game in C# under Assets/Scripts/. Scenes are hard to write by hand, so build them from code: an editor script Assets/Editor/CraftBuild.cs with a static `Build()` method that creates the scene(s) under Assets/Scenes/, adds them to the build settings and builds a {player} player to app/Build/Game.{ext} with BuildPipeline.BuildPlayer, calling EditorApplication.Exit(1) when the build fails. Build with `\"{editor}\" -batchmode -quit -nographics -projectPath app -executeMethod CraftBuild.Build -logFile app/Logs/build.log` and read that log when it fails. The first run imports the project and takes a few minutes."
 
 [[stack]]
 name = "Unreal Engine"
+desktop = true
 engine = "unreal"
 found_by = ["*.uproject"]
 steps = "Use Unreal Engine (the editor is {editor}) with C++: Blueprint and level files are binary and can't be written by hand. Create app/Game.uproject (its EngineAssociation set to the installed version, one C++ module) and Source/Game/ with the module, its Build.cs and the Target.cs files. Make levels from code (a GameMode that spawns the geometry, lights and actors at start, with a small empty default map) rather than editing .umap files. Craft Anything packages it with Unreal's BuildCookRun into app/Build after each round; the first package takes a long time, so compile your C++ with the engine's build tool first and fix errors there."
 
 [[stack]]
 name = "Godot"
+desktop = true
 engine = "godot"
 found_by = ["project.godot"]
 steps = "Use Godot (the editor is {editor}) with GDScript. Create the project in app/: project.godot (config_version=5, with run/main_scene set), scenes as .tscn text files and scripts as .gd files; Godot's files are plain text, so write scenes directly. Check it with `\"{editor}\" --headless --path app --import` and then `\"{editor}\" --headless --path app --quit-after 120`, and fix every SCRIPT ERROR or ERROR line."

@@ -11,6 +11,7 @@ use crate::{CraftApp, Done, chat, icons, prompt_box, widgets};
 use craft_anything_ai::AgentEvent;
 use craft_anything_ai::rebuild::activity::{Action, ActivityNow};
 use craft_anything_ai::rebuild::feed::{self, apply};
+use craft_anything_ai::rebuild::opens::{self, Built, Opens};
 use craft_anything_ai::rebuild::{self, AppKind, KindRegistry, KindWords, Note, RebuildRun, RunEvent, RunOptions, Started, Step, Stopped, TargetKind};
 use craft_anything_engine::inbox::{Answer, Inbox, Request, RequestKind};
 use craft_anything_engine::outputs::CargoEnv;
@@ -1625,9 +1626,13 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         ui.label(RichText::new(&m.stack).color(t.text_dim));
     }
     // The one thing to do with it, as wide as the panel.
-    if outcome(app).is_some() {
+    if let Some(o) = outcome(app, ws) {
         ui.add_space(theme::space::LG);
         outcome_button(app, ui, ws, theme::ControlSize::Medium, true);
+        if !o.decided() {
+            ui.add_space(theme::space::XS);
+            ui.add(egui::Label::new(RichText::new(undecided_note()).color(t.text_dim).size(theme::SMALL)).wrap());
+        }
     }
     ui.add_space(theme::space::LG);
     if steps(app, ui, ws) {
@@ -1700,19 +1705,35 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     ui.add_space(theme::space::LG);
 }
 
-/// How to see what was made: open the built site, or start the built program.
-enum Outcome {
-    Site,
-    /// A program to start (a Godot project opens in Godot).
-    Program,
+/// How to see what was made: open the built site, or start the built program, decided as the
+/// CLI's `rebuild_status` decides it (#2815). Nothing but memory is read: the files were read on a
+/// worker into [`Facts`].
+fn outcome(app: &CraftApp, ws: &Workspace) -> Option<Opens> {
+    let site = app.preview_url().is_some() || app.facts.site;
+    // Not mid-build: a running program locks its file, so the next build couldn't replace it.
+    let program = !app.running() && app.facts.program;
+    opens::opens(&app.kinds, &ws.manifest, site, program)
 }
 
-fn outcome(app: &CraftApp) -> Option<Outcome> {
-    if app.preview_url().is_some() || app.facts.site {
-        return Some(Outcome::Site);
+/// Open one of the results.
+fn open_built(app: &mut CraftApp, ctx: &egui::Context, ws: &Workspace, b: Built) {
+    match b {
+        Built::Site => app.open_preview(ctx),
+        Built::Program => app.play(ws),
     }
-    // Not mid-build: a running program locks its file, so the next build couldn't replace it.
-    (!app.running() && app.facts.program).then_some(Outcome::Program)
+}
+
+/// The icon for one of the results.
+fn built_icon(b: Built) -> &'static str {
+    match b {
+        Built::Program => "app-window",
+        Built::Site => "external-link",
+    }
+}
+
+/// Said beside the button when nothing the project records chose between its two results.
+pub fn undecided_note() -> String {
+    tr("This build made a desktop app and a web page, and your request doesn't say which you meant, so this opens the desktop app.")
 }
 
 /// The words for what was made, from its kind, so a game never gets website examples.
@@ -1722,14 +1743,42 @@ fn outcome_words(kinds: &KindRegistry, ws: &Workspace) -> KindWords {
 }
 
 /// The button that shows the result ("Play the game"); a program starts only on this click.
+/// A build with both a program and a web page says which one it opens and offers the other.
 fn outcome_button(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, size: theme::ControlSize, wide: bool) {
-    let Some(o) = outcome(app) else { return };
+    let Some(o) = outcome(app, ws) else { return };
     let w = outcome_words(&app.kinds, ws);
-    let button = widgets::Button::new(widgets::ButtonKind::Primary, w.button).icon(Some(w.icon)).size(size);
-    if ui.add(if wide { button.wide() } else { button }).clicked() {
-        match o {
-            Outcome::Site => app.open_preview(&ui.ctx().clone()),
-            Outcome::Program => app.play(ws),
+    let both = o.other.is_some();
+    let program = o.opens == Built::Program;
+    let icon = if both { built_icon(o.opens) } else { w.icon };
+    let ctx = ui.ctx().clone();
+    let button = widgets::Button::new(
+        widgets::ButtonKind::Primary,
+        if !both {
+            w.button
+        } else if program {
+            "Open the desktop app"
+        } else {
+            "Open the web page"
+        },
+    )
+    .icon(Some(icon))
+    .size(size);
+    let mut resp = ui.add(if wide { button.wide() } else { button });
+    if !o.decided() {
+        resp = resp.on_hover_text(undecided_note());
+    }
+    if resp.clicked() {
+        open_built(app, &ctx, ws, o.opens);
+    }
+    if let Some(other) = o.other {
+        let button = widgets::Button::new(
+            widgets::ButtonKind::Ghost,
+            if other == Built::Program { "Open the desktop app instead" } else { "Open the web page instead" },
+        )
+        .icon(Some(built_icon(other)))
+        .size(size);
+        if ui.add(if wide { button.wide() } else { button }).clicked() {
+            open_built(app, &ctx, ws, other);
         }
     }
 }
@@ -1927,7 +1976,10 @@ fn feed(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, waiting: &[Note]) {
         continue_card(app, ui, ws);
     }
     // The finish line: a big, plain prompt to try what was made.
-    if !app.running() && matches!(ws.manifest.status, Status::Ready) && outcome(app).is_some() {
+    if !app.running()
+        && matches!(ws.manifest.status, Status::Ready)
+        && let Some(o) = outcome(app, ws)
+    {
         let w = outcome_words(&app.kinds, ws);
         widgets::card(&t).inner_margin(theme::pad::CARD).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1938,6 +1990,9 @@ fn feed(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, waiting: &[Note]) {
                 ui.vertical(|ui| {
                     ui.label(theme::heading(tr(w.ready), theme::CARD));
                     ui.label(RichText::new(tr("Try it out, then ask below for any changes.")).color(t.text_dim));
+                    if !o.decided() {
+                        ui.add(egui::Label::new(RichText::new(undecided_note()).color(t.text_dim).size(theme::SMALL)).wrap());
+                    }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| outcome_button(app, ui, ws, theme::ControlSize::Large, false));
             });

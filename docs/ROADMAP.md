@@ -2131,6 +2131,13 @@ Owner: open · Status: in progress
       `src/bin`-only app. Read those binaries, respect `autobins`, and cover the external-target
       and autobins cases; PR #2717
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-cargo-src-bin-programs
+- [x] A build with both a program and a web page (Electron bundled with Vite leaves
+      `dist/index.html`) opened the page although the person asked for the desktop app (#2815).
+      `rebuild::opens` chooses from the stack the request names, its words, the built stack
+      (`desktop`/`site` in `stacks.toml`) and a website target; undecided, the program opens,
+      the Project screen says so and offers the page; `rebuild_status` returns the same `opens`,
+      and `project_play` starts the program beside a site
+      — claimed: ilijachrchev, branch bugfix/2815-open-the-requested-build
 - [ ] The Rust + macroquad stack doesn't say how to save the `--screenshot` picture, so local
       models invent capture calls that don't exist and never pass the check (#2888). Give its
       steps the recipe: `get_screen_data().export_png(path)` after frame 120, its folder made
@@ -2993,6 +3000,9 @@ to the project next.
       (`CGWindowListCopyWindowInfo`) by process id, layer and on-screen, which needs no window
       names, instead of the window library that skips unnamed windows (without the permission
       macOS 14.8 gives other apps' windows without names, so the pin says "It's already open")
+- [ ] A pin of a build with both a program and a web page is still made as the site
+      (`pins.rs` checks `site_dir` first): pin what `rebuild::opens` opens, or both, as the
+      Project screen does since #2815
 - [x] How much space pins take in Settings
       — claimed: Afloat16, branch feature/r2.10-pinned-copy-storage
 

@@ -28,7 +28,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "rebuild_status",
             title: "Rebuild status",
-            summary: "Whether a project's build is running in this session (or queued, and where), its status and note, the latest check, and how many questions are waiting.",
+            summary: "Whether a project's build is running in this session (or queued, and where), its status and note, the latest check, how many questions are waiting, and what opening the result opens (`opens`: `site` with project_preview or `program` with project_play; `other` is the second result when the build has both; `why` says what chose it, `undecided` when nothing the project records did).",
             beginner: "Shows how a build is going.",
             toolset: Toolset::Projects,
             effects: Effects::READ_ONLY,
@@ -501,6 +501,10 @@ fn rebuild_status(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let mut set = runs.0.lock().unwrap_or_else(PoisonError::into_inner);
     refresh(ctx, &mut set);
     let m = &ws.manifest;
+    // What "Open the app" opens: the same choice the app makes (#2815).
+    let app = ws.app_dir();
+    let godot = craft_anything_engine::tools::pin_tools::godot(ctx);
+    let opens = super::opens::opens(&KindRegistry::built_in(), m, site_dir(&app).is_some(), launch(&app, godot.as_deref()).is_some());
     Ok(ToolOutput::Value(json!({
         "project": ws.root.display().to_string(),
         "running": set.is_running(&ws.root),
@@ -510,6 +514,7 @@ fn rebuild_status(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
         "note": m.note,
         "last_check": m.checks.last(),
         "waiting": Inbox::new(ws.inbox_dir()).pending().len(),
+        "opens": opens,
     })))
 }
 

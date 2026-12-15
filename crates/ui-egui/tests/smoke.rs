@@ -1273,6 +1273,64 @@ fn a_finished_game_offers_to_play_it() {
     assert_eq!(h.get_all_by_label("Play the game").count(), 2, "in the sidebar and on the ready card");
 }
 
+/// A finished project whose build left both a web page and a packaged program (never started
+/// here: nothing is clicked), on the Project screen once the worker has read both.
+fn finished_with_page_and_program(request: &str, stack: &str) -> (tempfile::TempDir, Harness<'static, CraftApp>) {
+    use craft_anything_engine::workspace::{Status, TargetRef, Workspace};
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Notes", request, TargetRef::None).unwrap();
+    let app = ws.app_dir();
+    std::fs::create_dir_all(app.join("dist")).unwrap();
+    std::fs::write(app.join("dist/index.html"), "<h1>notes</h1>").unwrap();
+    std::fs::create_dir_all(app.join("Build")).unwrap();
+    let exe = app.join("Build").join(if cfg!(windows) { "notes.exe" } else { "notes" });
+    std::fs::write(&exe, "x").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    ws.manifest.stack = stack.into();
+    ws.manifest.status = Status::Ready;
+    ws.save().unwrap();
+    let mut h = harness(move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.workspace = Some(ws);
+        a.state.screen = Screen::Project;
+        a
+    });
+    assert!(wait(&mut h, |a| a.facts.program && a.facts.site));
+    h.run_steps(2);
+    (d, h)
+}
+
+/// #2815: a desktop app that also left a web page behind opens as the desktop app, and the page
+/// is offered beside it.
+#[test]
+fn a_desktop_request_with_a_page_too_opens_the_desktop_app() {
+    let (_d, h) = finished_with_page_and_program("Make a desktop notes app", "Electron");
+    assert_eq!(h.get_all_by_label("Open the desktop app").count(), 2, "in the sidebar and on the ready card");
+    assert_eq!(h.get_all_by_label("Open the web page instead").count(), 2);
+    assert_eq!(h.query_all_by_label_contains("doesn't say which you meant").count(), 0, "the request decided it");
+}
+
+/// A request that doesn't say which one says what the button opens and offers the other.
+#[test]
+fn an_undecided_build_with_a_page_and_a_program_says_which_it_opens() {
+    let (_d, h) = finished_with_page_and_program("Add a search box", "Builder's choice");
+    assert_eq!(h.get_all_by_label("Open the desktop app").count(), 2);
+    assert_eq!(h.get_all_by_label("Open the web page instead").count(), 2);
+    assert_eq!(h.query_all_by_label_contains("doesn't say which you meant").count(), 2, "beside the button in the sidebar and on the ready card");
+}
+
+/// A website request opens the page and offers the program.
+#[test]
+fn a_website_request_with_a_program_too_opens_the_page() {
+    let (_d, h) = finished_with_page_and_program("Make a website for my bakery", "Builder's choice");
+    assert_eq!(h.get_all_by_label("Open the web page").count(), 2);
+    assert_eq!(h.get_all_by_label("Open the desktop app instead").count(), 2);
+}
+
 #[test]
 fn a_finished_build_can_be_pinned_and_opened_from_the_sidebar() {
     use craft_anything_engine::workspace::{Status, TargetRef, Workspace};
