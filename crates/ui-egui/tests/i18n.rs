@@ -284,7 +284,6 @@ fn smallest_harness(dir: &Path, lang: Option<(&str, &str)>, prepare: impl FnOnce
     let dir = dir.to_path_buf();
     let custom = lang.map(|(code, cat)| (code.to_string(), cat.to_string()));
     Harness::builder().with_size(egui::vec2(760.0, 520.0)).with_max_steps(32).build_eframe(move |cc| {
-        CraftApp::setup_context(&cc.egui_ctx);
         let engine = demo::engine(Mode::Beginner, true);
         {
             let mut session = engine.session();
@@ -299,6 +298,8 @@ fn smallest_harness(dir: &Path, lang: Option<(&str, &str)>, prepare: impl FnOnce
         } else {
             i18n::set_language("en");
         }
+        // Match `apps/craft-anything/src/main.rs`: apply the language before installing fonts.
+        CraftApp::setup_context(&cc.egui_ctx);
         prepare(&mut app);
         app
     })
@@ -483,7 +484,8 @@ fn text_shapes(h: &Harness<'static, CraftApp>) -> Vec<(String, egui::Rect)> {
 }
 
 /// Verify an LTR language renders identically at 760×520 before and after visiting RTL, with
-/// `Style::right_to_left == false`.
+/// `Style::right_to_left == false`. Note: this compares shapes within this build only (before and
+/// after an RTL round-trip), not against a separate pre-change baseline build.
 fn ltr_screens_and_wrapped_label_unchanged(dir: &Path) {
     let width = 760.0;
 
@@ -537,7 +539,7 @@ fn ltr_screens_and_wrapped_label_unchanged(dir: &Path) {
 }
 
 /// Exercise a live `en -> he (RTL) -> en (LTR)` transition on a single `CraftApp` + `egui::Context`
-/// so `CraftApp::update`'s font/style reset is verified directly rather than only fresh startups.
+/// so `CraftApp::update`'s direction reset is verified directly rather than only fresh startups.
 fn live_ltr_rtl_ltr_transition_on_single_context(dir: &Path) {
     let mut live = smallest_harness(&dir.join("live-transition-settings"), None, |app| {
         demo::fill_projects(app);
@@ -551,8 +553,9 @@ fn live_ltr_rtl_ltr_transition_on_single_context(dir: &Path) {
     }
     let before_shapes = text_shapes(&live);
 
-    // Switch live to Hebrew (RTL) on the same harness.
+    // Switch live to Hebrew (RTL) on the same harness (matching Settings' font reinstall).
     craft_anything_ui_egui::testing::set_custom_catalog("he", MINI_HE_CATALOG);
+    craft_anything_ui_egui::theme::install_fonts(&live.ctx);
     live.run_steps(3);
     assert!(i18n::is_rtl());
     assert!(live.ctx.global_style().right_to_left, "expected live transition to enable Style::right_to_left");
@@ -565,8 +568,9 @@ fn live_ltr_rtl_ltr_transition_on_single_context(dir: &Path) {
         "expected visible Hebrew text shapes after live RTL switch"
     );
 
-    // Switch live back to English (LTR) on the same harness.
+    // Switch live back to English (LTR) on the same harness (matching Settings' font reinstall).
     i18n::set_language("en");
+    craft_anything_ui_egui::theme::install_fonts(&live.ctx);
     live.run_steps(3);
     assert!(!i18n::is_rtl());
     assert!(!live.ctx.global_style().right_to_left, "expected live transition back to disable Style::right_to_left");

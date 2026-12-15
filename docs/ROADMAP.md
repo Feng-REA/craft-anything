@@ -2925,12 +2925,12 @@ Owner: maintainers · Status: in progress
 First right-to-left language support (Hebrew and the shared RTL text, chrome, and font pipeline).
 - [x] Core right-to-left UI support on `storytold/egui 0.37` and `craft-ui`: `is_rtl_code`/`is_rtl`
       detection, legacy `iw` → `he` normalisation, `egui::Style::right_to_left` widget chrome
-      mirroring and runtime `craft-ui` font/direction refresh on language switches (`tr()`/`trf()`
-      kept in logical Unicode order for UAX #9 shaping, accessibility, search, and native menus),
-      plus 760×520 minimum-window RTL/LTR layout and BiDi glyph-order checks — claimed: hrb9,
-      branch feat/hebrew-i18n-and-rtl; PR #2181
-- [ ] Hebrew (`he`) UI catalog and language registration in `LANGUAGES` (follow-up PR #2373 on
-      top of #2181)
+      mirroring and runtime direction refresh on language switches (`tr()`/`trf()` kept in logical
+      Unicode order for UAX #9 shaping, accessibility, search, and native menus), plus 760×520
+      minimum-window RTL/LTR layout and BiDi glyph-order checks — claimed: hrb9, branch
+      feat/hebrew-i18n-and-rtl; PR #2181
+- [ ] Hebrew (`he`) UI catalog in `storytold/craft-i18n` and language registration in `LANGUAGES`
+      (follow-up PR on top of #2181)
 - [ ] Mixed-direction prose formatting and RTL directional attributes in complex feed/log views
 - [ ] Right-to-left text editing ergonomics and alignment polish across prompt and search inputs
 - [ ] Full right-to-left screen layout review (sidebar placement, directional icons, and panel

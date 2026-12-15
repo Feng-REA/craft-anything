@@ -727,7 +727,6 @@ pub struct CraftApp {
     view_dirty: bool,
     last_view: Option<Instant>,
     applied_theme: Option<ThemeKind>,
-    applied_language: String,
     /// The system's light or dark appearance, read each frame: the System theme follows it.
     system_theme: Option<egui::Theme>,
     started: bool,
@@ -854,7 +853,6 @@ impl CraftApp {
             view_dirty: true,
             last_view: None,
             applied_theme: None,
-            applied_language: String::new(),
             system_theme: None,
             started: false,
         };
@@ -2452,12 +2450,9 @@ impl CraftApp {
             theme::apply(ctx, want);
             self.applied_theme = Some(want);
         }
-        let want_lang = i18n::language();
         let want_rtl = i18n::is_rtl();
-        if self.applied_language != want_lang || ctx.global_style().right_to_left != want_rtl {
-            theme::install_fonts(ctx);
+        if ctx.global_style().right_to_left != want_rtl {
             ctx.all_styles_mut(|s| s.right_to_left = want_rtl);
-            self.applied_language = want_lang;
         }
         self.take_finished_jobs();
         if let Some(url) = self.open_url.take() {
