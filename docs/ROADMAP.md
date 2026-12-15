@@ -523,8 +523,12 @@ Every round spends the person's money or quota. One that can't do anything shoul
       the run's tokens, and a cost only where it can be attributed. The app adds up the run's
       `TurnDone` events (`usage::RunTally`) and shows a cost only when every turn reported its
       own; otherwise tokens only, saying why — PR #2236
-- [ ] The Try again line is kept in memory only: after a restart the error card has no line, and
-      the CLI and MCP see each turn's `TurnDone` but no run total
+- [x] The Try again line is kept in memory only: after a restart the error card has no line, and
+      the CLI and MCP see each turn's `TurnDone` but no run total — `usage.json` version 4 keeps
+      `last_run` with the attempt id it belongs to; the build run's agent turns (the builder's and
+      any extractor's) add to it, a question does not, a
+      new attempt clears it and gets a new id, the app reads it after a restart, and `project_show`
+      exposes it — PR #2820
 - [x] **decision** A spending limit on builds (#399): a model that changes code without ever
       running a build isn't caught by the stops above. Decided: each project gets a spending
       limit for builds billed to an API key, on by default at $10. Subscription and local-model
@@ -562,10 +566,18 @@ Every round spends the person's money or quota. One that can't do anything shoul
 - [ ] Hold a coding agent run over SSH to the limit: ask the agent on the other computer what it
       is billed to (its sign-in check, run over ssh) and hold it as a local one. Until then the
       project page, Settings and the feed say the limit doesn't hold it
-- [ ] Send an output bound on OpenAI-compatible services, so an answer can't run past the size
-      its spending hold priced: today only OpenRouter's requests carry one (after it says what a
-      key can afford, clamped to the request's bound), and servers differ on the field
-      (`max_tokens`, `max_completion_tokens`), so each needs checking before it is sent
+- [x] Send an output bound on OpenAI-compatible services, so an answer can't run past the size
+      its spending hold priced: every request to a remote one (OpenAI, Gemini, OpenRouter and any
+      other service) carries the request's bound as `max_tokens` (`max_completion_tokens` at
+      OpenAI's own address), or less once the service says
+      it takes or affords less; a server on this computer or its network gets none, as nothing is
+      held for it. A service that refuses `max_tokens` or names `max_completion_tokens` is asked
+      again with that field; one that says the bound is too large is asked again at the most it
+      states (once), or with no bound when it states none, as its own limit is then under ours;
+      a request too long for the context with the bound counted in is asked again without one,
+      as the room left is under the bound. Each change is learned once per run. Still not held:
+      a service that refuses both fields runs unbounded (a warning is logged), and one that
+      silently ignores `max_tokens` can't be told apart from one that honours it
 - [ ] Check live that the stop fires on a real API-backend build and the message reads well. It
       fired on a local Ollama build (the same built-in loop) after two turns that changed nothing
       in `app/` ("The build stopped after two builder turns changed no files in app/…"); an
@@ -689,6 +701,10 @@ Every round spends the person's money or quota. One that can't do anything shoul
       `r5.3-build-spending-limit.md`, and `r5.3-limit-cards.md` for the cards)
 - [ ] Watch a real long build step (a Claude Code subagent's `find /` on Windows, as in #2429) and
       check the note appears once, names the command, and stops after Pause
+- [x] The command limit's note on a builder that has our tools (Codex, OpenCode) says the limit
+      reaches the commands it runs through Craft Anything, as Codex builds do since #2864, and not
+      its own shell commands; it said the limit reached none of them (#2973) — claimed:
+      justinjohn0306, branch bugfix/r5.3-codex-limit-note
 
 ### R5.4 Local models can build
 Owner: open · Status: todo
@@ -1605,6 +1621,11 @@ Owner: open · Status: in progress
       person is shown "HTTP 503" instead of OpenCode's reason (#1859). Read the typed answer from
       stdout, retry on it, and name its message in the error
       — claimed: justinjohn0306, branch bugfix/r2.2-opencode-503-stdout
+- [ ] OpenCode 2.4+ fills a new private server's model list in stages: empty, then only its own
+      free models, then the person's providers. Discovery took the first non-empty list, so
+      Settings → AI and `ai model` never showed the person's own models (#2876). Ask until the
+      list has stayed the same for a second
+      — claimed: justinjohn0306, branch bugfix/r2.2-opencode-staged-models
 - [x] `docs/opencode.md` says "OpenCode V2" but not where to get it: OpenCode's install script
       and npm's `opencode-ai` give the 1.x line, whose `run` has no `--standalone` (npm's
       `@opencode/cli` is 2.x), so the check before a build
@@ -1672,6 +1693,10 @@ Owner: open · Status: in progress
       approve that tool in Codex's own `config.toml` instead, and keep the setup hint for the tools
       setup approves (`AGENT_APP_PREAPPROVED_TOOLS`)
       — claimed: FuryNocturn, branch bugfix/r2.2-codex-blocked-tool-hint
+- [ ] Codex (#1867): a Codex build refused `build_command_run`, so it couldn't run `npm install`
+      or any build command and stopped with the build unchecked. Approve it on Codex's side for
+      builds only; Craft Anything's own approval still judges each command, as for other builders
+      — claimed: justinjohn0306, branch bugfix/r2.2-codex-build-commands
 - [x] Codex's approval guidance now adds the tool inside the inline `tools` table setup writes;
       the dotted-table form failed with "cannot extend value of type inline table with a dotted
       key" (#1867). A config-shape regression keeps the hint and the generated table valid.
@@ -2106,6 +2131,23 @@ Owner: open · Status: in progress
       `src/bin`-only app. Read those binaries, respect `autobins`, and cover the external-target
       and autobins cases; PR #2717
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-cargo-src-bin-programs
+- [ ] The Rust + macroquad stack doesn't say how to save the `--screenshot` picture, so local
+      models invent capture calls that don't exist and never pass the check (#2888). Give its
+      steps the recipe: `get_screen_data().export_png(path)` after frame 120, its folder made
+      first (`export_png` panics without it), then exit, and say that `root_ui()` widgets aren't in
+      that picture
+      — claimed: justinjohn0306, branch bugfix/r2.7-macroquad-screenshot
+- [x] On Linux a Unity build's check never passed: the steps ask for `Build/Game.x86_64`, but
+      `is_program` only took files with no extension, so the player was never found (#2898).
+      A program with the exec bit may now end in `.x86_64` too
+      — claimed: justinjohn0306, branch bugfix/r2.7-linux-unity-player
+- [x] `--build-with rust` (the Rust game default) built a console request as a macroquad game, and a
+      console request with no `--build-with` got a windowed egui app: only a Deep look at a target
+      could pick "Rust (console)" (#2920). A console or app request now gets that stack of an engine
+      id's toolchain (Unity, Unreal and Godot keep theirs; a request naming no kind keeps the
+      game default), and the app kind takes "console program", "command line", "CLI" and "terminal
+      app" requests as console ones
+      — claimed: justinjohn0306, branch bugfix/r2.7-build-with-rust-console
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
@@ -2890,6 +2932,16 @@ Gaps found while using the app for real projects.
 - [ ] The local builder's core tool list (`LOCAL_BUILDER_CORE`, `crates/ai/src/agent.rs`) names
       `rebuild_words`, `assets_spent` and `assets_note`, which are functions, not tools. Drop them,
       and test that every name in the list is a registered tool (found reviewing #503)
+- [ ] One build lock per project across processes: a CLI `rebuild` start must not clear a desktop
+      run's saved `last_run` tally, and two processes must not build one project at once. Needed by
+      R2.11 and by R5.3's Try again line (review of #2820)
+- [ ] A portable copy (`portable.txt`) or one run with `CRAFT_ANYTHING_CONFIG_DIR` saves its
+      window state (last project, unsent Make request and chat text) to the per-user `app.ron`,
+      shared with the installed app and every other copy (#2893). Save it in that config dir
+      — claimed: justinjohn0306, branch bugfix/r2.9-portable-ui-state
+- [x] Esc closes the Check for Updates window, after Settings or a dialog drawn over it; only the
+      mouse could close it (#2957). An update that is installing keeps it open
+      — claimed: justinjohn0306, branch bugfix/r2.9-esc-update-window
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress

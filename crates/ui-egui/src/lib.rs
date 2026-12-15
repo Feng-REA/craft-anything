@@ -53,7 +53,7 @@ pub mod workbench;
 use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendOptions, Conversation, Detected};
 use craft_anything_engine::evidence::{ErrorCode, Evidence, ToolError, Unknown};
 use craft_anything_engine::tools::site_sign_in::{self, SIGN_IN_TOOL, SIGN_OUT_TOOL};
-use craft_anything_engine::{CallOptions, Caller, Consent, Engine, Mode, Settings, TargetKind, ToolOutput, clean_room};
+use craft_anything_engine::{CallOptions, Caller, Consent, Effects, Engine, Mode, Settings, TargetKind, ToolOutput, clean_room};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use state::{CenterTab, ChatItem, ConsentAnswer, Fill, GameJob, RailKind, Screen, UiState};
@@ -309,8 +309,13 @@ pub enum Done {
         /// draft edited while the SSH check runs is newer than this and must not be cleared.
         submitted_command: Option<String>,
     },
-    /// The projects folder was listed.
-    Projects(Vec<craft_anything_engine::workspace::Workspace>),
+    /// The projects folder was listed, with the active workspace it saw when the read began,
+    /// and the read's place in the order they started (`read`).
+    Projects {
+        projects: Vec<craft_anything_engine::workspace::Workspace>,
+        active: Option<Box<craft_anything_engine::workspace::Workspace>>,
+        read: u64,
+    },
     /// A new project's folder was made (see `CraftApp::start_make`).
     Created {
         ws: Box<craft_anything_engine::workspace::Workspace>,
@@ -635,10 +640,23 @@ pub struct CraftApp {
     pub session_usage: craft_anything_engine::workspace::ProjectUsage,
     /// What each project's latest run has used so far, shown beside Try again when it fails.
     last_run: std::collections::HashMap<PathBuf, usage::RunTally>,
+    /// The latest saved build attempt a run reported, kept so a late TurnDone carries the
+    /// attempt from when the run saved it, not when the UI received the event.
+    usage_attempt: std::collections::HashMap<PathBuf, u64>,
     /// The project shown on the Project screen.
     pub workspace: Option<craft_anything_engine::workspace::Workspace>,
     /// Conversation reads and answer writes never wait for the filesystem while drawing.
     conversation_jobs: project::ConversationJobs,
+    /// The newest projects read started. Reads can finish out of order, so one that began
+    /// earlier must not put its older list (or active workspace) back over a newer one.
+    projects_read: u64,
+    /// Project-list writes this app started but hasn't seen finish, by job. A projects read
+    /// started while one is in flight could see a project's entry from before it, so no read
+    /// starts until the last write finishes (see `refresh_projects` and `handle_done`).
+    workspace_writes: std::collections::HashSet<u64>,
+    /// Projects whose last local start was refused, so the previous failure's Try again line
+    /// isn't shown on the refusal card. A start that begins clears it.
+    start_refused: std::collections::HashSet<PathBuf>,
     /// Every project in the projects folder, newest first.
     pub projects: Vec<craft_anything_engine::workspace::Workspace>,
     /// A preview server for a project opened without a run.
@@ -754,6 +772,15 @@ impl CraftApp {
         self.updates.startup();
     }
 
+    /// Look for a newer release once the native window begins drawing, when the person allows it
+    /// (Settings → General). Home offers one that is found; no answer says nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn check_for_updates_on_start(&mut self) {
+        if self.settings.check_for_updates {
+            self.updates.check_at_start();
+        }
+    }
+
     /// Initialize UI state from the shared engine's saved settings, waiting rather than substituting defaults.
     pub fn new(engine: Arc<Engine>, hub: Arc<AiHub>) -> Self {
         // Wait for the engine if it's busy: defaults here would show Clean room and no AI, and the
@@ -825,8 +852,12 @@ impl CraftApp {
             usage: Default::default(),
             session_usage: Default::default(),
             last_run: Default::default(),
+            usage_attempt: Default::default(),
             workspace: None,
             conversation_jobs: Default::default(),
+            projects_read: 0,
+            workspace_writes: Default::default(),
+            start_refused: Default::default(),
             projects: Vec::new(),
             preview: None,
             pins: Vec::new(),
@@ -1250,6 +1281,7 @@ impl CraftApp {
         let title = spec.title.to_string();
         self.log(false, format!("Running {id}"));
         let chat = matches!(route, Route::Chat { .. });
+        let writes = self.changes_project_list(tool, &params);
         let job = self.jobs.spawn(title, true, move |j| {
             let detached_no_target = if detach_workspace {
                 let mut s = engine.session();
@@ -1270,6 +1302,11 @@ impl CraftApp {
             let result = engine.call(&id, params.clone(), opts);
             Ok(Done::Tool { tool: id, params, route, result, detach_workspace, detached_no_target: false })
         });
+        if writes {
+            self.workspace_writes.insert(job);
+            // A read already under way may have opened the file before this write.
+            self.refresh_projects();
+        }
         if chat {
             self.chat_jobs.push(job);
         }
@@ -1289,10 +1326,14 @@ impl CraftApp {
         self.act_with(tool, params, title, true)
     }
 
+    /// As [`CraftApp::act`], letting the caller decide whether to detach any attached build
+    /// workspace's `investigation.cany` before the tool runs. A tool that writes the open project
+    /// is tracked until it finishes, so project reads don't race it.
     pub(crate) fn act_with(&mut self, tool: &'static str, params: Value, title: String, detach_workspace: bool) -> u64 {
         let engine = self.engine.clone();
         let scope = params.clone();
-        self.jobs.spawn(title, false, move |j| {
+        let writes = self.changes_project_list(tool, &params);
+        let job = self.jobs.spawn(title, false, move |j| {
             if detach_workspace {
                 engine.session().detach_workspace_investigation();
             }
@@ -1300,7 +1341,21 @@ impl CraftApp {
             let opts = CallOptions::new(Caller::Ui).with_consent(Consent::Granted).with_cancel(j.cancel.clone()).with_progress(&progress);
             let result = engine.call(tool, params, opts).map(|o| o.to_json().get("result").cloned().unwrap_or(Value::Null));
             Ok(Done::Acted { tool, params: scope, result })
-        })
+        });
+        if writes {
+            self.workspace_writes.insert(job);
+            // A read already under way may have opened the file before this write.
+            self.refresh_projects();
+        }
+        job
+    }
+
+    /// Whether a tool call changes a project's saved entry or membership, which the project list
+    /// must read again. A write inside a project that leaves its `craft.json` alone (a pin copy,
+    /// an answer in the inbox, a usage reset) doesn't hold the list back.
+    fn changes_project_list(&self, tool: &str, params: &Value) -> bool {
+        let Some(spec) = self.engine.registry().get(tool) else { return false };
+        spec.effects.intersects(Effects::MUTATES_PROJECT) && params.get("project").and_then(Value::as_str).is_some()
     }
 
     /// Open a browser window on a website for the person to sign in to it themselves, so studies
@@ -2037,6 +2092,12 @@ impl CraftApp {
     /// Apply a completed background job, reporting failures and accepting picker results only for matching requests.
     fn handle_done(&mut self, done: jobs::Finished<Done>) {
         let job = done.job;
+        // A project write that just finished may have changed the open project's saved entry.
+        // A projects read started before it could hold the file from before it, so start a new
+        // one now (or when the last of several writes finishes, see `refresh_projects`).
+        if self.workspace_writes.remove(&job) {
+            self.refresh_projects();
+        }
         let checked_agent = self.agent_connection_jobs.remove(&job);
         let model_save = self.model_save_jobs.iter().find_map(|(name, id)| (*id == job).then(|| name.clone()));
         if let Some(name) = &model_save {
@@ -2132,16 +2193,37 @@ impl CraftApp {
         };
         match done {
             Done::Nothing => {}
-            Done::Projects(mut p) => {
-                p.retain(|w| self.settings.lists_project(&w.root));
-                if let Some(ws) = &self.workspace
-                    && self.settings.lists_project(&ws.root)
-                    && !p.iter().any(|w| w.root == ws.root)
-                {
-                    p.insert(0, ws.clone());
+            Done::Projects { mut projects, active, read } => {
+                // Reads can finish out of order. One that began before the newest read is
+                // already older than what the newest one will deliver, even if both began from
+                // the same workspace, so it can't put its list or active entry back.
+                if read == self.projects_read {
+                    projects.retain(|w| self.settings.lists_project(&w.root));
+                    // The disk listing is authoritative: a project deleted or moved outside the
+                    // app isn't put back from the open workspace's cached copy.
+                    // Only take the refreshed active project when it still matches the workspace
+                    // the read began with. A person-field change such as a budget through
+                    // `try_set_person` may not move `manifest.updated_ms`, so compare the
+                    // workspace itself; an unlisted active project stays as it is.
+                    let unchanged = match (active.as_deref(), &self.workspace) {
+                        (Some(snapshot), Some(current)) => snapshot == current,
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if unchanged
+                        && let Some(root) = self.workspace.as_ref().map(|ws| ws.root.clone())
+                        && let Some(refreshed) = projects.iter().find(|w| w.root == root).cloned()
+                    {
+                        self.workspace = Some(refreshed);
+                    }
+                    self.projects = projects;
+                    self.refresh_pins();
+                    if !unchanged {
+                        // The workspace changed while this read ran, so the active entry it saw
+                        // is old. Read again from the workspace as it is now.
+                        self.refresh_projects();
+                    }
                 }
-                self.projects = p;
-                self.refresh_pins();
             }
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
@@ -2751,7 +2833,7 @@ impl CraftApp {
     }
 
     /// Keys that work on every screen: Ctrl/⌘ K for the palette, and Esc to close what's on top
-    /// (the palette, a dialog, Settings) or go back home.
+    /// (the palette, a dialog, Settings, the update window) or go back home.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let (palette, esc) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::K), i.key_pressed(egui::Key::Escape)));
         if palette {
@@ -2786,6 +2868,8 @@ impl CraftApp {
                 home::dismiss(self);
             } else if self.state.settings_open {
                 self.state.settings_open = false;
+            } else if self.updates.dismiss() {
+                // After the dialogs and Settings: they are Modals, drawn over the update window.
             } else if !matches!(self.state.screen, Screen::Home | Screen::Workbench) && !self.text_was_focused {
                 // Back to Home, unless Esc was meant for a text field. egui has already let go of
                 // the field's focus this frame, so ask the last one; the field keeps its text,

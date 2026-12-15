@@ -464,6 +464,12 @@ with $35 left of its daily limit was refused with 402 before the model ran (#121
 bills or reserves by a request's limits, find out what it assumes when one is missing; when it says
 what it can afford, ask again within that.
 
+**Our own words in an error are read as the service's.** A `ToolError` from `http::status_error`
+reads "<label> answered <status>: <what the service said>", so reading the most a service takes
+from it as "the largest number below what we sent" read the status, 400, as that most when the
+service named none (R5.3). Read a number from the service's own words, after the prefix, and only
+a standalone one: digits in a model's name ("gpt-4o-2024-08-06") or a size ("32k") aren't one.
+
 **A router that picks the provider for you.** OpenRouter sends each request to one of several
 upstream providers, and a provider without tool calling answered 400 "Provider returned error"
 (#369), which said nothing the person could act on. For a service that routes, say in the request
@@ -836,6 +842,12 @@ an installed app. When a reader takes literal values, anything that may add or r
 (spreads, computed keys, later writes) makes the result unknown, never the default; and check new
 readers on real, minified inputs, not only on the shapes the tests were written for.
 
+**A link that a screen reader heard as plain text.** The shared link widget was a clickable
+`Label`, so its role was text (#2813); egui's own `Link` fixed that only where labels can't be
+selected, because egui's text selection sets a selectable link's role back to text. Turn label
+selection off around a link, and check roles in the accessibility tree on a screen where text is
+selectable, not only on one where it isn't.
+
 **A naming scheme that clients can't accept.** Dotted tool ids (`web.page.capture`) were decided
 before checking that MCP clients and model APIs allow only `[A-Za-z0-9_-]` in tool names. Check
 external constraints (protocols, APIs, file systems) before fixing a public contract.
@@ -1022,6 +1034,12 @@ sizes, and titles sat above the control's middle. Every control takes its height
 (which also clears a parent's text style), one-line fields through `widgets::field`, rows through
 `control_row`/`control_line`, and a link beside small text through `link_sized`. Measure the
 rendered pixels of a whole screen in both modes, not one control.
+It happened again on the project page (#2943): a build limit's name and egui's own drop-down sat
+in a wrapping row, which doesn't move a drop-down to the next line, and an action row took its
+whole label in some translations, so the side panel's cards ran past it. egui trims a right
+`Panel` that grew past its size from its left edge, so the feed was drawn over the panel's left
+edge rather than the panel being cut on the right. `tests/side_panel.rs` checks the panel in
+every language.
 
 **Long content above a fixed prompt box.** Answers to questions were cards between the feed and
 the prompt box, sized to their text; the feed got what was left, so a long answer squeezed it and

@@ -6,6 +6,32 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Local bookkeeping for quiet desktop update checks, independent of user settings.
+#[derive(Default, Deserialize, Serialize)]
+pub struct StartupUpdateCache {
+    pub attempted_at: Option<u64>,
+    pub offer: Option<CachedUpdateOffer>,
+}
+
+/// Display metadata only; installer assets must come from a fresh release check.
+#[derive(Deserialize, Serialize)]
+pub struct CachedUpdateOffer {
+    pub tag: String,
+    pub page: String,
+}
+
+impl StartupUpdateCache {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            let _ = craft_anything_platform::fs::write_atomic(path, &bytes);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -168,6 +194,10 @@ pub struct Settings {
     /// (`native_window_capture` into capture/window.png). Off by default: it runs the person's
     /// program.
     pub runtime_study: bool,
+    /// Check quietly for a newer Craft Anything when the app opens, and say so on Home.
+    /// The requests carry no personal information, but their servers see network metadata such as the
+    /// public IP address; a failure is silent.
+    pub check_for_updates: bool,
     /// Recently opened projects and targets.
     pub recent: Vec<PathBuf>,
     /// Where new projects are created; `None` = `Documents/Craft Anything`.
@@ -387,6 +417,7 @@ impl Default for Settings {
             auto_mode: true,
             questions: None,
             runtime_study: false,
+            check_for_updates: true,
             recent: Vec::new(),
             projects_dir: None,
             project_folders: Vec::new(),
@@ -502,18 +533,24 @@ pub fn set_config_dir_override(dir: PathBuf) -> Result<(), PathBuf> {
 /// `CRAFT_ANYTHING_CONFIG_DIR`, then a portable `portable.txt` marker next to the executable,
 /// then the platform config dir.
 pub fn config_dir() -> PathBuf {
+    chosen_config_dir().unwrap_or_else(|| dirs::config_dir().map(|d| d.join("craft-anything")).unwrap_or_else(|| PathBuf::from(".craft-anything")))
+}
+
+/// [`config_dir`] when something other than the platform default chose it (a Nightly profile,
+/// `CRAFT_ANYTHING_CONFIG_DIR` or `portable.txt`), so per-user files such as the window's saved
+/// state can follow it instead of being shared with every other copy (#2893).
+pub fn chosen_config_dir() -> Option<PathBuf> {
     if let Some(dir) = CONFIG_DIR_OVERRIDE.get() {
-        return dir.clone();
+        return Some(dir.clone());
     }
     if let Some(dir) = std::env::var_os("CRAFT_ANYTHING_CONFIG_DIR") {
-        return PathBuf::from(dir);
+        return Some(PathBuf::from(dir));
     }
-    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
-        && exe_dir.join("portable.txt").exists()
-    {
-        return exe_dir.join("CraftAnythingData");
-    }
-    dirs::config_dir().map(|d| d.join("craft-anything")).unwrap_or_else(|| PathBuf::from(".craft-anything"))
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|exe_dir| exe_dir.join("portable.txt").exists())
+        .map(|exe_dir| exe_dir.join("CraftAnythingData"))
 }
 
 impl Settings {

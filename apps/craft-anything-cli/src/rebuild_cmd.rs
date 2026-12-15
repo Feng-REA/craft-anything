@@ -222,11 +222,14 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                 RunEvent::Checked(c) => {
                     end_line(&mut line_open);
                     match c.similarity {
-                        Some(s) => println!("[Check {}] {s:.0}% alike — {}", c.round, c.note),
-                        None => println!("[Check {}] {}", c.round, c.note),
+                        Some(s) => println!("[Check {}] {s:.0}% alike — {}", c.shown_number(), c.note),
+                        None => println!("[Check {}] {}", c.shown_number(), c.note),
                     }
                 }
                 RunEvent::Preview(url) => println!("Preview: {url}"),
+                // Usage ordering is the app's business; the console has nothing to show for it.
+                RunEvent::UsageSaved { .. } => {}
+                RunEvent::TurnUsage { .. } => {}
                 RunEvent::Finished { ok: o, message, paused } => {
                     end_line(&mut line_open);
                     println!(

@@ -1069,10 +1069,13 @@ impl AgentAdapter for Codex {
         for tool in craft_anything_engine::AGENT_APP_PREAPPROVED_TOOLS {
             v.extend(["-c".into(), format!("mcp_servers.{MCP_NAME}.tools.{tool}.approval_mode=\"approve\"")]);
         }
-        // Some Codex versions have no native plan tool. Builders can still update our checklist;
-        // this tool only reports plan progress, without running commands or changing files.
+        // Builders: build_checklist only reports plan progress (some Codex versions have no plan
+        // tool). build_command_run goes through our own approval (Clean room, the policy, Auto
+        // mode) as for any builder; unapproved, `codex exec` refuses it and can't build (#1867).
         if cx.builder {
-            v.extend(["-c".into(), format!("mcp_servers.{MCP_NAME}.tools.build_checklist.approval_mode=\"approve\"")]);
+            for tool in ["build_checklist", "build_command_run"] {
+                v.extend(["-c".into(), format!("mcp_servers.{MCP_NAME}.tools.{tool}.approval_mode=\"approve\"")]);
+            }
         }
         if let Some(m) = &cx.options.cli_model {
             v.extend(["-m".into(), m.clone()]);

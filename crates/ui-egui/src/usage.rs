@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use craft_anything_engine::workspace::ProjectUsage;
+use craft_anything_engine::workspace::{ProjectUsage, RunUsage};
 
 use crate::i18n::{tr, trf};
 
@@ -198,32 +198,53 @@ pub fn token_total(u: &ProjectUsage, units: bool) -> String {
 /// missing some turns would read as the whole run's.
 #[derive(Debug, Clone, Default)]
 pub struct RunTally {
-    used: ProjectUsage,
-    turns: u32,
-    unpriced: bool,
+    run: RunUsage,
+    /// The saved attempt this live tally belongs to; `None` for a tally read from disk, which
+    /// must not be preferred over a newer saved record.
+    attempt: Option<u64>,
 }
 
 impl RunTally {
     pub fn add_turn(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool) {
-        self.turns += 1;
-        self.used.tokens_incomplete |= tokens_unknown;
-        self.unpriced |= !cost_usd.is_some_and(|c| c.is_finite() && c >= 0.0);
-        self.used.add_turn(input, output, cost_usd, estimate);
+        self.run.add_turn(input, output, tokens_unknown, cost_usd, estimate);
+    }
+
+    /// Add a live turn and remember the saved attempt the run's usage was at when it arrived.
+    pub fn add_turn_at(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool, attempt: Option<u64>) {
+        self.add_turn(input, output, tokens_unknown, cost_usd, estimate);
+        self.attempt = attempt;
+    }
+
+    /// The line for a run whose tally was saved in usage.json, after an app restart.
+    pub fn from_saved(run: &RunUsage) -> Self {
+        Self { run: run.clone(), attempt: None }
+    }
+
+    /// The saved attempt this live tally belongs to; `None` for one read from disk.
+    pub fn attempt(&self) -> Option<u64> {
+        self.attempt
+    }
+
+    /// Agent turns in this tally (the builder's and any extractor's), to tell a record with newer
+    /// saves from an older live one.
+    pub fn turns(&self) -> u32 {
+        self.run.turns
     }
 
     /// "This run used 12k tokens, about $0.40 (estimate).", or nothing before its first turn ends.
     pub fn words(&self) -> Option<String> {
-        if self.turns == 0 {
+        if self.run.turns == 0 {
             return None;
         }
-        if self.used.tokens() == 0 && self.used.tokens_incomplete {
+        if self.run.tokens() == 0 && self.run.tokens_incomplete {
             return Some(tr("This run's builder didn't report how many tokens it used."));
         }
-        let tokens = token_total(&self.used, true);
-        Some(if self.unpriced {
+        let used = self.run.as_project_usage();
+        let tokens = token_total(&used, true);
+        Some(if self.run.unpriced {
             trf("This run used {tokens}. Its cost isn't known: not every turn reported its own.", &[("tokens", &tokens)])
         } else {
-            trf("This run used {tokens}, {cost}.", &[("tokens", &tokens), ("cost", &cost_short(&self.used))])
+            trf("This run used {tokens}, {cost}.", &[("tokens", &tokens), ("cost", &cost_short(&used))])
         })
     }
 }
