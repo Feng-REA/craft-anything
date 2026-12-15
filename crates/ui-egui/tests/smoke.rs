@@ -3097,6 +3097,7 @@ fn codex_s_model_and_depth_are_picked_in_settings() {
         std::fs::write(&program, format!("#!/bin/sh\nprintf '%s\\n' '{catalog}'\n")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+    let broken_program = program.clone();
     let mut h = harness(move || {
         let mut a = demo::app(demo::engine(Mode::Experienced, true));
         a.hub
@@ -3131,6 +3132,22 @@ fn codex_s_model_and_depth_are_picked_in_settings() {
         .backend_options
         .get("Codex")
         .is_some_and(|o| o.cli_model.as_deref() == Some("fake-big") && o.cli_thinking == Some(Effort::High))));
+
+    let malformed = if cfg!(windows) { "@echo off\r\necho {\r\n" } else { "#!/bin/sh\necho '{'\n" };
+    std::fs::write(broken_program, malformed).unwrap();
+    h.get_all_by_label("Change…").last().unwrap().click();
+    assert!(wait(&mut h, |a| a.agent_model_picker.as_ref().is_some_and(|p| matches!(p.result, Some(Err(_))))));
+    h.run_steps(2);
+    let picker = h.state().agent_model_picker.as_ref().unwrap();
+    let message = picker.result.as_ref().unwrap().as_ref().unwrap_err().clone();
+    h.get_by_label(message.as_str());
+    h.get_all_by_label("Model").find(|n| n.value().as_deref() == Some("fake-big")).unwrap().click();
+    h.run_steps(2);
+    h.get_by_label("Model default").click();
+    h.run_steps(2);
+    h.get_by_label(message.as_str());
+    h.get_all_by_label("Apply").last().unwrap().click();
+    assert!(wait(&mut h, |a| a.backend_options.get("Codex").is_some_and(|o| o.cli_model.is_none() && o.cli_thinking.is_none())));
 }
 
 #[test]

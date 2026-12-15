@@ -1039,7 +1039,8 @@ impl AgentAdapter for Codex {
             return Err(ToolError::invalid("Choose a Codex model ID from its list, or use its default."));
         }
         for arg in &options.args {
-            let key = arg.trim_start_matches("--config=").trim_start_matches("-c").split_once('=').map(|(key, _)| key.trim());
+            let assignment = arg.strip_prefix("--config=").or_else(|| arg.strip_prefix("-c=")).or_else(|| arg.strip_prefix("-c")).unwrap_or(arg);
+            let key = assignment.split_once('=').map(|(key, _)| key.trim());
             if arg == "--model"
                 || arg.starts_with("--model=")
                 || arg.starts_with("-m")

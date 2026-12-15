@@ -52,6 +52,12 @@ fn codex_cli_saves_supported_thinking_and_restores_default() {
     assert!(!run(&["ai", "model", "Codex", "--thinking", "low"]).success);
     let settings = cfg.path().join("config.toml");
     assert!(std::fs::read_to_string(&settings).unwrap().contains("cli_thinking = \"high\""));
+    let config = std::fs::read_to_string(&settings).unwrap();
+    for (arg, accepted) in [("-c=model_reasoning_effort=low", false), ("-c=other=model_reasoning_effort=low", true)] {
+        std::fs::write(&settings, config.replace("cli_model =", &format!("args = [{arg:?}]\ncli_model ="))).unwrap();
+        let result = run(&["ai", "model", "Codex", "test", "--thinking", "minimal"]);
+        assert_eq!(result.success, accepted, "{arg}: {}", String::from_utf8_lossy(&result.stderr));
+    }
     assert!(run(&["ai", "model", "Codex", "--default"]).success);
     let saved = std::fs::read_to_string(settings).unwrap();
     assert!(!saved.contains("cli_model") && !saved.contains("cli_thinking"));
