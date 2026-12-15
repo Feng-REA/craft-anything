@@ -64,10 +64,20 @@ impl AgentAdapter for MiniMaxCode {
         self.validate_options(options)
     }
 
+    /// Extra arguments would land before `acp`; none are passed, and
+    /// [`validate_options`](Self::validate_options) refuses them.
+    fn acp_options(&self, _options: &BackendOptions, _access: Access) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Thinking is part of each model value (`m:minimax:MiniMax-M3:v:thinking`), and only the model
     /// is sent with `session/set_config_option`, so a separate saved thinking depth would be ignored.
     /// ACP startup checks this before the process starts.
     fn validate_options(&self, options: &BackendOptions) -> Result<(), ToolError> {
+        if !options.args.is_empty() {
+            return Err(ToolError::invalid("Extra MiniMax Code arguments could bypass Craft Anything's approval checks.")
+                .with_remediation("Remove this backend's extra arguments. Set its program and model through the backend options instead."));
+        }
         if options.cli_thinking.is_some() {
             return Err(ToolError::invalid("MiniMax Code has no separate thinking depth: thinking is part of its model variants.")
                 .with_remediation("Choose a model variant instead, such as `m:minimax:MiniMax-M3:v:thinking`."));
@@ -211,6 +221,17 @@ mod tests {
             finish(&mut c);
             assert!(started.exists(), "a model variant with cli_thinking None still starts mcode");
         }
+    }
+
+    #[test]
+    fn nothing_before_acp_and_saved_extra_arguments_are_refused() {
+        let defaults = BackendOptions::default();
+        assert!(MiniMaxCode.acp_options(&defaults, Access::Build).is_empty());
+        let options = BackendOptions { cli_model: Some("m:minimax:MiniMax-M3:v:".into()), args: vec!["--yolo".into()], ..Default::default() };
+        // Saved extra arguments are refused and never copied in front of `acp`.
+        let refused = MiniMaxCode.validate_options(&options).expect_err("extra arguments are refused");
+        assert!(refused.message.contains("approval"), "{}", refused.message);
+        assert!(MiniMaxCode.acp_options(&options, Access::Build).is_empty());
     }
 
     fn finish(c: &mut dyn Conversation) -> Vec<AgentEvent> {
