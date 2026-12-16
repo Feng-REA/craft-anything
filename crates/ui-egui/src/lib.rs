@@ -255,8 +255,11 @@ pub enum Done {
     },
     /// The game engines on this computer were listed.
     GameEngines(craft_anything_engines::game::Inventory),
-    /// Which Android SDK was found (or that none was).
-    AndroidSdk(engine_ui::AndroidSdkFacts),
+    /// Which Android SDK was found (or that none was), tagged with the settings generation it started under.
+    AndroidSdk {
+        generation: u64,
+        facts: engine_ui::AndroidSdkFacts,
+    },
     /// What engine made the game at `path`.
     GameFound {
         path: PathBuf,
@@ -682,10 +685,11 @@ pub struct CraftApp {
     pub kinds: craft_anything_ai::rebuild::KindRegistry,
     /// Game engines on this computer (`None` until the first look finishes).
     pub game_engines: Option<craft_anything_engines::game::Inventory>,
-    /// Which Android SDK is on this computer (`None` until the first look finishes), and whether a
-    /// look is running.
+    /// Which Android SDK is on this computer (`None` until the first look finishes), whether a
+    /// look is running, and the settings generation used to discard stale background results.
     pub android_sdk: Option<engine_ui::AndroidSdkFacts>,
     pub android_sdk_checking: bool,
+    pub android_sdk_generation: u64,
     /// Where Cargo builds, read from the session once, for finding the project's build by its
     /// files ([`project::Facts`]).
     pub cargo_env: craft_anything_engine::outputs::CargoEnv,
@@ -875,6 +879,7 @@ impl CraftApp {
             game_engines: None,
             android_sdk: None,
             android_sdk_checking: false,
+            android_sdk_generation: 0,
             cargo_env,
             asset_keys: None,
             backend_keys: None,
@@ -1118,10 +1123,16 @@ impl CraftApp {
             if s.settings.engines.ghidra != self.settings.engines.ghidra {
                 self.ghidra.status = None;
             }
+            let android_tools_changed = s.settings.engines.tools != self.settings.engines.tools;
             // The `ai` table belongs to the ai crate (it edits it in the session); keep its copy.
             self.settings.ai = s.settings.ai.clone();
             s.settings = self.settings.clone();
             drop(s);
+            if android_tools_changed {
+                self.android_sdk_generation = self.android_sdk_generation.wrapping_add(1);
+                self.android_sdk = None;
+                self.android_sdk_checking = false;
+            }
             self.settings_dirty = false;
             self.view_dirty = true;
             if self.persist {
@@ -2511,7 +2522,7 @@ impl CraftApp {
             Done::PicturesChecked { files, refused, target } => self.pictures_checked(files, refused, target),
             Done::Attached { root, text, attachments, files } => self.deliver(root, text, attachments, files),
             Done::GameEngines(inv) => self.engines_found(inv),
-            Done::AndroidSdk(facts) => self.android_sdk_found(facts),
+            Done::AndroidSdk { generation, facts } => self.android_sdk_found(generation, facts),
             Done::GameFound { path, found } => {
                 // Only if that game is still the one picked.
                 if self.state.make.target == (craft_anything_engine::workspace::TargetRef::Local { path }) {

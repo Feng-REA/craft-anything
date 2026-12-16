@@ -80,6 +80,7 @@ impl CraftApp {
             return;
         }
         self.android_sdk_checking = true;
+        let generation = self.android_sdk_generation;
         let engine = self.engine.clone();
         self.jobs.spawn("Look for the Android SDK", false, move |j| {
             let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
@@ -87,11 +88,14 @@ impl CraftApp {
                 Ok(out) => AndroidSdkFacts::from_result(out.to_json().get("result").unwrap_or(&serde_json::Value::Null)),
                 Err(_) => AndroidSdkFacts::default(),
             };
-            Ok(Done::AndroidSdk(facts))
+            Ok(Done::AndroidSdk { generation, facts })
         });
     }
 
-    pub fn android_sdk_found(&mut self, facts: AndroidSdkFacts) {
+    pub fn android_sdk_found(&mut self, generation: u64, facts: AndroidSdkFacts) {
+        if generation != self.android_sdk_generation {
+            return;
+        }
         self.android_sdk = Some(facts);
         self.android_sdk_checking = false;
     }
@@ -1206,5 +1210,28 @@ mod tests {
         let mut d = draft("a racing game in Electron");
         d.builder = Some(Builder::Unreal);
         assert_eq!(chosen(&kinds, &d), Some(Builder::Unreal), "the person's pick on Make wins");
+    }
+
+    #[test]
+    fn android_sdk_found_drops_results_from_older_settings_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(craft_anything_engine::Engine::new(craft_anything_engine::Session::isolated(dir.path())));
+        let hub = Arc::new(craft_anything_ai::AiHub::with_stores(
+            engine.clone(),
+            dir.path().join("config.toml"),
+            craft_anything_ai::KeyStore::file_only(dir.path().join("keys.toml")),
+        ));
+        let mut app = CraftApp::new(engine, hub);
+        app.android_sdk_generation = 2;
+        app.android_sdk_checking = true;
+        let stale = AndroidSdkFacts { root: Some(PathBuf::from("/old/sdk")), build_tools: Some("34.0.0".into()), bundletool: false };
+        app.android_sdk_found(1, stale);
+        assert!(app.android_sdk.is_none(), "stale check result must be discarded");
+        assert!(app.android_sdk_checking, "stale completion must not clear in-flight flag for current generation");
+
+        let fresh = AndroidSdkFacts { root: Some(PathBuf::from("/new/sdk")), build_tools: Some("35.0.0".into()), bundletool: true };
+        app.android_sdk_found(2, fresh.clone());
+        assert_eq!(app.android_sdk, Some(fresh));
+        assert!(!app.android_sdk_checking);
     }
 }

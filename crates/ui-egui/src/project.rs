@@ -941,10 +941,12 @@ impl CraftApp {
     }
 
     /// Install and start the built Android debug APK on a device (`project_play` with `on: "android"`).
-    /// When `remember` is true and a device is named, saves it as this computer's default first.
-    pub fn play_on_android(&mut self, root: &Path, device: Option<&str>, remember: bool) {
-        if let Some(dev) = device.filter(|_| remember) {
-            self.act("adb_default_device_set", serde_json::json!({"device": dev}), tr("Set the default Android device"));
+    /// `device` is sent to `project_play` (the exact selected serial when picked from the modal);
+    /// when `remember_as` is `Some`, saves that identifier (AVD name for an emulator, else serial)
+    /// as this computer's default first.
+    pub fn play_on_android(&mut self, root: &Path, device: Option<&str>, remember_as: Option<&str>) {
+        if let Some(default_dev) = remember_as {
+            self.act("adb_default_device_set", serde_json::json!({"device": default_dev}), tr("Set the default Android device"));
         }
         let mut params = serde_json::json!({"project": root, "on": "android"});
         if let (Some(dev), Some(obj)) = (device, params.as_object_mut()) {
@@ -1762,7 +1764,7 @@ fn outcome_button(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, size: theme::
         match o {
             Outcome::Site => app.open_preview(&ui.ctx().clone()),
             Outcome::Program => app.play(ws),
-            Outcome::Android => app.play_on_android(&ws.root, None, false),
+            Outcome::Android => app.play_on_android(&ws.root, None, None),
         }
     }
 }

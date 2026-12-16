@@ -433,7 +433,7 @@ pub enum Modal {
 pub struct AndroidDeviceOption {
     pub serial: String,
     pub label: String,
-    /// What `project_play` / `adb_default_device_set` takes: the AVD name for an emulator, else the serial.
+    /// What `adb_default_device_set` saves: the AVD name for an emulator, else the serial.
     pub device: String,
 }
 

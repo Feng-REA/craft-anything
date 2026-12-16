@@ -250,7 +250,7 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
                         Modal::PinDelete(root, id) => crate::pins::delete_modal(app, ui, root, *id, &mut close),
                         Modal::AndroidDevicePicker(choice) => {
                             let mut choice = choice.clone();
-                            let mut run_on: Option<(std::path::PathBuf, String, bool)> = None;
+                            let mut run_on: Option<(std::path::PathBuf, String, String, bool)> = None;
                             ui.label(theme::heading(tr("Choose an Android device"), theme::SECTION));
                             ui.add_space(theme::space::XS);
                             ui.label(RichText::new(tr("More than one phone or emulator is connected.")).size(theme::SMALL).color(t.text_dim));
@@ -265,15 +265,15 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
                                 if widgets::primary(ui, "Run on Android").clicked()
                                     && let Some(dev) = choice.devices.get(choice.selected)
                                 {
-                                    run_on = Some((choice.project.clone(), dev.device.clone(), choice.remember));
+                                    run_on = Some((choice.project.clone(), dev.serial.clone(), dev.device.clone(), choice.remember));
                                     close = true;
                                 }
                                 if widgets::secondary(ui, None, "Cancel").clicked() {
                                     close = true;
                                 }
                             });
-                            if let Some((project, device, remember)) = run_on {
-                                app.play_on_android(&project, Some(&device), remember);
+                            if let Some((project, serial, default_dev, remember)) = run_on {
+                                app.play_on_android(&project, Some(&serial), remember.then_some(default_dev.as_str()));
                             } else if !close {
                                 app.state.modal = Some(Modal::AndroidDevicePicker(choice));
                             }
