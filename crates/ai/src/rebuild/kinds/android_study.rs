@@ -164,6 +164,9 @@ fn study_device(devices: &Value) -> Device {
 /// rather than parsing opaque messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BackupErrorKind {
+    LockFailed,
+    PersonWalkPresent,
+    CompleteBaselinePreserved,
     RestoreFailed(std::io::ErrorKind),
     StaleCleanupFailed(std::io::ErrorKind),
     IntentWriteFailed(std::io::ErrorKind),
@@ -206,6 +209,12 @@ fn write_promotion_intent(intent: &Path) -> Result<(), std::io::Error> {
 /// durable pre-move `intent` record. Never deletes a backup that still needs recovery or lacks a
 /// matching intent record.
 fn prepare_walk_backup(walk: &Path, backup: &Path, intent: &Path) -> Result<(), BackupError> {
+    let _walk_lock = craft_anything_engine::tools::adb_walkthrough_tools::lock_walkthrough_path(walk).map_err(|e| {
+        BackupError::new(
+            BackupErrorKind::LockFailed,
+            format!("Couldn't lock capture/{ORIGINAL_WALK}/ before preparing its backup ({}), so the original wasn't walked.", e.message),
+        )
+    })?;
     if !walk.exists() && backup.exists() {
         if let Err(e) = std::fs::rename(backup, walk) {
             return Err(BackupError::new(
@@ -240,10 +249,33 @@ fn prepare_walk_backup(walk: &Path, backup: &Path, intent: &Path) -> Result<(), 
     Ok(())
 }
 
-/// Promote `new` into `walk` recoverably: records promotion intent durably before moving either
+/// Promote `new` into `walk` recoverably under the shared walkthrough path lock: re-verifies
+/// ownership and completion under that lock so a person-recorded walk or an earlier complete
+/// study walk is never overwritten, records promotion intent durably before moving either
 /// directory, preserves any unmarked `.prev` backup, and distinguishes a post-promotion cleanup
 /// failure (`Ok(Some(BackupError))`) from a promotion failure (`Err`).
-fn promote_walk(walk: &Path, new: &Path, backup: &Path, intent: &Path, had_old: bool) -> Result<Option<BackupError>, BackupError> {
+fn promote_walk(walk: &Path, new: &Path, backup: &Path, intent: &Path, new_complete: bool, ended_because: &str) -> Result<Option<BackupError>, BackupError> {
+    let _walk_lock = craft_anything_engine::tools::adb_walkthrough_tools::lock_walkthrough_path(walk).map_err(|e| {
+        BackupError::new(
+            BackupErrorKind::LockFailed,
+            format!("Couldn't lock capture/{ORIGINAL_WALK}/ before promotion ({}); the new walk is in capture/{NEW_WALK}/.", e.message),
+        )
+    })?;
+    if owner(walk) == Owner::Person {
+        let _ = std::fs::remove_dir_all(new);
+        return Err(BackupError::new(
+            BackupErrorKind::PersonWalkPresent,
+            format!("A walk recorded by a person appeared in capture/{ORIGINAL_WALK}/ while the study was running, so it was kept and the study's walk wasn't put in its place."),
+        ));
+    }
+    let had_old = walk.exists();
+    if had_old && study_outcome_complete(walk) && !new_complete {
+        let _ = std::fs::remove_dir_all(new);
+        return Err(BackupError::new(
+            BackupErrorKind::CompleteBaselinePreserved,
+            format!("The new walk ended early because {ended_because}, so the earlier complete walk in capture/{ORIGINAL_WALK}/ was kept."),
+        ));
+    }
     if backup.exists() {
         if walk.exists() && intent.exists() {
             if let Err(e) = std::fs::remove_dir_all(backup) {
@@ -337,6 +369,15 @@ pub(super) fn study_outcome(dir: &Path) -> Option<bool> {
     read_json(&dir.join(STUDY_OUTCOME_FILE)).and_then(|doc| doc.get("complete").and_then(Value::as_bool))
 }
 
+/// Whether `dir/walkthrough.json` itself marks the recording as incomplete (`complete: false` or
+/// non-null `stopped`), regardless of whether a study sidecar is present.
+pub(super) fn walk_manifest_incomplete(dir: &Path) -> bool {
+    let Some(doc) = read_json(&dir.join("walkthrough.json")) else {
+        return false;
+    };
+    doc.get("complete").and_then(Value::as_bool) == Some(false) || doc.get("stopped").is_some_and(|v| !v.is_null())
+}
+
 /// Whether an existing study-owned baseline recorded a completed study walk (as opposed to merely
 /// a `complete: true` recorder manifest from an earlier append before a later append failed).
 fn study_outcome_complete(dir: &Path) -> bool {
@@ -427,11 +468,20 @@ pub(super) fn walk_original(io: &mut dyn Study, s: &Setup) -> Result<Option<Stri
             }
         },
     };
-    let result = walk_launched(io, s, &serial, &package, &walk, &new);
+    let mut result = walk_launched(io, s, &serial, &package, &walk, &new)?;
     // Leave it installed but not on screen, so the install check starts the rebuild on its own.
-    // A stop skips this: the call refuses at once.
-    let _ = io.call("adb_app_force_stop", json!({"serial": serial, "package": package}));
-    result
+    // Report non-cancel cleanup failures in both the feed and notes while keeping the recorded walk.
+    if let Err(e) = soft(io.call("adb_app_force_stop", json!({"serial": serial, "package": package})))? {
+        let note = format!("The walk was kept, but stopping {package} on {serial} afterward failed ({}); the original may still be on screen.", e.message);
+        io.say(&note)?;
+        if let Some(section_text) = &mut result {
+            section_text.push('\n');
+            section_text.push_str(&note);
+        } else {
+            result = Some(section(&note));
+        }
+    }
+    Ok(result)
 }
 
 /// Why the walk ended.
@@ -556,15 +606,6 @@ fn walk_launched(io: &mut dyn Study, s: &Setup, serial: &str, package: &str, wal
     let ended_because = ending(&end);
     let new_complete =
         matches!(end, End::Planner(Why::AllTried)) && new_doc.as_ref().is_some_and(|doc| doc.get("complete").and_then(Value::as_bool) == Some(true));
-    let had_old = walk.exists();
-    // Use the persisted study outcome (not the recorder's `complete` flag in `walkthrough.json`)
-    // for the replacement guard, so a prior walk whose later append failed before writing a
-    // manifest is never mistaken for a completed study walk.
-    let old_complete = had_old && study_outcome_complete(walk);
-    if old_complete && !new_complete {
-        let _ = std::fs::remove_dir_all(new);
-        return skip(io, &format!("The new walk ended early because {ended_because}, so the earlier complete walk in capture/{ORIGINAL_WALK}/ was kept."));
-    }
     // Persist the study's completion outcome before promotion while leaving `walkthrough.json`'s
     // recorder `complete` flag untouched for `adb_walkthrough_record`'s append contract.
     if let Err(e) = write_study_outcome(new, new_complete, &ended_because) {
@@ -575,7 +616,7 @@ fn walk_launched(io: &mut dyn Study, s: &Setup, serial: &str, package: &str, wal
     }
     let backup = walk.with_file_name(format!("{ORIGINAL_WALK}.prev"));
     let intent = walk.with_file_name(PROMOTION_INTENT_FILE);
-    let cleanup_note = match promote_walk(walk, new, &backup, &intent, had_old) {
+    let cleanup_note = match promote_walk(walk, new, &backup, &intent, new_complete, &ended_because) {
         Ok(cleanup_err) => cleanup_err,
         Err(err) => return skip(io, &err.message),
     };
@@ -972,7 +1013,7 @@ mod tests {
         // protected and promotion returns a structured UncommittedBackupPresent error.
         std::fs::create_dir_all(&backup).unwrap();
         std::fs::create_dir_all(&new).unwrap();
-        let err = promote_walk(&walk, &new, &backup, &intent, true).unwrap_err();
+        let err = promote_walk(&walk, &new, &backup, &intent, true, "done").unwrap_err();
         assert_eq!(err.kind, BackupErrorKind::UncommittedBackupPresent);
         assert!(backup.exists(), "unmarked backup must never be deleted");
 
@@ -983,8 +1024,60 @@ mod tests {
         write_promotion_intent(&intent).unwrap();
         prepare_walk_backup(&walk, &backup, &intent).unwrap();
         assert!(!backup.exists() && !intent.exists());
-        let cleanup_err = promote_walk(&walk, &new, &backup, &intent, true).unwrap();
+        let cleanup_err = promote_walk(&walk, &new, &backup, &intent, true, "done").unwrap();
         assert!(cleanup_err.is_none());
         assert!(walk.exists() && !new.exists() && !backup.exists() && !intent.exists());
+
+        // Case 4: A person-recorded walk that appears before promotion is preserved under the
+        // walkthrough lock and never moved to `.prev` or deleted.
+        std::fs::remove_dir_all(&walk).unwrap();
+        std::fs::create_dir_all(&walk).unwrap();
+        std::fs::write(walk.join("walkthrough.json"), br#"{"name":"my custom walk"}"#).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("walkthrough.json"), br#"{"by":"study"}"#).unwrap();
+        let person_err = promote_walk(&walk, &new, &backup, &intent, true, "done").unwrap_err();
+        assert_eq!(person_err.kind, BackupErrorKind::PersonWalkPresent);
+        assert_eq!(std::fs::read_to_string(walk.join("walkthrough.json")).unwrap(), r#"{"name":"my custom walk"}"#);
+        assert!(!backup.exists() && !new.exists());
+    }
+
+    #[test]
+    fn force_stop_cleanup_failure_is_reported_while_keeping_walk_and_cancellation_propagates() {
+        let d = tempfile::tempdir().unwrap();
+        let apk = d.path().join("notes.apk");
+        std::fs::write(&apk, b"apk").unwrap();
+        let s = Setup { target: apk, capture: d.path().join("capture"), deep: false, runtime_study: true };
+
+        struct FailForceStop {
+            inner: Phone,
+            cancel: bool,
+        }
+        impl Study for FailForceStop {
+            fn call(&self, tool: &str, params: Value) -> Result<Value, ToolError> {
+                if tool == "adb_app_force_stop" {
+                    return Err(if self.cancel { ToolError::cancelled() } else { ToolError::new(ErrorCode::ProgramFailed, "device offline") });
+                }
+                self.inner.call(tool, params)
+            }
+            fn say(&mut self, text: &str) -> Result<(), ToolError> {
+                self.inner.say(text)
+            }
+            fn stop(&self) -> Result<(), ToolError> {
+                Ok(())
+            }
+            fn wait(&self, _d: Duration) -> Result<(), ToolError> {
+                Ok(())
+            }
+        }
+
+        let mut fail = FailForceStop { inner: phone(), cancel: false };
+        let notes = walk_original(&mut fail, &s).unwrap().unwrap();
+        assert!(s.capture.join(ORIGINAL_WALK).join("walkthrough.json").is_file(), "recorded walk must be preserved");
+        assert!(notes.contains("stopping com.me.notes on emulator-5554 afterward failed"), "{notes}");
+        assert!(fail.inner.said.iter().any(|l| l.contains("stopping com.me.notes on emulator-5554 afterward failed")));
+
+        let mut cancelled = FailForceStop { inner: phone(), cancel: true };
+        let err = walk_original(&mut cancelled, &s).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled);
     }
 }

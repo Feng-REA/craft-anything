@@ -25,7 +25,7 @@ use craft_anything_engines::adb::Adb;
 use craft_anything_engines::android_input::{self, Command, Step};
 use craft_anything_engines::android_ui::{UiNode, UiTree};
 use craft_anything_evidence::{Coverage, CoverageStatus, ErrorCode, Limitation, Location, ToolError};
-use craft_anything_platform::fs::{read_file_capped, write_atomic};
+use craft_anything_platform::fs::{open_lock_file, read_file_capped, write_atomic};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -546,6 +546,19 @@ fn walk(
     Ok(Walk { steps: kept, captures, stopped, secrets, secret_active })
 }
 
+/// Acquire an exclusive advisory lock protecting creation, replacement, and appending of a
+/// walkthrough folder at `dir` (via a sibling `.<name>.lock` file). Shared with Android study
+/// promotion so a concurrent study cannot overwrite a person-recorded walk.
+pub fn lock_walkthrough_path(dir: &Path) -> Result<std::fs::File, ToolError> {
+    let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| ToolError::io(parent.display(), e))?;
+    let name = dir.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or("walkthrough");
+    let lock_path = parent.join(format!(".{name}.lock"));
+    let file = open_lock_file(&lock_path, true)?;
+    file.lock().map_err(|e| ToolError::io(lock_path.display(), e))?;
+    Ok(file)
+}
+
 fn check_settle(settle_ms: u32) -> Result<Duration, ToolError> {
     if settle_ms > android_input::MAX_WAIT_MS {
         return Err(ToolError::invalid(format!("settle_ms can be at most {}.", android_input::MAX_WAIT_MS)));
@@ -617,11 +630,22 @@ fn adb_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let adb = adb_for(ctx)?.timeout(STEP_TIMEOUT.max(DUMP_TIMEOUT)).idle_timeout(STEP_TIMEOUT.max(DUMP_TIMEOUT));
     ensure_online(&adb, serial)?;
     let (dir, file, w) = match &earlier {
-        Some(doc) => {
+        Some(_) => {
             let dir = Path::new(&p.output_directory).to_path_buf();
+            let _walk_lock = lock_walkthrough_path(&dir)?;
+            if dir.join(APPEND_INTERRUPTED_MARKER).exists() {
+                return Err(ToolError::invalid(
+                    "Cannot append: an earlier append sent input to the device before failing to save walkthrough.json, so the saved baseline may no longer match the device.",
+                )
+                .with_remediation("Start a new recording, or inspect the folder and remove .append-interrupted only after restoring the device to the last saved capture."));
+            }
+            let manifest_file = dir.join("walkthrough.json");
+            let doc: Value = serde_json::from_slice(&read_capped(&manifest_file, MAX_SAVED)?)
+                .map_err(|e| ToolError::invalid(format!("{} isn't JSON: {e}", manifest_file.display())))?;
+            appendable(&doc, serial, p.steps.len())?;
             // Require a readable last saved capture and verify the device's actionable screen
             // matches it before dispatching any appended steps.
-            let expected = load_append_check(&dir, doc)?;
+            let expected = load_append_check(&dir, &doc)?;
             let live = read_screen(&adb, serial).map_err(|e| {
                 ToolError::new(
                     ErrorCode::ProgramFailed,
@@ -643,10 +667,15 @@ fn adb_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                     return Err(e);
                 }
             };
-            let file = commit_append_manifest(&dir, doc, settle_ms, &w, dispatched, write_manifest)?;
+            let file = commit_append_manifest(&dir, &doc, settle_ms, &w, dispatched, write_manifest)?;
             (dir, file, w)
         }
         None => {
+            let target = Path::new(&p.output_directory);
+            if !target.is_absolute() {
+                return Err(ToolError::invalid("output_directory must be an absolute path."));
+            }
+            let _walk_lock = lock_walkthrough_path(target)?;
             let dir = create_absent_dir(&p.output_directory)?;
             let made = UnlessWritten::new(&dir);
             let mut dispatched = false;

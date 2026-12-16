@@ -5,6 +5,8 @@
 use super::*;
 use crate::rebuild::output::{apk_package, find_debug_apk};
 use craft_anything_engine::workspace::Claim;
+use craft_anything_platform::sync::Mutex;
+use std::sync::{Arc, PoisonError};
 
 pub struct AndroidKind;
 
@@ -101,7 +103,8 @@ impl TargetKind for AndroidKind {
     }
 
     fn checks(&self, _ws: &Workspace) -> Vec<Box<dyn Check>> {
-        vec![Box::new(BuildCheck), Box::new(InstallCheck), Box::new(ScreenCheck)]
+        let installed = Arc::new(Mutex::new(None));
+        vec![Box::new(BuildCheck), Box::new(InstallCheck { installed: Arc::clone(&installed) }), Box::new(ScreenCheck { installed })]
     }
 
     /// Install the original APK on a device, walk through its first screen and keep the walk in
@@ -338,10 +341,78 @@ fn differences(changes: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// The exact `(serial, package)` that [`InstallCheck`] installed and verified on screen, passed
+/// directly to [`ScreenCheck`] so it never resets or replays on a different device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InstalledTarget {
+    serial: String,
+    package: String,
+}
+
+/// Choose a fresh, non-existent staging directory under `round_dir` for a replay attempt so
+/// repeated round-0 `rebuild_check` invocations never collide with a previous `screens/` folder.
+fn fresh_replay_dir(round_dir: &Path) -> Result<std::path::PathBuf, ToolError> {
+    std::fs::create_dir_all(round_dir).map_err(|e| ToolError::io(round_dir.display(), e))?;
+    for n in 1..=10_000u32 {
+        let candidate = round_dir.join(format!(".screens-attempt-{n}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(ToolError::new(ErrorCode::OverLimit, format!("Too many temporary screen replay folders in {}.", round_dir.display())))
+}
+
+/// Replace `final_dir` (`checks/round-N/screens`) with a completed `staged` replay folder,
+/// keeping any previous `final_dir` intact if renaming fails.
+fn publish_replay_dir(staged: &Path, final_dir: &Path) -> Result<(), ToolError> {
+    let backup = final_dir.with_file_name(".screens.prev");
+    if backup.exists() {
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+    let had_old = final_dir.exists();
+    if had_old {
+        std::fs::rename(final_dir, &backup).map_err(|e| ToolError::io(final_dir.display(), e))?;
+    }
+    if let Err(e) = std::fs::rename(staged, final_dir) {
+        if had_old {
+            let _ = std::fs::rename(&backup, final_dir);
+        }
+        return Err(ToolError::io(final_dir.display(), e));
+    }
+    if had_old {
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+    Ok(())
+}
+
+/// Outcome of reading `adb_ui_show` after launching the rebuilt app.
+#[derive(Debug, PartialEq, Eq)]
+enum InstallScreen {
+    /// Positive observation: the package appeared in `packages` (valid even if the dump was partial).
+    Up,
+    /// Complete dump did not contain the package: the app closed or crashed.
+    NotUp(Vec<String>),
+    /// The package did not appear, AND the UI dump was incomplete or dropped nodes: absence cannot
+    /// be inferred.
+    UnknownPartial,
+}
+
+fn eval_install_screen(result: &Value, package: &str) -> InstallScreen {
+    let on_screen: Vec<String> =
+        result.get("packages").and_then(Value::as_array).map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    if on_screen.iter().any(|p| p == package) {
+        return InstallScreen::Up;
+    }
+    let incomplete = result.get("incomplete").and_then(Value::as_bool) == Some(true) || result.get("dropped").and_then(Value::as_u64).unwrap_or(0) > 0;
+    if incomplete { InstallScreen::UnknownPartial } else { InstallScreen::NotUp(on_screen) }
+}
+
 /// The rebuild goes through the same walk as the original and its screens are compared: the
 /// controls a person can act on (by kind and label) on each screen, and the pictures. Runs only
 /// when a walk recorded on the original is in capture/android-walkthrough/.
-pub struct ScreenCheck;
+pub struct ScreenCheck {
+    installed: Arc<Mutex<Option<InstalledTarget>>>,
+}
 
 impl ScreenCheck {
     pub const ID: &'static str = "android-screens";
@@ -367,49 +438,56 @@ impl Check for ScreenCheck {
             r.unknowns.push(note);
             r
         };
-        let scan = find_debug_apk(&cx.ws.app_dir());
-        if scan.truncated {
-            return Ok(unknown("The screens weren't compared: searching app/ for a debug APK hit the folder entry limit.".into()));
-        }
-        if scan.read_failed {
-            return Ok(unknown("The screens weren't compared: one or more folders under app/ couldn't be read while searching for a debug APK.".into()));
-        }
-        let Some(apk) = scan.apk else {
-            return Ok(unknown("The screens weren't compared: no debug APK was built.".into()));
+        let Some(InstalledTarget { serial, package }) = self.installed.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+            return Ok(unknown("The screens weren't compared: the install check did not record which device and package were installed.".into()));
         };
-        let Some(package) = std::fs::read(&apk).ok().and_then(|b| apk_package(&b)) else {
-            return Ok(unknown("The screens weren't compared: the built APK names no package.".into()));
-        };
-        // The same device the install check used; this check never starts one.
-        let devices = cx.call("adb_devices_find", json!({"for_check": true})).map(|o| o.to_json().get("result").cloned().unwrap_or(Value::Null));
-        let Some(Pick::Use(serial)) = devices.ok().as_ref().map(check_pick) else {
-            return Ok(unknown("The screens weren't compared: no device is connected.".into()));
-        };
-        // Clear and stop the rebuild before each replay so every run starts from the same first-launch state.
+        // Clear and stop ONLY the exact installation that passed InstallCheck. If that device is
+        // no longer reachable, report unknown rather than selecting another device.
         if let Err(e) = cx.call("adb_app_clear_data", json!({"serial": serial, "package": package})) {
-            return Ok(unknown(format!("The screens weren't compared: could not reset {package} before replay: {}", e.message)));
+            return Ok(unknown(format!("The screens weren't compared: could not reset {package} on {serial} before replay: {}", e.message)));
         }
         if let Err(e) = cx.call("adb_app_launch", json!({"serial": serial, "package": package})) {
-            return Ok(CheckResult::new(id, round, false, format!("{package} didn't start for the screen check: {}", e.message)));
+            return Ok(CheckResult::new(id, round, false, format!("{package} didn't start on {serial} for the screen check: {}", e.message)));
         }
         let until = Instant::now() + SETTLE;
         while Instant::now() < until {
             cx.stop().check()?;
             std::thread::sleep(Duration::from_millis(250));
         }
-        let out = cx.ws.checks_dir().join(format!("round-{round}")).join("screens");
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| ToolError::io(parent.display(), e))?;
-        }
+        let round_dir = cx.ws.checks_dir().join(format!("round-{round}"));
+        let final_out = round_dir.join("screens");
+        let staged = fresh_replay_dir(&round_dir)?;
         let walk = cx.ws.capture_dir().join(ORIGINAL_WALK);
-        let params = json!({"serial": serial, "walkthrough": walk.display().to_string(), "output_directory": out.display().to_string(), "other_app": true});
+        let params = json!({
+            "serial": serial,
+            "walkthrough": walk.display().to_string(),
+            "output_directory": staged.display().to_string(),
+            "other_app": true,
+            "allow_incomplete": true,
+        });
         let replay = match cx.call("adb_walkthrough_replay", params) {
             Ok(o) => o.to_json().get("result").cloned().unwrap_or(Value::Null),
             // A walk that kept typed text out can't be repeated without it.
-            Err(e) => return Ok(unknown(format!("The recorded walk couldn't be replayed on the rebuild: {}", e.message))),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staged);
+                if matches!(e.code, ErrorCode::Cancelled | ErrorCode::TimedOut) {
+                    return Err(e);
+                }
+                return Ok(unknown(format!("The recorded walk couldn't be replayed on the rebuild: {}", e.message)));
+            }
         };
+        if let Err(e) = cx.stop().check() {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(e);
+        }
+        if let Err(e) = publish_replay_dir(&staged, &final_out) {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Ok(unknown(format!("The screens were replayed, but saving them into checks/round-{round}/screens/ failed: {}", e.message)));
+        }
         let changes: Vec<Value> = replay.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
-        let baseline_incomplete = super::android_study::study_outcome(&walk) == Some(false);
+        let source_incomplete =
+            replay.get("source_complete").and_then(Value::as_bool) == Some(false) || super::android_study::walk_manifest_incomplete(&walk);
+        let baseline_incomplete = super::android_study::study_outcome(&walk) == Some(false) || source_incomplete;
         Ok(screen_result(id, round, &changes, replay.get("complete").and_then(Value::as_bool) == Some(false), baseline_incomplete))
     }
 }
@@ -452,7 +530,9 @@ fn screen_result(id: &str, round: u32, changes: &[Value], stopped_early: bool, b
 }
 
 /// The built APK installs on a device, starts, and is still on screen a few seconds later.
-pub struct InstallCheck;
+pub struct InstallCheck {
+    installed: Arc<Mutex<Option<InstalledTarget>>>,
+}
 
 impl InstallCheck {
     pub const ID: &'static str = "android-install";
@@ -469,6 +549,7 @@ impl Check for InstallCheck {
     }
 
     fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+        *self.installed.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let id = self.id();
         let round = cx.round;
         let unknown = |note: String| {
@@ -549,11 +630,23 @@ impl Check for InstallCheck {
             std::thread::sleep(Duration::from_millis(250));
         }
         let screen = cx.call("adb_ui_show", json!({"serial": serial, "limit": 1})).map(|o| o.to_json().get("result").cloned().unwrap_or(Value::Null));
-        let on_screen: Vec<String> = match &screen {
-            Ok(v) => v.get("packages").and_then(Value::as_array).map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+        let screen_state = match &screen {
+            Ok(v) => eval_install_screen(v, &package),
             Err(e) => return Ok(unknown(format!("{package} started, but the screen couldn't be read to see whether it stayed up: {}", e.message))),
         };
-        let up = on_screen.contains(&package);
+        let (up, on_screen) = match screen_state {
+            InstallScreen::Up => (true, Vec::new()),
+            InstallScreen::UnknownPartial => {
+                return Ok(unknown(format!(
+                    "{package} installed on {serial} and started, but the UI dump {} s later was incomplete, so whether it stayed on screen is unknown.",
+                    SETTLE.as_secs()
+                )));
+            }
+            InstallScreen::NotUp(pkgs) => (false, pkgs),
+        };
+        if up {
+            *self.installed.lock().unwrap_or_else(PoisonError::into_inner) = Some(InstalledTarget { serial: serial.clone(), package: package.clone() });
+        }
         claims.push(Claim::new(
             "The app is still on screen after it starts",
             up,
@@ -706,5 +799,48 @@ mod tests {
             assert!(crate::rebuild::stacks::get(s).is_some(), "{s}");
         }
         assert!(AndroidKind::STACKS.contains(&AndroidKind::DEFAULT_STACK));
+    }
+
+    #[test]
+    fn install_screen_eval_handles_partial_dumps_without_false_closure() {
+        // Positive observation on a partial dump still proves the app is up.
+        assert_eq!(eval_install_screen(&json!({"packages": ["com.me.rebuild"], "incomplete": true, "dropped": 5}), "com.me.rebuild"), InstallScreen::Up);
+        // Absence on a partial or node-dropping dump is unknown, not closed.
+        assert_eq!(eval_install_screen(&json!({"packages": [], "incomplete": true, "dropped": 0}), "com.me.rebuild"), InstallScreen::UnknownPartial);
+        assert_eq!(eval_install_screen(&json!({"packages": ["com.android.launcher"], "incomplete": false, "dropped": 3}), "com.me.rebuild"), InstallScreen::UnknownPartial);
+        // Absence on a complete dump with 0 dropped nodes reports NotUp.
+        assert_eq!(
+            eval_install_screen(&json!({"packages": ["com.android.launcher"], "incomplete": false, "dropped": 0}), "com.me.rebuild"),
+            InstallScreen::NotUp(vec!["com.android.launcher".into()])
+        );
+    }
+
+    #[test]
+    fn repeated_round_zero_replay_replaces_existing_screens_folder_cleanly() {
+        let d = tempfile::tempdir().unwrap();
+        let round_dir = d.path().join("round-0");
+        let final_dir = round_dir.join("screens");
+        std::fs::create_dir_all(&final_dir).unwrap();
+        std::fs::write(final_dir.join("step-00.png"), b"old").unwrap();
+
+        let staged = fresh_replay_dir(&round_dir).unwrap();
+        assert!(!staged.exists());
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("step-00.png"), b"new").unwrap();
+        publish_replay_dir(&staged, &final_dir).unwrap();
+
+        assert_eq!(std::fs::read(final_dir.join("step-00.png")).unwrap(), b"new");
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn incomplete_person_walk_manifest_is_detected_without_study_sidecar() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("walkthrough.json"), br#"{"complete": false, "stopped": {"at_step": 2, "reason": "stopped"}}"#).unwrap();
+        assert_eq!(super::super::android_study::study_outcome(d.path()), None);
+        assert!(super::super::android_study::walk_manifest_incomplete(d.path()));
+
+        std::fs::write(d.path().join("walkthrough.json"), br#"{"complete": true, "stopped": null}"#).unwrap();
+        assert!(!super::super::android_study::walk_manifest_incomplete(d.path()));
     }
 }

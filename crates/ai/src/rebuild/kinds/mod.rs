@@ -236,11 +236,60 @@ impl From<&CancelToken> for CheckStop {
     }
 }
 
+/// Scoped bridge that cancels a per-call [`CancelToken`] as soon as either the parent `stop`
+/// token is cancelled or `until` elapses, and stops its watcher thread cleanly on drop.
+struct DeadlineCancelGuard {
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DeadlineCancelGuard {
+    fn start(parent: CancelToken, until: Instant) -> (CancelToken, Self) {
+        let child = CancelToken::default();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let child_watch = child.clone();
+        let done_watch = std::sync::Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            while !done_watch.load(std::sync::atomic::Ordering::Acquire) {
+                if parent.is_cancelled() || Instant::now() >= until {
+                    child_watch.cancel();
+                    return;
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                std::thread::sleep(left.min(Duration::from_millis(25)));
+            }
+        });
+        (child, Self { done, handle: Some(handle) })
+    }
+}
+
+impl Drop for DeadlineCancelGuard {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 impl CheckCx<'_> {
-    /// Run an engine tool (the same ones the builder has).
+    /// Run an engine tool (the same ones the builder has), forwarding both the person's pause
+    /// and the round's time limit into the tool's [`CancelToken`].
     pub fn call(&self, tool: &str, params: Value) -> Result<ToolOutput, ToolError> {
+        self.worker.stop.check()?;
         within_limit(self.until, Instant::now())?;
-        self.worker.call(tool, params)
+        let Some(until) = self.until else {
+            return self.worker.call(tool, params);
+        };
+        let (call_cancel, _guard) = DeadlineCancelGuard::start(self.worker.stop.clone(), until);
+        let result = self.worker.call_with_cancel(tool, params, call_cancel);
+        drop(_guard);
+        match result {
+            Err(e) if e.code == craft_anything_evidence::ErrorCode::Cancelled && !self.worker.stop.is_cancelled() && Instant::now() >= until => {
+                Err(within_limit(Some(until), Instant::now()).unwrap_err())
+            }
+            other => other,
+        }
     }
 
     /// Serve a folder on loopback as the run's preview; returns its address.
@@ -526,4 +575,26 @@ impl KindRegistry {
 /// Stacks any kind can be asked for by name (`asked_by` in `stacks.toml`).
 fn named_stack(cx: &DetectCx) -> Option<&'static str> {
     stacks::asked_for(&cx.words).map(|s| s.name.as_str())
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn deadline_cancel_guard_fires_on_deadline_and_on_parent_pause() {
+        let parent = CancelToken::default();
+        let (child, _guard) = DeadlineCancelGuard::start(parent.clone(), Instant::now() + Duration::from_millis(40));
+        assert!(!child.is_cancelled());
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(child.is_cancelled(), "child token must cancel once round deadline expires");
+        assert!(!parent.is_cancelled(), "expiring deadline must not cancel parent pause token");
+
+        let parent2 = CancelToken::default();
+        let (child2, _guard2) = DeadlineCancelGuard::start(parent2.clone(), Instant::now() + Duration::from_secs(60));
+        assert!(!child2.is_cancelled());
+        parent2.cancel();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(child2.is_cancelled(), "cancelling parent pause token must cancel child token");
+    }
 }
