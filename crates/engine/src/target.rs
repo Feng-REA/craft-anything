@@ -83,65 +83,100 @@ pub enum InspectionFamily {
     Unknown,
 }
 
+/// Condition a tool's input parameters must satisfy to count as deep code inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectionParamCondition {
+    /// Any valid call to the tool counts.
+    Any,
+    /// A boolean parameter must be true (matching `written_as_schema`: boolean `true` or `"true"`).
+    FlagTrue(&'static str),
+    /// A string parameter must be absent/null (using its default) or one of `allowed`.
+    FieldInOrAbsent { field: &'static str, allowed: &'static [&'static str] },
+}
+
+fn json_flag_is_true(value: Option<&serde_json::Value>) -> bool {
+    matches!(value, Some(serde_json::Value::Bool(true))) || matches!(value, Some(serde_json::Value::String(s)) if s == "true")
+}
+
+impl InspectionParamCondition {
+    fn matches(self, input: &serde_json::Value) -> bool {
+        match self {
+            Self::Any => true,
+            Self::FlagTrue(flag) => json_flag_is_true(input.get(flag)),
+            Self::FieldInOrAbsent { field, allowed } => match input.get(field) {
+                None | Some(serde_json::Value::Null) => true,
+                Some(serde_json::Value::String(s)) => allowed.contains(&s.as_str()),
+                Some(_) => false,
+            },
+        }
+    }
+}
+
 /// One canonical engine tool call that counts as deep code inspection for an [`InspectionFamily`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InspectionToolRule {
     pub tool_id: &'static str,
-    /// When `Some(flag)`, that boolean parameter in the tool input must be `true`.
-    pub required_true_flag: Option<&'static str>,
+    pub condition: InspectionParamCondition,
 }
 
+const ILSPY_CODE_OPS: &[&str] = &["decompile", "il"];
+
 const NATIVE_INSPECTION_RULES: &[InspectionToolRule] = &[
-    InspectionToolRule { tool_id: crate::tools::native_function::PSEUDOCODE_TOOL, required_true_flag: None },
-    InspectionToolRule { tool_id: "native_functions_decompile", required_true_flag: None },
+    InspectionToolRule { tool_id: crate::tools::native_function::PSEUDOCODE_TOOL, condition: InspectionParamCondition::Any },
+    InspectionToolRule { tool_id: "native_functions_decompile", condition: InspectionParamCondition::Any },
 ];
 
 const MANAGED_IL_ONLY_RULES: &[InspectionToolRule] = &[
-    InspectionToolRule { tool_id: "managed_members_list", required_true_flag: Some("include_il") },
-    InspectionToolRule { tool_id: "managed_ilspy_decompile", required_true_flag: None },
+    InspectionToolRule { tool_id: "managed_members_list", condition: InspectionParamCondition::FlagTrue("include_il") },
+    InspectionToolRule {
+        tool_id: "managed_ilspy_decompile",
+        condition: InspectionParamCondition::FieldInOrAbsent { field: "operation", allowed: ILSPY_CODE_OPS },
+    },
 ];
 
 const MANAGED_MIXED_RULES: &[InspectionToolRule] = &[
-    InspectionToolRule { tool_id: "managed_members_list", required_true_flag: Some("include_il") },
-    InspectionToolRule { tool_id: "managed_ilspy_decompile", required_true_flag: None },
-    InspectionToolRule { tool_id: crate::tools::native_function::PSEUDOCODE_TOOL, required_true_flag: None },
-    InspectionToolRule { tool_id: "native_functions_decompile", required_true_flag: None },
+    InspectionToolRule { tool_id: "managed_members_list", condition: InspectionParamCondition::FlagTrue("include_il") },
+    InspectionToolRule {
+        tool_id: "managed_ilspy_decompile",
+        condition: InspectionParamCondition::FieldInOrAbsent { field: "operation", allowed: ILSPY_CODE_OPS },
+    },
+    InspectionToolRule { tool_id: crate::tools::native_function::PSEUDOCODE_TOOL, condition: InspectionParamCondition::Any },
+    InspectionToolRule { tool_id: "native_functions_decompile", condition: InspectionParamCondition::Any },
 ];
 
 const JAVA_INSPECTION_RULES: &[InspectionToolRule] = &[
-    InspectionToolRule { tool_id: "java_method_show", required_true_flag: None },
-    InspectionToolRule { tool_id: "java_vineflower_decompile", required_true_flag: None },
-    InspectionToolRule { tool_id: "java_class_show", required_true_flag: Some("decompile") },
+    InspectionToolRule { tool_id: "java_method_show", condition: InspectionParamCondition::Any },
+    InspectionToolRule { tool_id: "java_vineflower_decompile", condition: InspectionParamCondition::Any },
+    InspectionToolRule { tool_id: "java_class_show", condition: InspectionParamCondition::FlagTrue("decompile") },
 ];
 
 const ANDROID_INSPECTION_RULES: &[InspectionToolRule] = &[
-    InspectionToolRule { tool_id: "android_method_show", required_true_flag: None },
-    InspectionToolRule { tool_id: "android_jeb_decompile", required_true_flag: None },
-    InspectionToolRule { tool_id: "android_dart_snapshot_show", required_true_flag: None },
+    InspectionToolRule { tool_id: "android_method_show", condition: InspectionParamCondition::Any },
+    InspectionToolRule { tool_id: "android_jeb_decompile", condition: InspectionParamCondition::Any },
 ];
 
 const JAVASCRIPT_INSPECTION_RULES: &[InspectionToolRule] = &[
-    InspectionToolRule { tool_id: "js_sources_restore", required_true_flag: None },
-    InspectionToolRule { tool_id: "js_source_locate", required_true_flag: None },
-    InspectionToolRule { tool_id: "js_function_explain", required_true_flag: None },
+    InspectionToolRule { tool_id: "js_sources_restore", condition: InspectionParamCondition::Any },
+    InspectionToolRule { tool_id: "js_source_locate", condition: InspectionParamCondition::Any },
 ];
 
 const GENERAL_INSPECTION_RULES: &[InspectionToolRule] = &[
-    InspectionToolRule { tool_id: crate::tools::native_function::PSEUDOCODE_TOOL, required_true_flag: None },
-    InspectionToolRule { tool_id: "native_functions_decompile", required_true_flag: None },
-    InspectionToolRule { tool_id: "managed_members_list", required_true_flag: Some("include_il") },
-    InspectionToolRule { tool_id: "managed_ilspy_decompile", required_true_flag: None },
-    InspectionToolRule { tool_id: "java_method_show", required_true_flag: None },
-    InspectionToolRule { tool_id: "java_vineflower_decompile", required_true_flag: None },
-    InspectionToolRule { tool_id: "java_class_show", required_true_flag: Some("decompile") },
-    InspectionToolRule { tool_id: "android_method_show", required_true_flag: None },
-    InspectionToolRule { tool_id: "android_jeb_decompile", required_true_flag: None },
-    InspectionToolRule { tool_id: "android_dart_snapshot_show", required_true_flag: None },
-    InspectionToolRule { tool_id: "js_sources_restore", required_true_flag: None },
-    InspectionToolRule { tool_id: "js_source_locate", required_true_flag: None },
-    InspectionToolRule { tool_id: "js_function_explain", required_true_flag: None },
-    InspectionToolRule { tool_id: "formats_wasm_module_show", required_true_flag: None },
-    InspectionToolRule { tool_id: "formats_evm_interface_show", required_true_flag: None },
+    InspectionToolRule { tool_id: crate::tools::native_function::PSEUDOCODE_TOOL, condition: InspectionParamCondition::Any },
+    InspectionToolRule { tool_id: "native_functions_decompile", condition: InspectionParamCondition::Any },
+    InspectionToolRule { tool_id: "managed_members_list", condition: InspectionParamCondition::FlagTrue("include_il") },
+    InspectionToolRule {
+        tool_id: "managed_ilspy_decompile",
+        condition: InspectionParamCondition::FieldInOrAbsent { field: "operation", allowed: ILSPY_CODE_OPS },
+    },
+    InspectionToolRule { tool_id: "java_method_show", condition: InspectionParamCondition::Any },
+    InspectionToolRule { tool_id: "java_vineflower_decompile", condition: InspectionParamCondition::Any },
+    InspectionToolRule { tool_id: "java_class_show", condition: InspectionParamCondition::FlagTrue("decompile") },
+    InspectionToolRule { tool_id: "android_method_show", condition: InspectionParamCondition::Any },
+    InspectionToolRule { tool_id: "android_jeb_decompile", condition: InspectionParamCondition::Any },
+    InspectionToolRule { tool_id: "js_sources_restore", condition: InspectionParamCondition::Any },
+    InspectionToolRule { tool_id: "js_source_locate", condition: InspectionParamCondition::Any },
+    InspectionToolRule { tool_id: "formats_wasm_module_show", condition: InspectionParamCondition::FlagTrue("include_wat") },
+    InspectionToolRule { tool_id: "formats_evm_interface_show", condition: InspectionParamCondition::Any },
 ];
 
 impl InspectionFamily {
@@ -165,9 +200,7 @@ impl InspectionFamily {
 
     /// Whether calling `canonical_id` with `input` counts as deep code inspection for this family.
     pub fn tool_marks_inspected(self, canonical_id: &str, input: &serde_json::Value) -> bool {
-        self.deep_inspection_rules().iter().any(|rule| {
-            rule.tool_id == canonical_id && rule.required_true_flag.is_none_or(|flag| input.get(flag).and_then(serde_json::Value::as_bool) == Some(true))
-        })
+        self.deep_inspection_rules().iter().any(|rule| rule.tool_id == canonical_id && rule.condition.matches(input))
     }
 }
 
@@ -707,19 +740,27 @@ mod tests {
         assert!(!InspectionFamily::Native.tool_marks_inspected("android_method_show", &empty));
         assert!(!InspectionFamily::Native.tool_marks_inspected("js_sources_restore", &empty));
 
-        // IL-only .NET: native pseudocode on a stub must NOT count.
+        // IL-only .NET: native pseudocode on a stub and ILSpy type listing must NOT count.
+        // String `"true"` matches tool schema normalization; `"false"` stays rejected.
         let il_only = InspectionFamily::Managed { il_only: true };
         assert!(il_only.tool_marks_inspected("managed_members_list", &il_true));
+        assert!(il_only.tool_marks_inspected("managed_members_list", &serde_json::json!({"include_il": "true"})));
+        assert!(!il_only.tool_marks_inspected("managed_members_list", &serde_json::json!({"include_il": "false"})));
         assert!(il_only.tool_marks_inspected("managed_ilspy_decompile", &empty));
+        assert!(il_only.tool_marks_inspected("managed_ilspy_decompile", &serde_json::json!({"operation": "decompile"})));
+        assert!(il_only.tool_marks_inspected("managed_ilspy_decompile", &serde_json::json!({"operation": "il"})));
+        assert!(!il_only.tool_marks_inspected("managed_ilspy_decompile", &serde_json::json!({"operation": "list_types"})));
         assert!(!il_only.tool_marks_inspected("managed_members_list", &il_false));
         assert!(!il_only.tool_marks_inspected("native_function_pseudocode", &empty));
         assert!(!il_only.tool_marks_inspected("java_method_show", &empty));
         assert!(!il_only.tool_marks_inspected("android_method_show", &empty));
         assert!(!il_only.tool_marks_inspected("js_sources_restore", &empty));
 
-        // Mixed-mode .NET: both managed IL and native pseudocode count, other families do not.
+        // Mixed-mode .NET: both managed IL and native pseudocode count, ILSpy list_types and other families do not.
         let mixed = InspectionFamily::Managed { il_only: false };
         assert!(mixed.tool_marks_inspected("managed_members_list", &il_true));
+        assert!(mixed.tool_marks_inspected("managed_ilspy_decompile", &serde_json::json!({"operation": "il"})));
+        assert!(!mixed.tool_marks_inspected("managed_ilspy_decompile", &serde_json::json!({"operation": "list_types"})));
         assert!(mixed.tool_marks_inspected("native_function_pseudocode", &empty));
         assert!(!mixed.tool_marks_inspected("managed_members_list", &il_false));
         assert!(!mixed.tool_marks_inspected("java_method_show", &empty));
@@ -730,38 +771,48 @@ mod tests {
         assert!(InspectionFamily::Java.tool_marks_inspected("java_method_show", &empty));
         assert!(InspectionFamily::Java.tool_marks_inspected("java_vineflower_decompile", &empty));
         assert!(InspectionFamily::Java.tool_marks_inspected("java_class_show", &dec_true));
+        assert!(InspectionFamily::Java.tool_marks_inspected("java_class_show", &serde_json::json!({"decompile": "true"})));
+        assert!(!InspectionFamily::Java.tool_marks_inspected("java_class_show", &serde_json::json!({"decompile": "false"})));
         assert!(!InspectionFamily::Java.tool_marks_inspected("java_class_show", &dec_false));
         assert!(!InspectionFamily::Java.tool_marks_inspected("native_function_pseudocode", &empty));
         assert!(!InspectionFamily::Java.tool_marks_inspected("managed_members_list", &il_true));
         assert!(!InspectionFamily::Java.tool_marks_inspected("android_method_show", &empty));
         assert!(!InspectionFamily::Java.tool_marks_inspected("js_sources_restore", &empty));
 
-        // Android
+        // Android: Dart snapshot metadata scan does not recover code and must not count.
         assert!(InspectionFamily::Android.tool_marks_inspected("android_method_show", &empty));
         assert!(InspectionFamily::Android.tool_marks_inspected("android_jeb_decompile", &empty));
-        assert!(InspectionFamily::Android.tool_marks_inspected("android_dart_snapshot_show", &empty));
+        assert!(!InspectionFamily::Android.tool_marks_inspected("android_dart_snapshot_show", &empty));
         assert!(!InspectionFamily::Android.tool_marks_inspected("native_function_pseudocode", &empty));
         assert!(!InspectionFamily::Android.tool_marks_inspected("managed_members_list", &il_true));
         assert!(!InspectionFamily::Android.tool_marks_inspected("java_method_show", &empty));
         assert!(!InspectionFamily::Android.tool_marks_inspected("js_sources_restore", &empty));
 
-        // JavaScript / Electron
+        // JavaScript / Electron: graph explanation without reading source must not count.
         assert!(InspectionFamily::JavaScript.tool_marks_inspected("js_sources_restore", &empty));
         assert!(InspectionFamily::JavaScript.tool_marks_inspected("js_source_locate", &empty));
-        assert!(InspectionFamily::JavaScript.tool_marks_inspected("js_function_explain", &empty));
+        assert!(!InspectionFamily::JavaScript.tool_marks_inspected("js_function_explain", &empty));
         assert!(!InspectionFamily::JavaScript.tool_marks_inspected("js_app_map", &empty));
         assert!(!InspectionFamily::JavaScript.tool_marks_inspected("native_function_pseudocode", &empty));
         assert!(!InspectionFamily::JavaScript.tool_marks_inspected("managed_members_list", &il_true));
         assert!(!InspectionFamily::JavaScript.tool_marks_inspected("java_method_show", &empty));
         assert!(!InspectionFamily::JavaScript.tool_marks_inspected("android_method_show", &empty));
 
-        // Unknown / general inspection accepts deep inspection from any family.
+        // Unknown / general inspection accepts deep code inspection from any family, while
+        // rejecting metadata-only calls (WASM without WAT, ILSpy list_types, Dart snapshot, JS graph).
         assert!(InspectionFamily::Unknown.tool_marks_inspected("native_function_pseudocode", &empty));
         assert!(InspectionFamily::Unknown.tool_marks_inspected("managed_members_list", &il_true));
         assert!(!InspectionFamily::Unknown.tool_marks_inspected("managed_members_list", &il_false));
+        assert!(!InspectionFamily::Unknown.tool_marks_inspected("managed_ilspy_decompile", &serde_json::json!({"operation": "list_types"})));
         assert!(InspectionFamily::Unknown.tool_marks_inspected("java_method_show", &empty));
         assert!(InspectionFamily::Unknown.tool_marks_inspected("android_method_show", &empty));
+        assert!(!InspectionFamily::Unknown.tool_marks_inspected("android_dart_snapshot_show", &empty));
         assert!(InspectionFamily::Unknown.tool_marks_inspected("js_sources_restore", &empty));
+        assert!(!InspectionFamily::Unknown.tool_marks_inspected("js_function_explain", &empty));
+        assert!(InspectionFamily::Unknown.tool_marks_inspected("formats_wasm_module_show", &serde_json::json!({"include_wat": true})));
+        assert!(InspectionFamily::Unknown.tool_marks_inspected("formats_wasm_module_show", &serde_json::json!({"include_wat": "true"})));
+        assert!(!InspectionFamily::Unknown.tool_marks_inspected("formats_wasm_module_show", &empty));
+        assert!(!InspectionFamily::Unknown.tool_marks_inspected("formats_wasm_module_show", &serde_json::json!({"include_wat": false})));
         assert!(!InspectionFamily::Unknown.tool_marks_inspected("core_target_triage", &empty));
     }
 

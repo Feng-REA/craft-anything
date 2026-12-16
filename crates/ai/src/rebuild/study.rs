@@ -43,9 +43,13 @@ pub(super) fn inspection_for(deep: bool, target: &TargetRef, kind: &dyn TargetKi
 }
 
 /// An Electron program is the Chromium and Node runtime, and analysing that takes hours: the app's
-/// own logic is the JavaScript in `resources/app.asar` beside it, which the study maps (#947).
+/// own logic is the JavaScript in `resources/app.asar` beside it (or `Contents/Resources/app.asar`
+/// inside a macOS `.app` bundle), which the study maps (#947).
 pub(super) fn is_electron_runtime(program: &Path) -> bool {
-    program.parent().is_some_and(|dir| dir.join("resources/app.asar").is_file())
+    program.parent().is_some_and(|dir| {
+        dir.join("resources/app.asar").is_file()
+            || (dir.file_name().is_some_and(|name| name == "MacOS") && dir.parent().is_some_and(|contents| contents.join("Resources/app.asar").is_file()))
+    })
 }
 
 /// Whether runtime study may start the program: only one this computer can start. A Windows `.exe`

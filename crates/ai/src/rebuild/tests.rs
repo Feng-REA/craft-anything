@@ -5008,15 +5008,36 @@ fn mixed_mode_managed_assembly() -> Vec<u8> {
 struct CallsOneTool {
     tool: &'static str,
     input: Value,
+    finish_ok: Option<bool>,
+}
+
+impl CallsOneTool {
+    fn ok(tool: &'static str, input: Value) -> Self {
+        Self { tool, input, finish_ok: Some(true) }
+    }
+
+    fn failed(tool: &'static str, input: Value) -> Self {
+        Self { tool, input, finish_ok: Some(false) }
+    }
 }
 
 impl Conversation for CallsOneTool {
     fn send(&mut self, _text: &str) {}
     fn poll(&mut self) -> Vec<AgentEvent> {
-        vec![
-            AgentEvent::ToolStarted { call_id: "1".into(), tool: format!("mcp__craft-anything__{}", self.tool), input: self.input.clone() },
-            AgentEvent::TurnDone { backend: "test".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false, cost_usd: None, cost_is_estimate: false },
-        ]
+        let tool = format!("mcp__craft-anything__{}", self.tool);
+        let mut events = vec![AgentEvent::ToolStarted { call_id: "1".into(), tool: tool.clone(), input: self.input.clone() }];
+        if let Some(ok) = self.finish_ok {
+            events.push(AgentEvent::ToolFinished { call_id: "1".into(), tool, ok, summary: String::new(), evidence_id: None });
+        }
+        events.push(AgentEvent::TurnDone {
+            backend: "test".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            tokens_unknown: false,
+            cost_usd: None,
+            cost_is_estimate: false,
+        });
+        events
     }
     fn answer_consent(&mut self, _call_id: &str, _allow: bool) {}
     fn stop(&mut self) {}
@@ -5056,6 +5077,15 @@ fn deep_mode_tailors_study_prompts_and_decompiled_detection_by_target_kind() {
     std::fs::write(&electron_exe, craft_anything_testkit::pe64_subsystem(2)).unwrap();
     std::fs::write(electron_dir.join("resources/app.asar"), craft_anything_testkit::electron::notes_app_asar()).unwrap();
 
+    // A macOS Electron bundle (Notes.app/Contents/MacOS/Notes with Contents/Resources/app.asar)
+    // also classifies as JavaScript.
+    let macos_bundle = d.path().join("Notes.app");
+    std::fs::create_dir_all(macos_bundle.join("Contents/MacOS")).unwrap();
+    std::fs::create_dir_all(macos_bundle.join("Contents/Resources")).unwrap();
+    let macos_electron_exe = macos_bundle.join("Contents/MacOS/Notes");
+    std::fs::write(&macos_electron_exe, craft_anything_testkit::pe64_subsystem(2)).unwrap();
+    std::fs::write(macos_bundle.join("Contents/Resources/app.asar"), craft_anything_testkit::electron::notes_app_asar()).unwrap();
+
     // A folder with package.json and no native program uses JavaScript inspection; a plain folder is Unknown.
     let unpacked_js_dir = d.path().join("unpacked-js");
     std::fs::create_dir_all(&unpacked_js_dir).unwrap();
@@ -5076,6 +5106,7 @@ fn deep_mode_tailors_study_prompts_and_decompiled_detection_by_target_kind() {
     assert_eq!(detect_local_inspection(&asar), InspectionFamily::JavaScript);
     assert_eq!(detect_local_inspection(&native_with_pkg), InspectionFamily::Native);
     assert_eq!(detect_local_inspection(&electron_exe), InspectionFamily::JavaScript);
+    assert_eq!(detect_local_inspection(&macos_electron_exe), InspectionFamily::JavaScript);
     assert_eq!(detect_local_inspection(&unpacked_js_dir), InspectionFamily::JavaScript);
     assert_eq!(detect_local_inspection(&plain_folder), InspectionFamily::Unknown);
     assert_eq!(detect_local_inspection(&missing_jar), InspectionFamily::Unknown);
@@ -5147,22 +5178,24 @@ fn deep_mode_tailors_study_prompts_and_decompiled_detection_by_target_kind() {
     assert!(decompile_first(InspectionFamily::JavaScript).contains("js_sources_restore"));
     assert!(decompile_first(InspectionFamily::Unknown).contains("Its format isn't known up front"));
 
-    // Worker-level tracking on IL-only .NET: native pseudocode on a stub, Java tools, and
-    // managed_members_list without IL must NOT mark the workspace inspected.
-    w.turn(&mut ws, &mut CallsOneTool { tool: "native_function_pseudocode", input: json!({"function": "stub"}) }, "Build it.", true, None).unwrap();
+    // Worker-level tracking on IL-only .NET: native pseudocode on a stub, Java tools,
+    // managed_members_list without IL, and failed qualifying calls must NOT mark inspected.
+    w.turn(&mut ws, &mut CallsOneTool::ok("native_function_pseudocode", json!({"function": "stub"})), "Build it.", true, None).unwrap();
     assert!(!ws.manifest.decompiled, "native pseudocode on a stub must not mark an IL-only .NET target inspected");
-    w.turn(&mut ws, &mut CallsOneTool { tool: "java_method_show", input: json!({}) }, "Build it.", true, None).unwrap();
+    w.turn(&mut ws, &mut CallsOneTool::ok("java_method_show", json!({})), "Build it.", true, None).unwrap();
     assert!(!ws.manifest.decompiled, "Java tool must not mark a .NET target inspected");
-    w.turn(&mut ws, &mut CallsOneTool { tool: "managed_members_list", input: json!({"include_il": false}) }, "Build it.", true, None).unwrap();
+    w.turn(&mut ws, &mut CallsOneTool::ok("managed_members_list", json!({"include_il": false})), "Build it.", true, None).unwrap();
     assert!(!ws.manifest.decompiled, "listing managed members without IL does not count");
-    w.turn(&mut ws, &mut CallsOneTool { tool: "managed_members_list", input: json!({"include_il": true}) }, "Build it.", true, None).unwrap();
-    assert!(ws.manifest.decompiled, "reading managed IL marks the IL-only .NET project inspected");
+    w.turn(&mut ws, &mut CallsOneTool::failed("managed_members_list", json!({"include_il": true, "max_instructions": 0})), "Build it.", true, None).unwrap();
+    assert!(!ws.manifest.decompiled, "a failed qualifying tool call must not mark the project inspected");
+    w.turn(&mut ws, &mut CallsOneTool::ok("managed_members_list", json!({"include_il": "true"})), "Build it.", true, None).unwrap();
+    assert!(ws.manifest.decompiled, "reading managed IL (including normalized string \"true\") marks the IL-only .NET project inspected");
 
     // Worker-level tracking on mixed-mode .NET: unrelated Java tool does not count, native pseudocode does.
     let mut mixed_ws = mixed_ws;
-    w.turn(&mut mixed_ws, &mut CallsOneTool { tool: "java_method_show", input: json!({}) }, "Build it.", true, None).unwrap();
+    w.turn(&mut mixed_ws, &mut CallsOneTool::ok("java_method_show", json!({})), "Build it.", true, None).unwrap();
     assert!(!mixed_ws.manifest.decompiled, "Java tool must not mark a mixed-mode .NET target inspected");
-    w.turn(&mut mixed_ws, &mut CallsOneTool { tool: "native_function_pseudocode", input: json!({"function": "entry"}) }, "Build it.", true, None).unwrap();
+    w.turn(&mut mixed_ws, &mut CallsOneTool::ok("native_function_pseudocode", json!({"function": "entry"})), "Build it.", true, None).unwrap();
     assert!(mixed_ws.manifest.decompiled, "native pseudocode marks a mixed-mode .NET target inspected");
 }
 
@@ -5208,9 +5241,9 @@ fn clean_room_skips_target_inspection_on_brief_and_follow_up_turn() {
         taken_in_turn: Vec::new(),
         inspection: None,
     };
-    w.turn(&mut ws, &mut CallsOneTool { tool: "js_sources_restore", input: json!({}) }, "Follow-up request", false, Some("initial".into())).unwrap();
+    w.turn(&mut ws, &mut CallsOneTool::ok("js_sources_restore", json!({})), "Follow-up request", false, Some("initial".into())).unwrap();
     assert!(!ws.manifest.decompiled, "Clean room follow-up turn must not classify or mark local inspection");
-    w.turn(&mut ws, &mut CallsOneTool { tool: "js_sources_restore", input: json!({}) }, "Deep follow-up", true, Some("initial".into())).unwrap();
+    w.turn(&mut ws, &mut CallsOneTool::ok("js_sources_restore", json!({})), "Deep follow-up", true, Some("initial".into())).unwrap();
     assert!(ws.manifest.decompiled, "Deep follow-up turn classifies JS target and marks decompiled");
 }
 

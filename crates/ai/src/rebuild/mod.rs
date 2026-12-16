@@ -2112,6 +2112,9 @@ impl Worker {
         let mut refresh = false;
         // Steps that run unusually long are named in the feed (#2429), never stopped.
         let mut long = long_step::LongSteps::new(self.long_step);
+        // Qualifying inspection calls in flight: only successful completions (or calls from an
+        // adapter that emits no ToolFinished before a successful TurnDone) mark `decompiled`.
+        let mut pending_inspections: Vec<String> = Vec::new();
         let roots = [ws.app_dir(), ws.root.clone()];
         loop {
             if self.stop.is_cancelled() {
@@ -2152,10 +2155,20 @@ impl Worker {
                         }
                     }
                     // Decided on the tool's own id (its CLI and `mcp__…__` names included).
-                    AgentEvent::ToolStarted { tool, input, .. }
+                    // Record on start and credit on successful ToolFinished so failed calls do not
+                    // mark the workspace inspected.
+                    AgentEvent::ToolStarted { call_id, tool, input }
                         if inspection.is_some_and(|family| self.engine.registry().canonical(tool).is_some_and(|id| family.tool_marks_inspected(id, input))) =>
                     {
-                        ws.manifest.decompiled = true
+                        pending_inspections.push(call_id.clone());
+                    }
+                    AgentEvent::ToolFinished { call_id, ok, .. } => {
+                        if let Some(pos) = pending_inspections.iter().position(|id| id == call_id) {
+                            pending_inspections.swap_remove(pos);
+                            if *ok {
+                                ws.manifest.decompiled = true;
+                            }
+                        }
                     }
                     AgentEvent::Error { message, remediation, .. } => failed = Some((message.clone(), remediation.clone())),
                     _ => {}
@@ -2202,6 +2215,11 @@ impl Worker {
                     // build that never happened would only mislead.
                     if let Some((m, r)) = failed {
                         return Err(ToolError::new(ErrorCode::ProgramFailed, m).with_remediation(r.unwrap_or_default()));
+                    }
+                    // Adapters/tests that emit ToolStarted without ToolFinished still count when
+                    // the turn itself completed without error.
+                    if !pending_inspections.is_empty() {
+                        ws.manifest.decompiled = true;
                     }
                     return Ok(reply);
                 }
