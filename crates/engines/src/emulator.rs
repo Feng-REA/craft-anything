@@ -144,10 +144,10 @@ impl BootWatch {
     }
 }
 
-/// The time a cold-boot retry gets after `elapsed` of a `wait`: what is left, but not less than
-/// [`COLD_RETRY_MIN`].
+/// The time left for a cold-boot retry after `elapsed` of an advertised `wait`, strictly bounded
+/// by the caller's overall wait deadline.
 pub fn cold_retry_budget(wait: Duration, elapsed: Duration) -> Duration {
-    wait.saturating_sub(elapsed).max(COLD_RETRY_MIN)
+    wait.saturating_sub(elapsed)
 }
 
 #[cfg(test)]
@@ -199,11 +199,11 @@ mod tests {
     }
 
     #[test]
-    fn a_cold_retry_gets_what_is_left_but_never_too_little() {
+    fn a_cold_retry_stays_within_the_advertised_wait_budget() {
         assert_eq!(cold_retry_budget(secs(600), secs(100)), secs(500));
         assert_eq!(cold_retry_budget(secs(240), secs(100)), secs(140));
-        assert_eq!(cold_retry_budget(secs(240), secs(200)), COLD_RETRY_MIN);
-        assert_eq!(cold_retry_budget(secs(60), secs(90)), COLD_RETRY_MIN);
+        assert_eq!(cold_retry_budget(secs(240), secs(200)), secs(40));
+        assert_eq!(cold_retry_budget(secs(60), secs(90)), secs(0));
     }
 
     #[test]

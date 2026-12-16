@@ -1057,23 +1057,41 @@ pub struct ApkScan {
     /// True when the scan hit `APK_MAX_ENTRIES` before checking every folder, so a newer APK may
     /// have been missed.
     pub truncated: bool,
+    /// True when reading one or more folders under `app` failed, so a debug APK may have been missed.
+    pub read_failed: bool,
 }
 
 /// Search `app` for the newest debug APK (`…/build/outputs/…/debug/*.apk`, Flutter's
 /// `flutter-apk/app-debug.apk` or `app-profile.apk`, or .NET MAUI's `bin/Debug/…/*-Signed.apk`),
-/// without following links and with limits. Reports whether the entry cap cut the search short.
+/// without following links and with limits. Reports whether the entry cap or directory read
+/// failures cut the search short.
 pub fn find_debug_apk(app: &Path) -> ApkScan {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     let mut stack = vec![(app.to_path_buf(), 0usize)];
     let mut seen = 0usize;
+    let mut read_failed = false;
     while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                read_failed = true;
+                continue;
+            }
+        };
+        for entry in entries {
+            let Ok(e) = entry else {
+                read_failed = true;
+                continue;
+            };
             seen += 1;
             if seen > APK_MAX_ENTRIES {
-                return ApkScan { apk: best.map(|b| b.1), truncated: true };
+                return ApkScan { apk: best.map(|b| b.1), truncated: true, read_failed };
             }
-            let Ok(kind) = e.file_type() else { continue };
+            let Ok(kind) = e.file_type() else {
+                read_failed = true;
+                continue;
+            };
             let path = e.path();
             let name = e.file_name().to_string_lossy().to_ascii_lowercase();
             if kind.is_dir() && depth < APK_MAX_DEPTH && !matches!(name.as_str(), ".git" | ".gradle" | "node_modules" | ".dart_tool" | "intermediates" | "tmp")
@@ -1087,8 +1105,13 @@ pub fn find_debug_apk(app: &Path) -> ApkScan {
                 if rel.contains("/androidtest/") || name.ends_with("-androidtest.apk") {
                     continue;
                 }
-                let debug = rel.contains("/outputs/")
-                    && (rel.contains("/debug/") || name.contains("debug") || (rel.contains("/flutter-apk/") && name == "app-profile.apk"));
+                // Match the debug build variant directory or exact supported output pattern rather
+                // than any filename substring containing "debug" (so `release/debug-tools-release.apk`
+                // is never selected as a debug build).
+                let is_flutter_apk = rel.contains("/outputs/flutter-apk/")
+                    && (name == "app-debug.apk" || name == "app-profile.apk" || name.ends_with("-debug.apk") || name.ends_with("-profile.apk"));
+                let is_gradle_debug = rel.contains("/outputs/") && rel.contains("/debug/") && !rel.contains("/release/");
+                let debug = is_gradle_debug || is_flutter_apk;
                 // .NET (MAUI) writes bin/Debug/<framework>/<id>-Signed.apk, with an unsigned copy
                 // beside it that no device installs: only the signed one counts.
                 let dotnet = rel.contains("/bin/debug/") && name.ends_with("-signed.apk");
@@ -1101,7 +1124,7 @@ pub fn find_debug_apk(app: &Path) -> ApkScan {
             }
         }
     }
-    ApkScan { apk: best.map(|b| b.1), truncated: false }
+    ApkScan { apk: best.map(|b| b.1), truncated: false, read_failed }
 }
 
 /// The newest debug APK a build left under `app`, when the search completes within its bounds.
@@ -1134,6 +1157,7 @@ mod apk_tests {
         };
         put("app/build/intermediates/apk/debug/app-debug.apk");
         put("app/build/outputs/apk/release/app-release.apk");
+        put("debug-tools/build/outputs/apk/release/debug-tools-release.apk");
         put("libs/other.apk");
         assert_eq!(debug_apk(d.path()), None, "only a build's debug output counts");
         let want = put("app/build/outputs/apk/debug/app-debug.apk");

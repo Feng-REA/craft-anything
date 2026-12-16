@@ -925,18 +925,22 @@ fn project_play(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
             .with_remediation("Use a serial adb_devices_find lists or a name adb_emulators_list shows."));
     }
     let named = p.on.as_deref().map(crate::play::named).transpose()?;
-    if named.is_none() && crate::outputs::site_dir(&app).is_some() {
+    let godot = super::pin_tools::godot(ctx);
+    let found_player = if named.is_none() { crate::play::found(&app, godot.as_deref()).and_then(crate::play::by_id) } else { None };
+    if named.is_none() && found_player.is_none() && crate::outputs::site_dir(&app).is_some() {
         return Err(ToolError::new(ErrorCode::NotSupported, "This project made a website.").with_remediation("Use project_preview to see it."));
     }
     let player = match named {
         Some(player) => {
-            if !player.finds(&app, super::pin_tools::godot(ctx).as_deref()) {
+            // Let the Android player run its own bounded APK scan so a truncated or unreadable
+            // directory search is reported honestly instead of as "nothing to start".
+            if player.id() != crate::play::Android::ID && !player.finds(&app, godot.as_deref()) {
                 return Err(crate::play::nothing_to_start(player.id()));
             }
             player
         }
         // Nothing found: this computer's player says what's missing, as Play always has.
-        None => crate::play::found(&app, super::pin_tools::godot(ctx).as_deref()).and_then(crate::play::by_id).unwrap_or(&crate::play::Computer),
+        None => found_player.unwrap_or(&crate::play::Computer),
     };
     let req = crate::play::PlayRequest { another: p.another, device: p.device, no_window: p.no_window };
     let mut out = player.play(ctx, &ws, &req)?;

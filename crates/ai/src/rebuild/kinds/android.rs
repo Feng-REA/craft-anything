@@ -371,6 +371,9 @@ impl Check for ScreenCheck {
         if scan.truncated {
             return Ok(unknown("The screens weren't compared: searching app/ for a debug APK hit the folder entry limit.".into()));
         }
+        if scan.read_failed {
+            return Ok(unknown("The screens weren't compared: one or more folders under app/ couldn't be read while searching for a debug APK.".into()));
+        }
         let Some(apk) = scan.apk else {
             return Ok(unknown("The screens weren't compared: no debug APK was built.".into()));
         };
@@ -476,6 +479,9 @@ impl Check for InstallCheck {
         let scan = find_debug_apk(&cx.ws.app_dir());
         if scan.truncated {
             return Ok(unknown("The build wasn't tried on a device: searching app/ for a debug APK hit the folder entry limit.".into()));
+        }
+        if scan.read_failed {
+            return Ok(unknown("The build wasn't tried on a device: one or more folders under app/ couldn't be read while searching for a debug APK.".into()));
         }
         let Some(apk) = scan.apk else {
             return Ok(CheckResult::new(

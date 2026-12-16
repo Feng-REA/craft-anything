@@ -20,7 +20,7 @@ use craft_anything_platform::sync::Mutex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
@@ -247,9 +247,18 @@ fn merge_poll(prev: Option<Running>, snap: &PollSnapshot, owned_serial: Option<&
     })
 }
 
-/// The serials of the emulators this session started without a window (and hasn't stopped).
+/// One headless emulator launched by this session, bound to its AVD name, boot instance ID (when
+/// observed), and launcher handle so a later visible emulator reusing the same serial is never
+/// mistaken for our headless instance.
+struct HeadlessRecord {
+    avd_name: String,
+    boot_id: Option<String>,
+    launched: Launched,
+}
+
+/// The emulators this session started without a window (and hasn't stopped), keyed by serial.
 #[derive(Default)]
-struct HeadlessEmulators(Mutex<HashSet<String>>);
+struct HeadlessEmulators(Mutex<HashMap<String, HeadlessRecord>>);
 
 fn headless(ctx: &mut Ctx<'_>) -> Arc<HeadlessEmulators> {
     match ctx.session.ext.get::<HeadlessEmulators>() {
@@ -262,9 +271,57 @@ fn headless(ctx: &mut Ctx<'_>) -> Arc<HeadlessEmulators> {
     }
 }
 
-/// Whether this session started the emulator running as `serial` without a window.
-pub(crate) fn started_headless(ctx: &mut Ctx<'_>, serial: &str) -> bool {
-    headless(ctx).0.lock().unwrap_or_else(PoisonError::into_inner).contains(serial)
+/// Read the Linux kernel's per-boot random UUID from an online emulator so two distinct launches
+/// that share a serial (`emulator-5554`) can never be confused.
+fn emulator_boot_id(adb: &Adb, serial: &str) -> Option<String> {
+    let out = adb.shell(serial, "cat /proc/sys/kernel/random/boot_id").ok()?;
+    if !out.success {
+        return None;
+    }
+    let id = out.stdout_text().trim().to_string();
+    (!id.is_empty() && id.len() <= 64).then_some(id)
+}
+
+/// Whether the emulator currently running as `serial` (for `expected_avd`) is verified to be the
+/// same headless instance this session launched. Clears stale records when the instance exited or
+/// its identity no longer matches.
+pub(crate) fn started_headless(ctx: &mut Ctx<'_>, serial: &str, expected_avd: &str) -> bool {
+    let reg = headless(ctx);
+    let snapshot = {
+        let mut map = reg.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(rec) = map.get(serial) else {
+            return false;
+        };
+        if rec.avd_name != expected_avd {
+            map.remove(serial);
+            return false;
+        }
+        let ended = rec.launched.ended().is_some();
+        if rec.boot_id.is_none() && ended {
+            map.remove(serial);
+            return false;
+        }
+        (rec.boot_id.clone(), ended)
+    };
+    let (expected_boot_id, _ended) = snapshot;
+    match expected_boot_id {
+        Some(expected_id) => {
+            let Some(adb) = quick_adb(ctx) else {
+                return false;
+            };
+            match emulator_boot_id(&adb, serial) {
+                Some(current_id) if current_id == expected_id => true,
+                Some(_) => {
+                    reg.0.lock().unwrap_or_else(PoisonError::into_inner).remove(serial);
+                    false
+                }
+                None => false,
+            }
+        }
+        // No boot_id was captured at start (e.g. start returned before boot completed), so only
+        // treat it as ours while our exact launcher child is still alive.
+        None => true,
+    }
 }
 
 /// What adb and the SDK see now, for choosing a device: every attached device, the virtual device
@@ -436,12 +493,15 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
     };
 
     // Wait for the device to appear in adb under this name, then for its boot to finish. A device
-    // that stays offline is given up on early: a cold boot is tried once, then it is an error.
+    // that stays offline is given up on early: a cold boot is tried once within the same overall
+    // `wait_seconds` deadline, then it is an error.
+    let overall_deadline = started + Duration::from_secs(u64::from(wait));
     let mut wait_d = Duration::from_secs(u64::from(wait));
     let mut attempt = Instant::now();
     let mut watch = BootWatch::default();
     let mut cold_retry = false;
     let mut seen = already.clone();
+    let mut polled_this_attempt = already.is_some();
     loop {
         ctx.cancel.check()?;
         // Check launcher exit before inspecting `seen` or accepting `Booted`: if a concurrent
@@ -467,8 +527,10 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
                     args = build_args(options, owned_port);
                     launched = Some(launch(ctx, &args)?);
                     attempt = Instant::now();
+                    wait_d = overall_deadline.saturating_duration_since(attempt);
                     watch = BootWatch::default();
                     seen = None;
+                    polled_this_attempt = false;
                     continue;
                 }
             }
@@ -502,29 +564,41 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
                         log.display()
                     )));
                 }
-                // The saved quick-boot state is the usual cause: start again without loading it.
+                // The saved quick-boot state is the usual cause: start again without loading it,
+                // staying strictly within the caller's overall `wait_seconds` deadline.
+                let remaining_after_stop = emulator::cold_retry_budget(Duration::from_secs(u64::from(wait)), started.elapsed());
+                if remaining_after_stop.is_zero() {
+                    seen = None;
+                    break;
+                }
                 ctx.report(None, format!("Starting {name} again with a cold boot…"));
                 options.cold_boot = true;
                 cold_retry = true;
                 args = build_args(options, owned_port);
                 launched = Some(launch(ctx, &args)?);
-                wait_d = emulator::cold_retry_budget(Duration::from_secs(u64::from(wait)), started.elapsed());
+                wait_d = remaining_after_stop;
                 attempt = Instant::now();
                 watch = BootWatch::default();
                 seen = None;
+                polled_this_attempt = false;
                 continue;
             }
             Verdict::Continue => {}
         }
-        let deadline = attempt + wait_d;
+        let deadline = (attempt + wait_d).min(overall_deadline);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             continue;
         }
-        std::thread::sleep(POLL.min(remaining));
-        if Instant::now() >= deadline {
-            continue;
+        // Poll immediately on the first pass of a fresh launch so a short `wait_seconds` (e.g. 1s)
+        // is not consumed by the initial sleep before ever querying ADB.
+        if polled_this_attempt {
+            std::thread::sleep(POLL.min(remaining));
+            if Instant::now() >= deadline {
+                continue;
+            }
         }
+        polled_this_attempt = true;
         // adb may be restarting its server while the emulator registers; a failed look is tried again.
         if let Ok(Some(snap)) = running_until(&adb, Some(deadline), owned_serial.as_deref()) {
             seen = merge_poll(seen, &snap, owned_serial.as_deref(), name);
@@ -543,12 +617,18 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
         }
     }
 
-    // Kept so Play knows a device it would show was started where nobody can see it.
+    let pid = launched.as_ref().map(|l| l.pid());
+    let had_launch = launched.is_some();
+    // Kept so Play knows a device it would show was started where nobody can see it, bound to
+    // this exact launch instance and boot ID.
     if options.no_window
-        && launched.is_some()
-        && let Some(r) = &seen
+        && let (Some(l), Some(r)) = (launched, &seen)
     {
-        headless(ctx).0.lock().unwrap_or_else(PoisonError::into_inner).insert(r.serial.clone());
+        let boot_id = r.online().then(|| emulator_boot_id(&adb, &r.serial)).flatten();
+        headless(ctx).0.lock().unwrap_or_else(PoisonError::into_inner).insert(
+            r.serial.clone(),
+            HeadlessRecord { avd_name: name.to_string(), boot_id, launched: l },
+        );
     }
     Ok(Started {
         serial: seen.as_ref().map(|r| r.serial.clone()),
@@ -559,8 +639,8 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
         waited_seconds: started.elapsed().as_secs(),
         program,
         args: if already.is_some() { None } else { Some(args) },
-        pid: launched.as_ref().map(|l| l.pid()),
-        log: launched.as_ref().map(|_| log),
+        pid,
+        log: had_launch.then_some(log),
     })
 }
 
@@ -601,21 +681,42 @@ fn pick_ours(now: &[Running], owned_serial: Option<&str>, name: &str) -> Option<
     now.iter().find(|r| r.name.as_deref() == Some(name)).cloned()
 }
 
+/// Poll `adb devices` until `serial` disappears or `deadline` passes, bounding every ADB query
+/// timeout and sleep by the remaining time so stopping cannot overrun `STOP_WAIT`.
+fn wait_until_gone(ctx: &mut Ctx<'_>, adb: &Adb, serial: &str, deadline: Instant) -> Result<bool, ToolError> {
+    loop {
+        ctx.cancel.check()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        let step_timeout = remaining.min(QUICK);
+        let q = adb.clone().timeout(step_timeout).idle_timeout(step_timeout);
+        if q.devices().is_ok_and(|d| !d.iter().any(|d| d.serial == serial)) {
+            return Ok(true);
+        }
+        let sleep_for = Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now()));
+        if sleep_for.is_zero() {
+            return Ok(false);
+        }
+        std::thread::sleep(sleep_for);
+    }
+}
+
 /// End an emulator this call started and wait until adb no longer lists `serial`, so a second
 /// start doesn't meet the first. The console is asked first only when `serial` matches our bound
 /// `owned_serial`, then the launcher is stopped.
 fn end_emulator(ctx: &mut Ctx<'_>, adb: &Adb, launched: &Launched, serial: &str, owned_serial: Option<&str>) -> Result<(), ToolError> {
+    let deadline = Instant::now() + STOP_WAIT;
     if owned_serial == Some(serial) && emulator::is_emulator_serial(serial) {
-        let _ = adb.targeted(serial, ["emu", "kill"]);
+        let step_timeout = deadline.saturating_duration_since(Instant::now()).min(QUICK);
+        if !step_timeout.is_zero() {
+            let _ = adb.clone().timeout(step_timeout).idle_timeout(step_timeout).targeted(serial, ["emu", "kill"]);
+        }
     }
     launched.stop();
-    let started = Instant::now();
-    while started.elapsed() < STOP_WAIT {
-        ctx.cancel.check()?;
-        if adb.devices().is_ok_and(|d| !d.iter().any(|d| d.serial == serial)) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(500));
+    if wait_until_gone(ctx, adb, serial, deadline)? {
+        return Ok(());
     }
     Err(ToolError::new(
         ErrorCode::ProgramFailed,
@@ -708,15 +809,7 @@ pub(crate) fn stop_emulator(ctx: &mut Ctx<'_>, serial: &str) -> Result<Stopped, 
     let out = adb.targeted(serial, ["emu", "kill"])?;
     let said = format!("{}{}", out.stdout_text(), out.stderr_text());
     let started = Instant::now();
-    let mut gone = false;
-    while started.elapsed() < STOP_WAIT {
-        ctx.cancel.check()?;
-        if adb.devices().is_ok_and(|d| !d.iter().any(|d| d.serial == serial)) {
-            gone = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    let gone = wait_until_gone(ctx, &adb, serial, started + STOP_WAIT)?;
     if !gone {
         let last = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("nothing").trim().to_string();
         return Err(ToolError::new(

@@ -118,6 +118,10 @@ fn engines_android_sdk_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     if truncated {
         lims.push(Limitation::new("truncated", format!("A folder had more than {} entries; the lists may be short.", android_sdk::MAX_ENTRIES)));
     }
+    let avd_unreadable = avds.as_ref().and_then(|a| a.read_error.as_deref());
+    if let Some(err) = avd_unreadable {
+        lims.push(Limitation::new("avd_dir_unreadable", format!("Could not read the virtual-device folder completely: {err}")));
+    }
     if avds.is_none() {
         lims.push(Limitation::new("no_avd_folder", "No folder of virtual devices was found, so none are listed; that is not the same as having none."));
     }
@@ -125,9 +129,11 @@ fn engines_android_sdk_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     let build_tools = android_build_tools(ctx.session, sdk.as_ref());
     let devices = avds.as_ref().map(|a| a.devices.len()).unwrap_or(0);
     let usable = avds.as_ref().map(|a| a.devices.iter().filter(|d| d.usable).count()).unwrap_or(0);
-    // What building and running an app each need, decided on what was seen.
-    let can_build = sdk.as_ref().is_some_and(|s| !s.build_tools.is_empty() && !s.platforms.is_empty());
-    let can_emulate = sdk.as_ref().is_some_and(|s| s.emulator.is_some()) && usable > 0;
+    // What building and running an app each need, decided on actual required files (not empty dirs).
+    let has_platform_jar = sdk.as_ref().is_some_and(|s| s.platforms.iter().any(|p| p.path.join("android.jar").is_file()));
+    let has_build_tools = BuildTool::ALL.iter().all(|t| sdk.as_ref().and_then(|s| s.build_tool(*t)).is_some());
+    let can_build = has_platform_jar && has_build_tools;
+    let can_emulate = sdk.as_ref().and_then(craft_anything_engines::emulator::program).is_some() && usable > 0;
     let summary = match &sdk {
         Some(s) => format!(
             "Android SDK at {}: {} build tools, {} platform(s), {} NDK(s), {} system image(s){}; {} virtual device(s).",
@@ -162,7 +168,7 @@ fn engines_android_sdk_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         language_id: None,
     };
     let mut coverage = Coverage::complete(examined as u64);
-    if truncated {
+    if truncated || avd_unreadable.is_some() {
         coverage.status = CoverageStatus::Partial;
     }
     let e = EvidenceBuilder::new(SDK_CHECK_TOOL, Subject { kind: "engine".into(), sha256: None, name: Some("android-sdk".into()) }, env)
@@ -226,6 +232,18 @@ mod tests {
     fn a_given_sdk_and_device_folder_are_reported_as_seen() {
         let (sdk, avds) = (sdk(), avds());
         let e = Engine::new(crate::testing::session());
+        // Empty package folders must not falsely claim build or emulation readiness.
+        let empty = call(&e, SDK_CHECK_TOOL, json!({"sdk_root": sdk.path(), "avd_home": avds.path()}));
+        assert_eq!((empty["result"]["can_build"].as_bool(), empty["result"]["can_emulate"].as_bool()), (Some(false), Some(false)));
+        // Populate required build-tool files, platform android.jar, and emulator executable.
+        let bt = sdk.path().join("build-tools").join("36.1.0");
+        for n in ["aapt2.exe", "apksigner.bat", "zipalign.exe", "aapt2", "apksigner", "zipalign"] {
+            fs::write(bt.join(n), b"stand-in").unwrap();
+        }
+        fs::write(sdk.path().join("platforms").join("android-36").join("android.jar"), b"jar").unwrap();
+        let emu_exe = if cfg!(windows) { "emulator.exe" } else { "emulator" };
+        fs::write(sdk.path().join("emulator").join(emu_exe), b"stand-in").unwrap();
+
         let v = call(&e, SDK_CHECK_TOOL, json!({"sdk_root": sdk.path(), "avd_home": avds.path()}));
         let r = &v["result"];
         assert_eq!(r["found"], true);

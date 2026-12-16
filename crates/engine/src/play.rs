@@ -113,6 +113,13 @@ impl Player for Android {
             )
             .with_remediation("Clean build caches or large temporary directories inside app/ and try again."));
         }
+        if scan.read_failed {
+            return Err(ToolError::new(
+                ErrorCode::NotSupported,
+                "Could not read one or more folders under app/ while searching for a debug APK; cannot be sure which APK was built.",
+            )
+            .with_remediation("Check folder permissions inside app/ and try again."));
+        }
         let Some(apk) = scan.apk else {
             return Err(ToolError::new(ErrorCode::NotFound, "No debug APK was built yet in app/.")
                 .with_remediation("Build it with the stack's own build so it lands under build/outputs/…/debug/ (a rebuild does)."));
@@ -131,7 +138,7 @@ impl Player for Android {
         let mut restarted = false;
         let mut started = false;
         let (serial, avd, how) = match chosen.choice {
-            Choice::Use { serial, avd: Some(name), how } if !req.no_window && emulator_tools::started_headless(ctx, &serial) => {
+            Choice::Use { serial, avd: Some(name), how } if !req.no_window && emulator_tools::started_headless(ctx, &serial, &name) => {
                 // Started by a check where nobody can see it: start it again with a window.
                 ctx.report(None, format!("{name} is running without a window; starting it again with one…"));
                 emulator_tools::stop_emulator(ctx, &serial)?;

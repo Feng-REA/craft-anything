@@ -157,6 +157,9 @@ pub struct Avds {
     pub home: PathBuf,
     pub devices: Vec<Avd>,
     pub truncated: bool,
+    /// Set when reading the AVD directory (or one of its entries) failed, so the list may be incomplete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_error: Option<String>,
 }
 
 /// The SDK an adb belongs to: `<sdk>/platform-tools/adb`. `None` for an adb installed any other way.
@@ -195,18 +198,29 @@ pub fn read(root: &Path, source: RootSource) -> Sdk {
     let ndks = packages("ndk");
     let cmdline_tools = packages("cmdline-tools");
     let mut system_images = Vec::new();
-    let (platform_dirs, cut) = subdirs(&root.join("system-images"));
+    // Bound total directory entries inspected across all three levels of `system-images` so a
+    // wide tree with few valid images cannot cause quadratic/cubic `read_dir` work.
+    let mut scan_budget = MAX_ENTRIES.saturating_mul(8);
+    let (platform_dirs, cut) = subdirs_budgeted(&root.join("system-images"), &mut scan_budget);
     truncated |= cut;
-    for (platform, platform_path) in platform_dirs {
-        let (tags, cut) = subdirs(&platform_path);
+    'scan: for (platform, platform_path) in platform_dirs {
+        if scan_budget == 0 {
+            truncated = true;
+            break 'scan;
+        }
+        let (tags, cut) = subdirs_budgeted(&platform_path, &mut scan_budget);
         truncated |= cut;
         for (tag, tag_path) in tags {
-            let (abis, cut) = subdirs(&tag_path);
+            if scan_budget == 0 {
+                truncated = true;
+                break 'scan;
+            }
+            let (abis, cut) = subdirs_budgeted(&tag_path, &mut scan_budget);
             truncated |= cut;
             for (abi, path) in abis {
                 if system_images.len() >= MAX_ENTRIES {
                     truncated = true;
-                    break;
+                    break 'scan;
                 }
                 system_images.push(SystemImage { platform: platform.clone(), tag: tag.clone(), abi, revision: revision(&path), path });
             }
@@ -303,14 +317,27 @@ pub fn find_avds(homes: &[PathBuf]) -> Option<Avds> {
 pub fn read_avds(home: &Path) -> Avds {
     let mut devices = Vec::new();
     let mut truncated = false;
-    let Ok(entries) = std::fs::read_dir(home) else {
-        return Avds { home: home.to_path_buf(), devices, truncated };
+    let mut read_error = None;
+    let entries = match std::fs::read_dir(home) {
+        Ok(entries) => entries,
+        Err(err) => {
+            return Avds { home: home.to_path_buf(), devices, truncated, read_error: Some(err.to_string()) };
+        }
     };
-    for (seen, entry) in entries.flatten().enumerate() {
+    for (seen, entry) in entries.enumerate() {
         if seen >= MAX_ENTRIES {
             truncated = true;
             break;
         }
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                if read_error.is_none() {
+                    read_error = Some(err.to_string());
+                }
+                continue;
+            }
+        };
         let path = entry.path();
         let is_ini = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ini"));
         let Some(name) = path.file_stem().and_then(|s| s.to_str()).filter(|_| is_ini && path.is_file()) else {
@@ -319,7 +346,7 @@ pub fn read_avds(home: &Path) -> Avds {
         devices.push(read_avd(home, name, &path));
     }
     devices.sort_by(|a, b| a.name.cmp(&b.name));
-    Avds { home: home.to_path_buf(), devices, truncated }
+    Avds { home: home.to_path_buf(), devices, truncated, read_error }
 }
 
 fn read_avd(home: &Path, name: &str, ini: &Path) -> Avd {
@@ -361,8 +388,15 @@ fn revision(package: &Path) -> Option<String> {
 }
 
 /// The `key=value` lines of a small properties or `.ini` file; comments, sections and anything
-/// past the caps are left out. An unreadable file has none.
+/// past the caps are left out. Non-regular files (such as Unix named pipes) and unreadable files
+/// are rejected before opening so synchronous inspection can never block.
 fn properties(file: &Path) -> Vec<(String, String)> {
+    let Ok(meta) = std::fs::metadata(file) else {
+        return Vec::new();
+    };
+    if !meta.is_file() {
+        return Vec::new();
+    }
     let Ok(f) = std::fs::File::open(file) else {
         return Vec::new();
     };
@@ -386,14 +420,21 @@ fn properties(file: &Path) -> Vec<(String, String)> {
 
 /// The sub-folders of a folder as (name, path), and whether the listing was cut at the cap.
 fn subdirs(dir: &Path) -> (Vec<(String, PathBuf)>, bool) {
+    let mut budget = MAX_ENTRIES;
+    subdirs_budgeted(dir, &mut budget)
+}
+
+/// Like [`subdirs`], also bounded by a shared `budget` across nested directory walks.
+fn subdirs_budgeted(dir: &Path, budget: &mut usize) -> (Vec<(String, PathBuf)>, bool) {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (out, false);
     };
     for (seen, entry) in entries.flatten().enumerate() {
-        if seen >= MAX_ENTRIES {
+        if seen >= MAX_ENTRIES || *budget == 0 {
             return (out, true);
         }
+        *budget -= 1;
         let path = entry.path();
         if let Some(name) = entry.file_name().to_str()
             && path.is_dir()

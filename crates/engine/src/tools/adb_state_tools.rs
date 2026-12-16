@@ -62,9 +62,23 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let mut lims = Vec::new();
     let mut partial = false;
     let activity_timed_out = text.contains("DUMP TIMEOUT") || out.stderr_text().contains("DUMP TIMEOUT");
+    if !out.success {
+        partial = true;
+        lims.push(Limitation::new(
+            "activity_dump_failed",
+            format!("The device's activity listing exited with code {:?}; the foreground activity may be missing.", out.code),
+        ));
+    }
     if activity_timed_out {
         partial = true;
         lims.push(Limitation::new("activity_dump_timeout", "The device's activity listing timed out; the foreground activity may be missing."));
+    }
+    if out.stdout_truncated {
+        partial = true;
+        lims.push(Limitation::new(
+            "activity_dump_truncated",
+            "The device's activity listing exceeded the output capture limit; the foreground activity may be missing.",
+        ));
     }
     if stack.tasks.is_empty() {
         lims.push(Limitation::new(
@@ -79,6 +93,7 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             format!("Lists were cut at {} tasks of {} activities.", android_state::MAX_TASKS, android_state::MAX_ACTIVITIES),
         ));
     }
+    let activity_incomplete = !out.success || activity_timed_out || out.stdout_truncated || stack.truncated;
 
     let package = asked.clone().or_else(|| stack.resumed.as_ref().map(|r| r.package.clone()));
     let mut app = Value::Null;
@@ -87,8 +102,12 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         let pkg = adb::validate_package(pkg)?;
         let (running, pids) = match adb.shell(serial, &format!("pidof {pkg}")) {
             Ok(o) => {
-                let parsed: Vec<u32> = o.stdout_text().split_whitespace().filter_map(|w| w.parse().ok()).take(64).collect();
-                (Some(!parsed.is_empty()), parsed)
+                let (r, p, err_msg) = interpret_pidof(&o);
+                if let Some(msg) = err_msg {
+                    partial = true;
+                    lims.push(Limitation::new("pidof_failed", format!("Could not check whether {pkg} is running: {msg}")));
+                }
+                (r, p)
             }
             Err(err) => {
                 partial = true;
@@ -104,9 +123,15 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
                 let timed_out = dump_text.contains("DUMP TIMEOUT") || dump_err.contains("DUMP TIMEOUT") || dump_text.contains("Can't find service: package");
                 let has_listing = dump_text.lines().any(|l| matches!(l.trim(), "Packages:" | "Shared users:" | "Activity Resolver Table:" | "Dexopt state:"))
                     || dump_text.contains("Unable to find package:");
-                if !dump.success || timed_out || (!perms.found && !has_listing) {
-                    lims.push(Limitation::new("package_dump_failed", format!("The device did not return a complete package listing for {pkg}.")));
-                    (perms, None, true)
+                if !dump.success || timed_out || dump.stdout_truncated || (!perms.found && !has_listing) {
+                    let msg = if dump.stdout_truncated {
+                        format!("The package listing for {pkg} exceeded the output capture limit; runtime permissions may be incomplete.")
+                    } else {
+                        format!("The device did not return a complete package listing for {pkg}.")
+                    };
+                    lims.push(Limitation::new("package_dump_failed", msg));
+                    let found = perms.found;
+                    (perms, if dump.stdout_truncated && found { Some(true) } else { None }, true)
                 } else {
                     let found = perms.found;
                     if !found {
@@ -135,7 +160,7 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             .collect();
         let granted: std::collections::BTreeSet<&str> = perms.held.iter().filter(|x| x.granted == Some(true)).map(|x| x.name.as_str()).collect();
         let granted_count = permissions_complete.then_some(granted.len());
-        let on_screen = if stack.resumed.is_none() && activity_timed_out { None } else { Some(stack.resumed.as_ref().is_some_and(|r| r.package == pkg)) };
+        let on_screen = if stack.resumed.is_none() && activity_incomplete { None } else { Some(stack.resumed.as_ref().is_some_and(|r| r.package == pkg)) };
         app = json!({
             "package": pkg,
             "installed": installed,
@@ -150,16 +175,16 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "observed_granted_count": granted.len(),
             "runtime_denied": runtime_denied,
         });
-    } else if activity_timed_out {
+    } else if activity_incomplete {
         lims.push(Limitation::new(
             "no_app",
-            "No app was named and the activity listing timed out before identifying the foreground app, so the default package could not be determined.",
+            "No app was named and the activity listing was incomplete before identifying the foreground app, so the default package could not be determined.",
         ));
     } else {
         lims.push(Limitation::new("no_app", "No app was named and none is on screen, so no app's permissions were read."));
     }
 
-    let summary = format_summary(&stack, &app, activity_timed_out);
+    let summary = format_summary(&stack, &app, activity_incomplete);
     let mut coverage = Coverage::complete(stack.tasks.len() as u64);
     if partial {
         coverage.status = CoverageStatus::Partial;
@@ -173,7 +198,33 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     Ok(ToolOutput::evidence(e))
 }
 
-fn format_summary(stack: &android_state::ActivityStack, app: &Value, activity_timed_out: bool) -> String {
+/// Distinguish a normal `pidof` no-match (`exit 1` with empty stdout/stderr) from an ADB or device
+/// failure so a dropped connection never becomes `running: false`.
+fn interpret_pidof(o: &craft_anything_platform::process::Output) -> (Option<bool>, Vec<u32>, Option<String>) {
+    let stdout = o.stdout_text();
+    let stderr = o.stderr_text();
+    if o.success {
+        let parsed: Vec<u32> = stdout.split_whitespace().filter_map(|w| w.parse().ok()).take(64).collect();
+        if parsed.is_empty() && !stdout.trim().is_empty() {
+            return (None, Vec::new(), Some("unexpected non-numeric pidof output".into()));
+        }
+        return (Some(!parsed.is_empty()), parsed, None);
+    }
+    if o.code == Some(1) && stdout.trim().is_empty() && stderr.trim().is_empty() && !o.stdout_truncated {
+        return (Some(false), Vec::new(), None);
+    }
+    let detail = stderr.trim();
+    let why = if !detail.is_empty() {
+        detail.chars().take(200).collect()
+    } else if !stdout.trim().is_empty() {
+        stdout.trim().chars().take(200).collect()
+    } else {
+        format!("exit code {:?}", o.code)
+    };
+    (None, Vec::new(), Some(why))
+}
+
+fn format_summary(stack: &android_state::ActivityStack, app: &Value, activity_incomplete: bool) -> String {
     match (&stack.resumed, app) {
         (Some(r), Value::Object(a)) => {
             let pkg = a.get("package").and_then(Value::as_str).unwrap_or_default();
@@ -192,7 +243,7 @@ fn format_summary(stack: &android_state::ActivityStack, app: &Value, activity_ti
             format!("{} is on screen; {} task(s). {pkg}: {running}, {perms_text}.", r.class, stack.tasks.len())
         }
         (Some(r), _) => format!("{} is on screen; {} task(s).", r.class, stack.tasks.len()),
-        (None, _) if activity_timed_out => format!("Foreground activity unknown (activity listing timed out); {} task(s).", stack.tasks.len()),
+        (None, _) if activity_incomplete => format!("Foreground activity unknown (activity listing incomplete); {} task(s).", stack.tasks.len()),
         (None, _) => format!("No activity is on screen; {} task(s).", stack.tasks.len()),
     }
 }
@@ -284,5 +335,40 @@ mod tests {
         assert!(timed_out_summary.contains("Foreground activity unknown"), "{timed_out_summary}");
         assert!(!timed_out_summary.contains("No activity is on screen"), "{timed_out_summary}");
         assert!(format_summary(&no_resumed, &Value::Null, false).contains("No activity is on screen"));
+    }
+
+    #[test]
+    fn pidof_distinguishes_no_match_from_adb_failure() {
+        let make = |code, success, stdout: &[u8], stderr: &[u8]| craft_anything_platform::process::Output {
+            code,
+            success,
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stdout_tail: Vec::new(),
+            stderr_tail: Vec::new(),
+            duration: std::time::Duration::ZERO,
+        };
+
+        let (running, pids, err) = interpret_pidof(&make(Some(0), true, b"1234 5678\n", b""));
+        assert_eq!(running, Some(true));
+        assert_eq!(pids, vec![1234, 5678]);
+        assert!(err.is_none());
+
+        let (running, pids, err) = interpret_pidof(&make(Some(1), false, b"", b""));
+        assert_eq!(running, Some(false));
+        assert!(pids.is_empty());
+        assert!(err.is_none());
+
+        let (running, pids, err) = interpret_pidof(&make(Some(1), false, b"", b"adb: device offline\n"));
+        assert_eq!(running, None);
+        assert!(pids.is_empty());
+        assert!(err.is_some());
+
+        let (running, pids, err) = interpret_pidof(&make(Some(127), false, b"", b""));
+        assert_eq!(running, None);
+        assert!(pids.is_empty());
+        assert!(err.is_some());
     }
 }
