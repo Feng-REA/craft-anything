@@ -60,6 +60,117 @@ impl TargetContext {
     }
 }
 
+/// Which deep code-inspection tool family applies to a target.
+///
+/// Every [`TargetKind`] maps to one through [`TargetKind::inspection_family`], so a new target
+/// kind brings its own inspection family without adding match arms in downstream crates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum InspectionFamily {
+    /// Native machine code (ELF, PE, Mach-O, DOS .COM, raw binary).
+    Native,
+    /// A .NET assembly (`il_only: true` has only managed IL; `il_only: false` is mixed-mode
+    /// with native functions too).
+    Managed { il_only: bool },
+    /// Java bytecode (JAR, WAR, `.class`).
+    Java,
+    /// Android app or DEX bytecode (APK, DEX).
+    Android,
+    /// JavaScript or Electron app (ASAR, script, or unpacked JS app folder).
+    JavaScript,
+    /// Unknown, container or non-code target (folders, archives, or a target that could not be
+    /// loaded): ask for general inspection rather than guessing a tool family.
+    #[default]
+    Unknown,
+}
+
+/// One canonical engine tool call that counts as deep code inspection for an [`InspectionFamily`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InspectionToolRule {
+    pub tool_id: &'static str,
+    /// When `Some(flag)`, that boolean parameter in the tool input must be `true`.
+    pub required_true_flag: Option<&'static str>,
+}
+
+const NATIVE_INSPECTION_RULES: &[InspectionToolRule] = &[
+    InspectionToolRule { tool_id: crate::tools::native_function::PSEUDOCODE_TOOL, required_true_flag: None },
+    InspectionToolRule { tool_id: "native_functions_decompile", required_true_flag: None },
+];
+
+const MANAGED_IL_ONLY_RULES: &[InspectionToolRule] = &[
+    InspectionToolRule { tool_id: "managed_members_list", required_true_flag: Some("include_il") },
+    InspectionToolRule { tool_id: "managed_ilspy_decompile", required_true_flag: None },
+];
+
+const MANAGED_MIXED_RULES: &[InspectionToolRule] = &[
+    InspectionToolRule { tool_id: "managed_members_list", required_true_flag: Some("include_il") },
+    InspectionToolRule { tool_id: "managed_ilspy_decompile", required_true_flag: None },
+    InspectionToolRule { tool_id: crate::tools::native_function::PSEUDOCODE_TOOL, required_true_flag: None },
+    InspectionToolRule { tool_id: "native_functions_decompile", required_true_flag: None },
+];
+
+const JAVA_INSPECTION_RULES: &[InspectionToolRule] = &[
+    InspectionToolRule { tool_id: "java_method_show", required_true_flag: None },
+    InspectionToolRule { tool_id: "java_vineflower_decompile", required_true_flag: None },
+    InspectionToolRule { tool_id: "java_class_show", required_true_flag: Some("decompile") },
+];
+
+const ANDROID_INSPECTION_RULES: &[InspectionToolRule] = &[
+    InspectionToolRule { tool_id: "android_method_show", required_true_flag: None },
+    InspectionToolRule { tool_id: "android_jeb_decompile", required_true_flag: None },
+    InspectionToolRule { tool_id: "android_dart_snapshot_show", required_true_flag: None },
+];
+
+const JAVASCRIPT_INSPECTION_RULES: &[InspectionToolRule] = &[
+    InspectionToolRule { tool_id: "js_sources_restore", required_true_flag: None },
+    InspectionToolRule { tool_id: "js_source_locate", required_true_flag: None },
+    InspectionToolRule { tool_id: "js_function_explain", required_true_flag: None },
+];
+
+const GENERAL_INSPECTION_RULES: &[InspectionToolRule] = &[
+    InspectionToolRule { tool_id: crate::tools::native_function::PSEUDOCODE_TOOL, required_true_flag: None },
+    InspectionToolRule { tool_id: "native_functions_decompile", required_true_flag: None },
+    InspectionToolRule { tool_id: "managed_members_list", required_true_flag: Some("include_il") },
+    InspectionToolRule { tool_id: "managed_ilspy_decompile", required_true_flag: None },
+    InspectionToolRule { tool_id: "java_method_show", required_true_flag: None },
+    InspectionToolRule { tool_id: "java_vineflower_decompile", required_true_flag: None },
+    InspectionToolRule { tool_id: "java_class_show", required_true_flag: Some("decompile") },
+    InspectionToolRule { tool_id: "android_method_show", required_true_flag: None },
+    InspectionToolRule { tool_id: "android_jeb_decompile", required_true_flag: None },
+    InspectionToolRule { tool_id: "android_dart_snapshot_show", required_true_flag: None },
+    InspectionToolRule { tool_id: "js_sources_restore", required_true_flag: None },
+    InspectionToolRule { tool_id: "js_source_locate", required_true_flag: None },
+    InspectionToolRule { tool_id: "js_function_explain", required_true_flag: None },
+    InspectionToolRule { tool_id: "formats_wasm_module_show", required_true_flag: None },
+    InspectionToolRule { tool_id: "formats_evm_interface_show", required_true_flag: None },
+];
+
+impl InspectionFamily {
+    /// Ghidra only helps for native code or mixed-mode .NET assemblies with native bodies.
+    pub fn uses_ghidra(self) -> bool {
+        matches!(self, Self::Native | Self::Managed { il_only: false })
+    }
+
+    /// Canonical engine tools that count as deep code inspection for this family.
+    pub fn deep_inspection_rules(self) -> &'static [InspectionToolRule] {
+        match self {
+            Self::Native => NATIVE_INSPECTION_RULES,
+            Self::Managed { il_only: true } => MANAGED_IL_ONLY_RULES,
+            Self::Managed { il_only: false } => MANAGED_MIXED_RULES,
+            Self::Java => JAVA_INSPECTION_RULES,
+            Self::Android => ANDROID_INSPECTION_RULES,
+            Self::JavaScript => JAVASCRIPT_INSPECTION_RULES,
+            Self::Unknown => GENERAL_INSPECTION_RULES,
+        }
+    }
+
+    /// Whether calling `canonical_id` with `input` counts as deep code inspection for this family.
+    pub fn tool_marks_inspected(self, canonical_id: &str, input: &serde_json::Value) -> bool {
+        self.deep_inspection_rules().iter().any(|rule| {
+            rule.tool_id == canonical_id && rule.required_true_flag.is_none_or(|flag| input.get(flag).and_then(serde_json::Value::as_bool) == Some(true))
+        })
+    }
+}
+
 /// What kind of thing a target is. Detected from content, never from the extension alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -129,6 +240,31 @@ impl TargetKind {
 
     pub fn id(self) -> String {
         serde_json::to_value(self).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "unknown".into())
+    }
+
+    /// Which deep code-inspection tool family applies to this target kind by default.
+    ///
+    /// For [`TargetKind::Managed`], prefer [`Target::inspection_family`] when bytes are loaded so
+    /// mixed-mode assemblies (`il_only: false`) keep native inspection alongside managed IL.
+    pub fn inspection_family(self) -> InspectionFamily {
+        match self {
+            TargetKind::Elf | TargetKind::Pe | TargetKind::MachO | TargetKind::MachOFat | TargetKind::DosCom | TargetKind::RawBinary => {
+                InspectionFamily::Native
+            }
+            TargetKind::Managed => InspectionFamily::Managed { il_only: true },
+            TargetKind::Jar | TargetKind::JavaClass => InspectionFamily::Java,
+            TargetKind::Apk | TargetKind::Dex => InspectionFamily::Android,
+            TargetKind::Asar | TargetKind::Script => InspectionFamily::JavaScript,
+            TargetKind::Directory
+            | TargetKind::Zip
+            | TargetKind::Wasm
+            | TargetKind::Evm
+            | TargetKind::NetworkCapture
+            | TargetKind::Plist
+            | TargetKind::Sqlite
+            | TargetKind::Text
+            | TargetKind::Unknown => InspectionFamily::Unknown,
+        }
     }
 }
 
@@ -279,6 +415,21 @@ impl Target {
 
     pub fn subject(&self) -> Subject {
         Subject { kind: self.kind.id(), sha256: Some(self.sha256.clone()), name: Some(self.name.clone()) }
+    }
+
+    /// Which deep code-inspection tool family applies to this loaded target.
+    ///
+    /// Refines [`TargetKind::Managed`] from its CLI header (`COMIMAGE_FLAGS_ILONLY`), so
+    /// mixed-mode assemblies keep both managed and native inspection.
+    pub fn inspection_family(&self) -> InspectionFamily {
+        match self.kind {
+            TargetKind::Managed => {
+                let il_only = craft_anything_formats::dotnet::pe::parse_pe(&self.bytes)
+                    .is_ok_and(|pe| pe.cli.flags & craft_anything_formats::dotnet::pe::COMIMAGE_FLAGS_ILONLY != 0);
+                InspectionFamily::Managed { il_only }
+            }
+            kind => kind.inspection_family(),
+        }
     }
 
     /// Fail if the file on disk no longer matches what we loaded.
@@ -512,5 +663,124 @@ mod tests {
         let err = hash_reader_capped(&mut broken, path, u64::MAX).unwrap_err();
         assert_eq!(err.code, ErrorCode::FileError);
         assert!(err.message.contains("stream.bin"), "unexpected message: {}", err.message);
+    }
+
+    #[test]
+    fn inspection_family_rules_are_per_kind_and_registered() {
+        let engine = crate::Engine::new(crate::testing::session());
+        let all_families = [
+            InspectionFamily::Native,
+            InspectionFamily::Managed { il_only: true },
+            InspectionFamily::Managed { il_only: false },
+            InspectionFamily::Java,
+            InspectionFamily::Android,
+            InspectionFamily::JavaScript,
+            InspectionFamily::Unknown,
+        ];
+        for family in all_families {
+            for rule in family.deep_inspection_rules() {
+                assert!(engine.registry().get(rule.tool_id).is_some(), "unregistered inspection tool {} in {family:?}", rule.tool_id);
+            }
+        }
+
+        // Ghidra applies only to native code and mixed-mode .NET assemblies.
+        assert!(InspectionFamily::Native.uses_ghidra());
+        assert!(InspectionFamily::Managed { il_only: false }.uses_ghidra());
+        assert!(!InspectionFamily::Managed { il_only: true }.uses_ghidra());
+        assert!(!InspectionFamily::Java.uses_ghidra());
+        assert!(!InspectionFamily::Android.uses_ghidra());
+        assert!(!InspectionFamily::JavaScript.uses_ghidra());
+        assert!(!InspectionFamily::Unknown.uses_ghidra());
+
+        // Every family accepts its own deep tools and rejects tools from unrelated families.
+        let empty = serde_json::json!({});
+        let il_true = serde_json::json!({"include_il": true});
+        let il_false = serde_json::json!({"include_il": false});
+        let dec_true = serde_json::json!({"decompile": true});
+        let dec_false = serde_json::json!({"decompile": false});
+
+        // Native
+        assert!(InspectionFamily::Native.tool_marks_inspected("native_function_pseudocode", &empty));
+        assert!(InspectionFamily::Native.tool_marks_inspected("native_functions_decompile", &empty));
+        assert!(!InspectionFamily::Native.tool_marks_inspected("managed_members_list", &il_true));
+        assert!(!InspectionFamily::Native.tool_marks_inspected("java_method_show", &empty));
+        assert!(!InspectionFamily::Native.tool_marks_inspected("android_method_show", &empty));
+        assert!(!InspectionFamily::Native.tool_marks_inspected("js_sources_restore", &empty));
+
+        // IL-only .NET: native pseudocode on a stub must NOT count.
+        let il_only = InspectionFamily::Managed { il_only: true };
+        assert!(il_only.tool_marks_inspected("managed_members_list", &il_true));
+        assert!(il_only.tool_marks_inspected("managed_ilspy_decompile", &empty));
+        assert!(!il_only.tool_marks_inspected("managed_members_list", &il_false));
+        assert!(!il_only.tool_marks_inspected("native_function_pseudocode", &empty));
+        assert!(!il_only.tool_marks_inspected("java_method_show", &empty));
+        assert!(!il_only.tool_marks_inspected("android_method_show", &empty));
+        assert!(!il_only.tool_marks_inspected("js_sources_restore", &empty));
+
+        // Mixed-mode .NET: both managed IL and native pseudocode count, other families do not.
+        let mixed = InspectionFamily::Managed { il_only: false };
+        assert!(mixed.tool_marks_inspected("managed_members_list", &il_true));
+        assert!(mixed.tool_marks_inspected("native_function_pseudocode", &empty));
+        assert!(!mixed.tool_marks_inspected("managed_members_list", &il_false));
+        assert!(!mixed.tool_marks_inspected("java_method_show", &empty));
+        assert!(!mixed.tool_marks_inspected("android_method_show", &empty));
+        assert!(!mixed.tool_marks_inspected("js_sources_restore", &empty));
+
+        // Java
+        assert!(InspectionFamily::Java.tool_marks_inspected("java_method_show", &empty));
+        assert!(InspectionFamily::Java.tool_marks_inspected("java_vineflower_decompile", &empty));
+        assert!(InspectionFamily::Java.tool_marks_inspected("java_class_show", &dec_true));
+        assert!(!InspectionFamily::Java.tool_marks_inspected("java_class_show", &dec_false));
+        assert!(!InspectionFamily::Java.tool_marks_inspected("native_function_pseudocode", &empty));
+        assert!(!InspectionFamily::Java.tool_marks_inspected("managed_members_list", &il_true));
+        assert!(!InspectionFamily::Java.tool_marks_inspected("android_method_show", &empty));
+        assert!(!InspectionFamily::Java.tool_marks_inspected("js_sources_restore", &empty));
+
+        // Android
+        assert!(InspectionFamily::Android.tool_marks_inspected("android_method_show", &empty));
+        assert!(InspectionFamily::Android.tool_marks_inspected("android_jeb_decompile", &empty));
+        assert!(InspectionFamily::Android.tool_marks_inspected("android_dart_snapshot_show", &empty));
+        assert!(!InspectionFamily::Android.tool_marks_inspected("native_function_pseudocode", &empty));
+        assert!(!InspectionFamily::Android.tool_marks_inspected("managed_members_list", &il_true));
+        assert!(!InspectionFamily::Android.tool_marks_inspected("java_method_show", &empty));
+        assert!(!InspectionFamily::Android.tool_marks_inspected("js_sources_restore", &empty));
+
+        // JavaScript / Electron
+        assert!(InspectionFamily::JavaScript.tool_marks_inspected("js_sources_restore", &empty));
+        assert!(InspectionFamily::JavaScript.tool_marks_inspected("js_source_locate", &empty));
+        assert!(InspectionFamily::JavaScript.tool_marks_inspected("js_function_explain", &empty));
+        assert!(!InspectionFamily::JavaScript.tool_marks_inspected("js_app_map", &empty));
+        assert!(!InspectionFamily::JavaScript.tool_marks_inspected("native_function_pseudocode", &empty));
+        assert!(!InspectionFamily::JavaScript.tool_marks_inspected("managed_members_list", &il_true));
+        assert!(!InspectionFamily::JavaScript.tool_marks_inspected("java_method_show", &empty));
+        assert!(!InspectionFamily::JavaScript.tool_marks_inspected("android_method_show", &empty));
+
+        // Unknown / general inspection accepts deep inspection from any family.
+        assert!(InspectionFamily::Unknown.tool_marks_inspected("native_function_pseudocode", &empty));
+        assert!(InspectionFamily::Unknown.tool_marks_inspected("managed_members_list", &il_true));
+        assert!(!InspectionFamily::Unknown.tool_marks_inspected("managed_members_list", &il_false));
+        assert!(InspectionFamily::Unknown.tool_marks_inspected("java_method_show", &empty));
+        assert!(InspectionFamily::Unknown.tool_marks_inspected("android_method_show", &empty));
+        assert!(InspectionFamily::Unknown.tool_marks_inspected("js_sources_restore", &empty));
+        assert!(!InspectionFamily::Unknown.tool_marks_inspected("core_target_triage", &empty));
+    }
+
+    #[test]
+    fn target_distinguishes_il_only_and_mixed_mode_managed_assemblies() {
+        let il_bytes = craft_anything_testkit::managed::managed_assembly(1);
+        let il_target = Target::from_bytes(PathBuf::from("IlOnly.dll"), "IlOnly.dll".into(), il_bytes.clone());
+        assert_eq!(il_target.kind, TargetKind::Managed);
+        assert_eq!(il_target.inspection_family(), InspectionFamily::Managed { il_only: true });
+
+        // Clear COMIMAGE_FLAGS_ILONLY (bit 0 at CLI header offset 16) to build a mixed-mode assembly.
+        let pe = craft_anything_formats::dotnet::pe::parse_pe(&il_bytes).unwrap();
+        let flags_offset = pe.rva_to_offset(pe.cli_directory.rva).unwrap() + 16;
+        let mut mixed_bytes = il_bytes;
+        let cleared = pe.cli.flags & !craft_anything_formats::dotnet::pe::COMIMAGE_FLAGS_ILONLY;
+        mixed_bytes[flags_offset..flags_offset + 4].copy_from_slice(&cleared.to_le_bytes());
+
+        let mixed_target = Target::from_bytes(PathBuf::from("Mixed.dll"), "Mixed.dll".into(), mixed_bytes);
+        assert_eq!(mixed_target.kind, TargetKind::Managed);
+        assert_eq!(mixed_target.inspection_family(), InspectionFamily::Managed { il_only: false });
     }
 }
