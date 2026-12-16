@@ -291,13 +291,24 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "adb_app_force_stop",
             "Force-stop an app",
-            "Force-stop a package with `am force-stop`, or clear its data with `pm clear` when `clear_data` is true (which also stops it). Changes the device.",
+            "Force-stop a package with `am force-stop`. Changes the device.",
             "Make an app on the phone stop running.",
             Adb,
             device_write,
             eng,
-            schema_of::<ForceStopParams>,
+            schema_of::<PackageParams>,
             adb_app_force_stop,
+        ),
+        spec(
+            "adb_app_clear_data",
+            "Clear an app's data",
+            "Clear a package's saved data with `pm clear` (which also stops it). Discards app data and changes the device.",
+            "Reset an app on the phone by erasing its saved data.",
+            Adb,
+            device_write | Effects::MAY_DISCARD_DATA,
+            eng,
+            schema_of::<PackageParams>,
+            adb_app_clear_data,
         ),
     ]
 }
@@ -388,17 +399,6 @@ struct PackageParams {
     serial: String,
     /// Package name (e.g. com.example.app).
     package: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct ForceStopParams {
-    serial: String,
-    /// Package name (e.g. com.example.app).
-    package: String,
-    /// Clear the app's own saved data with `pm clear` (also stops the app), so a replay starts fresh.
-    #[serde(default)]
-    clear_data: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -1498,31 +1498,45 @@ fn extra_fragment(key: &str, ty: ExtraType, value: &str) -> Result<String, ToolE
     })
 }
 
+fn pm_clear_succeeded(success: bool, combined: &str) -> bool {
+    success && combined.contains("Success") && !combined.contains("Error") && !combined.contains("Exception")
+}
+
 fn clear_data(adb: &Adb, serial: &str, package: &str) -> Result<(), ToolError> {
     ensure_online(adb, serial)?;
     let out = adb.shell(serial, &format!("pm clear {package}"))?;
     let combined = format!("{}{}", out.stdout_text(), out.stderr_text());
-    if !combined.contains("Success") || combined.contains("Error") || combined.contains("Exception") {
+    if !pm_clear_succeeded(out.success, &combined) {
         return Err(ToolError::new(ErrorCode::ProgramFailed, format!("pm clear failed: {}", tail_text(&combined).trim())));
     }
     Ok(())
 }
 
 fn adb_app_force_stop(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: ForceStopParams = parse_params(params)?;
+    let p: PackageParams = parse_params(params)?;
     let serial = serial_of(&p.serial)?;
     let package = adb::validate_package(&p.package)?;
     let adb = adb_for(ctx)?;
-    if p.clear_data {
-        clear_data(&adb, serial, package)?;
-    } else {
-        force_stop(&adb, serial, package)?;
-    }
-    let summary = if p.clear_data { format!("Cleared data and stopped {package}.") } else { format!("Force-stopped {package}.") };
-    let e = dev_ev(ctx, "adb_app_force_stop", serial, json!({"serial": serial, "package": package, "clear_data": p.clear_data}))
-        .result(json!({"package": package, "cleared": p.clear_data}))
-        .summary(summary)
+    force_stop(&adb, serial, package)?;
+    let e = dev_ev(ctx, "adb_app_force_stop", serial, json!({"serial": serial, "package": package}))
+        .result(json!({"package": package}))
+        .summary(format!("Force-stopped {package}."))
         .limitation(Limitation::new("device_changed", "This stopped an app on the device."))
+        .coverage(Coverage::complete(1))
+        .build()?;
+    done(e)
+}
+
+fn adb_app_clear_data(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: PackageParams = parse_params(params)?;
+    let serial = serial_of(&p.serial)?;
+    let package = adb::validate_package(&p.package)?;
+    let adb = adb_for(ctx)?;
+    clear_data(&adb, serial, package)?;
+    let e = dev_ev(ctx, "adb_app_clear_data", serial, json!({"serial": serial, "package": package}))
+        .result(json!({"package": package, "cleared": true}))
+        .summary(format!("Cleared data and stopped {package}."))
+        .limitation(Limitation::new("device_changed", "This erased the app's saved data and stopped it on the device."))
         .coverage(Coverage::complete(1))
         .build()?;
     done(e)
@@ -1643,6 +1657,34 @@ mod tests {
         assert_eq!(install_failure(said).as_deref(), Some("INSTALL_FAILED_UPDATE_INCOMPATIBLE"));
         assert_eq!(install_failure("Failure [INSTALL_PARSE_FAILED_NO_CERTIFICATES]").as_deref(), Some("INSTALL_PARSE_FAILED_NO_CERTIFICATES"));
         assert_eq!(install_failure("error: device offline"), None);
+    }
+
+    #[test]
+    fn clear_data_is_a_separate_destructive_tool_and_requires_zero_exit() {
+        let reg = crate::Registry::with_all_tools();
+        let stop = reg.get("adb_app_force_stop").unwrap();
+        let clear = reg.get("adb_app_clear_data").unwrap();
+        assert!(!stop.effects.contains(Effects::MAY_DISCARD_DATA));
+        assert!(clear.effects.contains(Effects::MAY_DISCARD_DATA));
+        assert!(clear.effects.needs_consent());
+        assert!(pm_clear_succeeded(true, "Success\n"));
+        assert!(!pm_clear_succeeded(false, "Success\n"));
+        assert!(!pm_clear_succeeded(true, "Failed\n"));
+        assert!(!pm_clear_succeeded(true, "Success\nException: denied"));
+        let dir = tempfile::tempdir().unwrap();
+        let adb = dir.path().join("adb.exe");
+        std::fs::write(&adb, b"stand-in").unwrap();
+        let mut s = crate::testing::session();
+        s.settings.engines.tools.adb = Some(adb);
+        let e = Engine::new(s);
+        let err = e
+            .call(
+                "adb_app_force_stop",
+                json!({"serial": "emulator-5554", "package": "com.example.app", "clear_data": true}),
+                CallOptions::new(Caller::Mcp).with_consent(crate::Consent::Granted),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadInput, "force-stop must not accept clear_data");
     }
     use crate::tools::native_common::test_support::call_err;
     use crate::{CallOptions, Caller, Engine, Session, Settings};

@@ -383,7 +383,7 @@ impl Check for ScreenCheck {
             return Ok(unknown("The screens weren't compared: no device is connected.".into()));
         };
         // Clear and stop the rebuild before each replay so every run starts from the same first-launch state.
-        if let Err(e) = cx.call("adb_app_force_stop", json!({"serial": serial, "package": package, "clear_data": true})) {
+        if let Err(e) = cx.call("adb_app_clear_data", json!({"serial": serial, "package": package})) {
             return Ok(unknown(format!("The screens weren't compared: could not reset {package} before replay: {}", e.message)));
         }
         if let Err(e) = cx.call("adb_app_launch", json!({"serial": serial, "package": package})) {

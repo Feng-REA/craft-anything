@@ -5009,7 +5009,7 @@ Owner: open · Status: in progress
 - [ ] Save the screen size in a walk and scale taps per device, so a walk replays on a device of
       another size (today the replay device must have the recording's shape)
 - [x] `pm clear` the rebuild's own package before each replay, so every replay starts from the same
-      state (`adb_app_force_stop` `clear_data: true`, called by `ScreenCheck`)
+      state (`adb_app_clear_data`, called by `ScreenCheck`)
 - [x] Run `ScreenCheck` live on a rebuild and its original (the same run, continued with a 3-tap walk
       recorded on the original: all 4 screens alike, 0 to 3)
 - [ ] The same check on more than one device profile
