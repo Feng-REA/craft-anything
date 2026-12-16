@@ -17,6 +17,8 @@ pub const MAX_DEPTH: usize = 256;
 const MAX_STRING: usize = 64 * 1024;
 /// Most protobuf fields decoded from a single message before stopping.
 const MAX_FIELDS: usize = 250_000;
+/// Most retained bytes of cloned resource names/values in `parse_table`.
+const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 
 /// One field of a message: its number and value.
 enum Field<'a> {
@@ -31,6 +33,9 @@ fn varint(data: &[u8], pos: &mut usize) -> Result<u64, FormatError> {
     for shift in (0..64).step_by(7) {
         let b = *data.get(*pos).ok_or_else(|| FormatError::Truncated("varint".into()))?;
         *pos = pos.saturating_add(1);
+        if shift == 63 && b > 0x01 {
+            return Err(FormatError::Malformed("varint overflows u64".into()));
+        }
         v |= u64::from(b & 0x7f) << shift;
         if b & 0x80 == 0 {
             return Ok(v);
@@ -75,14 +80,17 @@ fn fields(data: &[u8]) -> Result<Vec<(u64, Field<'_>)>, FormatError> {
     Ok(out)
 }
 
-fn text(b: &[u8]) -> String {
+fn text_tracked(b: &[u8], truncated: &mut bool) -> String {
+    if b.len() > MAX_STRING {
+        *truncated = true;
+    }
     let b = b.get(..MAX_STRING.min(b.len())).unwrap_or_default();
     String::from_utf8_lossy(b).into_owned()
 }
 
-fn string_field(fs: &[(u64, Field<'_>)], num: u64) -> Option<String> {
+fn string_field(fs: &[(u64, Field<'_>)], num: u64, truncated: &mut bool) -> Option<String> {
     fs.iter().find_map(|(n, f)| match f {
-        Field::Bytes(b) if *n == num => Some(text(b)),
+        Field::Bytes(b) if *n == num => Some(text_tracked(b, truncated)),
         _ => None,
     })
 }
@@ -96,12 +104,12 @@ fn message<'a>(fs: &[(u64, Field<'a>)], num: u64) -> Option<&'a [u8]> {
 
 /// A `Reference { type = 1; id = 2; name = 3 }`: how it is shown (`@name` or `@0x…`; `?` for one
 /// to a theme attribute, type 1), its id, and whether it is a theme attribute.
-fn reference(data: &[u8]) -> Result<(String, u32, bool), FormatError> {
+fn reference(data: &[u8], truncated: &mut bool) -> Result<(String, u32, bool), FormatError> {
     let rf = fields(data)?;
     let id = varint_field(&rf, 2).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
     let attribute = varint_field(&rf, 1) == Some(1);
     let mark = if attribute { '?' } else { '@' };
-    let shown = string_field(&rf, 3).map(|n| format!("{mark}{n}")).unwrap_or_else(|| format!("{mark}{id:#010x}"));
+    let shown = string_field(&rf, 3, truncated).map(|n| format!("{mark}{n}")).unwrap_or_else(|| format!("{mark}{id:#010x}"));
     Ok((shown, id, attribute))
 }
 
@@ -142,18 +150,18 @@ fn format_fraction(v: u32) -> String {
 }
 
 /// A compiled value (`Item`): its text and the binary-XML type it matches.
-fn item(data: &[u8]) -> Result<(String, ResValue), FormatError> {
+fn item(data: &[u8], truncated: &mut bool) -> Result<(String, ResValue), FormatError> {
     let fs = fields(data)?;
     let unknown = ResValue { data_type: 0xff, data: 0 };
     // Reference { type = 1; id = 2; name = 3 }
     if let Some(r) = message(&fs, 1) {
-        let (shown, id, attribute) = reference(r)?;
+        let (shown, id, attribute) = reference(r, truncated)?;
         return Ok((shown, ResValue { data_type: if attribute { 0x02 } else { 0x01 }, data: id }));
     }
     // String (2), RawString (3), StyledString (4), FileReference (5) all carry their text in field 1.
     for num in [2, 3, 4, 5] {
         if let Some(s) = message(&fs, num) {
-            return Ok((string_field(&fields(s)?, 1).unwrap_or_default(), ResValue { data_type: 0x03, data: 0 }));
+            return Ok((string_field(&fields(s)?, 1, truncated).unwrap_or_default(), ResValue { data_type: 0x03, data: 0 }));
         }
     }
     // Primitive
@@ -172,7 +180,10 @@ fn item(data: &[u8]) -> Result<(String, ResValue), FormatError> {
                 6 => ((v as i32).to_string(), ResValue { data_type: 0x10, data: v }),
                 7 => (format!("{v:#x}"), ResValue { data_type: 0x11, data: v }),
                 8 => ((if v != 0 { "true" } else { "false" }).into(), ResValue { data_type: 0x12, data: u32::from(v != 0) }),
-                9..=12 => (format!("#{v:08x}"), ResValue { data_type: 0x1c, data: v }),
+                9 => (format!("#{v:08x}"), ResValue { data_type: 0x1c, data: v }),
+                10 => (format!("#{v:08x}"), ResValue { data_type: 0x1d, data: v }),
+                11 => (format!("#{v:08x}"), ResValue { data_type: 0x1e, data: v }),
+                12 => (format!("#{v:08x}"), ResValue { data_type: 0x1f, data: v }),
                 13 => (format_dimension(v), ResValue { data_type: 0x05, data: v }),
                 14 => (format_fraction(v), ResValue { data_type: 0x06, data: v }),
                 _ => ("<unsupported>".into(), unknown),
@@ -183,14 +194,14 @@ fn item(data: &[u8]) -> Result<(String, ResValue), FormatError> {
 }
 
 /// An attribute (`XmlAttribute { namespace_uri = 1; name = 2; value = 3; resource_id = 5; compiled_item = 6 }`).
-fn attribute(data: &[u8]) -> Result<Attribute, FormatError> {
+fn attribute(data: &[u8], truncated: &mut bool) -> Result<Attribute, FormatError> {
     let fs = fields(data)?;
-    let namespace = string_field(&fs, 1).filter(|s| !s.is_empty());
-    let name = string_field(&fs, 2).unwrap_or_default();
-    let raw_value = string_field(&fs, 3).unwrap_or_default();
+    let namespace = string_field(&fs, 1, truncated).filter(|s| !s.is_empty());
+    let name = string_field(&fs, 2, truncated).unwrap_or_default();
+    let raw_value = string_field(&fs, 3, truncated).unwrap_or_default();
     let resource_id = fs.iter().find_map(|(n, f)| if let (5, Field::Varint(v)) = (n, f) { Some(format!("{v:#010x}")) } else { None });
     let (compiled, raw) = match message(&fs, 6) {
-        Some(i) => item(i)?,
+        Some(i) => item(i, truncated)?,
         None => (String::new(), ResValue { data_type: 0x03, data: 0 }),
     };
     // The source text, when kept, is what the author wrote; otherwise the compiled value.
@@ -203,6 +214,8 @@ fn attribute(data: &[u8]) -> Result<Attribute, FormatError> {
 /// Read a module's manifest (or any XML) compiled to protocol buffers.
 pub fn parse(data: &[u8]) -> Result<Document, FormatError> {
     let mut doc = Document::default();
+    let mut string_truncated = false;
+    let mut saw_element = false;
     // Each frame: the element's name and the child nodes left to read.
     let mut stack: Vec<(String, std::vec::IntoIter<&[u8]>)> = Vec::new();
     let mut pending: Option<&[u8]> = Some(data);
@@ -232,7 +245,7 @@ pub fn parse(data: &[u8]) -> Result<Document, FormatError> {
         let fs = fields(node)?;
         let depth = stack.len();
         // XmlNode { element = 1; text = 2 }
-        if let Some(t) = string_field(&fs, 2) {
+        if let Some(t) = string_field(&fs, 2, &mut string_truncated) {
             doc.nodes.push(Node::Text { depth, text: t });
             continue;
         }
@@ -251,25 +264,36 @@ pub fn parse(data: &[u8]) -> Result<Document, FormatError> {
                 (1, Field::Bytes(b)) => {
                     // XmlNamespace { prefix = 1; uri = 2 }
                     let nf = fields(b)?;
-                    let (prefix, uri) = (string_field(&nf, 1).unwrap_or_default(), string_field(&nf, 2).unwrap_or_default());
+                    let (prefix, uri) = (
+                        string_field(&nf, 1, &mut string_truncated).unwrap_or_default(),
+                        string_field(&nf, 2, &mut string_truncated).unwrap_or_default(),
+                    );
                     if doc.namespaces.len() < 256 {
                         doc.namespaces.push((prefix.clone(), uri.clone()));
                     }
                     doc.nodes.push(Node::Namespace { prefix, uri });
                 }
-                (4, Field::Bytes(b)) => attributes.push(attribute(b)?),
+                (4, Field::Bytes(b)) => attributes.push(attribute(b, &mut string_truncated)?),
                 (5, Field::Bytes(b)) => children.push(*b),
                 _ => {}
             }
         }
-        let name = string_field(&ef, 3).unwrap_or_default();
-        let namespace = string_field(&ef, 2).filter(|s| !s.is_empty());
+        let name = string_field(&ef, 3, &mut string_truncated).unwrap_or_default();
+        let namespace = string_field(&ef, 2, &mut string_truncated).filter(|s| !s.is_empty());
+        saw_element = true;
         doc.nodes.push(Node::Start { depth, name: name.clone(), namespace, line: 0, attributes });
         stack.push((name, children.into_iter()));
     }
     // Close what a stop left open, so readers see whole elements.
     while let Some((name, _)) = stack.pop() {
         doc.nodes.push(Node::End { depth: stack.len(), name });
+    }
+    if !saw_element {
+        return Err(FormatError::Malformed("protobuf XML has no root element".into()));
+    }
+    if string_truncated {
+        doc.truncated = true;
+        doc.warnings.push(format!("one or more strings exceeded {MAX_STRING} bytes and were truncated"));
     }
     Ok(doc)
 }
@@ -286,10 +310,16 @@ fn wrapped_id(fs: &[(u64, Field<'_>)], num: u64) -> Result<u32, FormatError> {
     }
 }
 
-/// A BCP-47 locale (`es-MX`) in the qualifier form the binary table uses (`es-rMX`).
+/// A BCP-47 locale (`es-MX`, `en-001`) in the qualifier form the binary table uses (`es-rMX`,
+/// `en-r001`). Extended subtags (scripts, variants) keep the `b+` form.
 fn qualifier_locale(l: &str) -> String {
     match l.split_once('-') {
-        Some((lang, region)) if region.len() == 2 && region.chars().all(|c| c.is_ascii_alphabetic()) => format!("{lang}-r{}", region.to_ascii_uppercase()),
+        Some((lang, region))
+            if (region.len() == 2 && region.chars().all(|c| c.is_ascii_alphabetic()))
+                || (region.len() == 3 && region.chars().all(|c| c.is_ascii_digit())) =>
+        {
+            format!("{lang}-r{}", region.to_ascii_uppercase())
+        }
         Some((lang, rest)) => format!("b+{lang}+{}", rest.replace('-', "+")),
         None => l.to_string(),
     }
@@ -304,6 +334,11 @@ const MAX_BAG_TOTAL: usize = 500_000;
 /// message, in the form [`arsc::config_qualifiers`](crate::arsc::config_qualifiers) gives for a
 /// binary table's configuration, in the same order. Unset fields add nothing.
 pub fn config_qualifiers(data: &[u8]) -> Result<(String, String), FormatError> {
+    let mut ignored = false;
+    config_qualifiers_tracked(data, &mut ignored)
+}
+
+fn config_qualifiers_tracked(data: &[u8], string_truncated: &mut bool) -> Result<(String, String), FormatError> {
     let fs = fields(data)?;
     let num = |n: u64| varint_field(&fs, n).unwrap_or(0);
     // An enum field: the name of its value, or nothing when unset or unknown.
@@ -315,10 +350,13 @@ pub fn config_qualifiers(data: &[u8]) -> Result<(String, String), FormatError> {
     if num(2) != 0 {
         q.push(format!("mnc{}", num(2)));
     }
-    let locale = string_field(&fs, 3).map(|l| qualifier_locale(&l)).unwrap_or_default();
+    let locale = string_field(&fs, 3, string_truncated).map(|l| qualifier_locale(&l)).unwrap_or_default();
     if !locale.is_empty() {
         q.push(locale.clone());
     }
+    // Field 26: grammatical_inflection (Android 14+ grammatical gender) keeps gendered variants distinct
+    // in `config` while leaving `locale` unchanged for locale filtering.
+    q.extend(pick(26, &["", "neuter", "feminine", "masculine"]));
     q.extend(pick(4, &["", "ldltr", "ldrtl"]));
     for (n, suffix, prefix) in [(9, "dp", "sw"), (7, "dp", "w"), (8, "dp", "h")] {
         if num(n) != 0 {
@@ -357,23 +395,45 @@ type Bag = (Option<String>, Vec<crate::arsc::BagItem>);
 /// The items of a style, array or plural (`CompoundValue { style = 2; array = 4; plural = 5 }`)
 /// as the binary table lists them: the style's parent, and each item with its name id, text and
 /// type. `None` for any other compound value (attribute and styleable definitions), which has no
-/// items to list here. `budget` counts the items still allowed across the table, and `truncated` is
-/// set when any item is dropped due to either the per-bag [`MAX_BAG`] cap or the global budget.
-fn compound_items(compound: &[u8], budget: &mut usize, truncated: &mut bool) -> Result<Option<Bag>, FormatError> {
+/// items to list here. `budget` counts the items still allowed across the table, `bytes_left`
+/// caps retained string bytes, `truncated` is set when any item is dropped due to either the
+/// per-bag [`MAX_BAG`] cap or the global item budget, and `bytes_exhausted` is set when the
+/// retained-byte budget prevents keeping further items.
+fn compound_items(
+    compound: &[u8],
+    budget: &mut usize,
+    bytes_left: &mut usize,
+    truncated: &mut bool,
+    bytes_exhausted: &mut bool,
+    string_truncated: &mut bool,
+) -> Result<Option<Bag>, FormatError> {
     use crate::arsc::BagItem;
     let cf = fields(compound)?;
     let mut parent = None;
     let mut bag = Vec::new();
-    let mut push = |name: String, it: Option<&[u8]>, budget: &mut usize, truncated: &mut bool| -> Result<(), FormatError> {
+    let mut push = |name: String,
+                    it: Option<&[u8]>,
+                    budget: &mut usize,
+                    bytes_left: &mut usize,
+                    truncated: &mut bool,
+                    bytes_exhausted: &mut bool,
+                    string_truncated: &mut bool|
+     -> Result<(), FormatError> {
         if bag.len() >= MAX_BAG || *budget == 0 {
             *truncated = true;
             return Ok(());
         }
-        *budget -= 1;
         let (value, raw) = match it {
-            Some(i) => item(i)?,
+            Some(i) => item(i, string_truncated)?,
             None => (String::new(), ResValue { data_type: 0, data: 0 }),
         };
+        let cost = name.len().saturating_add(value.len());
+        if cost > *bytes_left {
+            *bytes_exhausted = true;
+            return Ok(());
+        }
+        *bytes_left -= cost;
+        *budget -= 1;
         bag.push(BagItem { name, value, value_type: raw.type_name() });
         Ok(())
     };
@@ -382,14 +442,14 @@ fn compound_items(compound: &[u8], budget: &mut usize, truncated: &mut bool) -> 
         // Entry { source = 1; comment = 2; key = 3 (Reference); item = 4 }
         let sf = fields(style)?;
         parent = message(&sf, 1)
-            .map(reference)
+            .map(|r| reference(r, string_truncated))
             .transpose()?
             .map(|(shown, id, _)| if id != 0 { format!("@{id:#010x}") } else { shown })
             .filter(|p| p != "@0x00000000");
         for (n, f) in &sf {
             let (3, Field::Bytes(eb)) = (n, f) else { continue };
             let ef = fields(eb)?;
-            let name = match message(&ef, 3).map(reference).transpose()? {
+            let name = match message(&ef, 3).map(|r| reference(r, string_truncated)).transpose()? {
                 Some((shown, id, _)) => {
                     if id != 0 {
                         format!("@{id:#010x}")
@@ -399,7 +459,10 @@ fn compound_items(compound: &[u8], budget: &mut usize, truncated: &mut bool) -> 
                 }
                 None => format!("@{:#010x}", 0),
             };
-            push(name, message(&ef, 4), budget, truncated)?;
+            push(name, message(&ef, 4), budget, bytes_left, truncated, bytes_exhausted, string_truncated)?;
+            if *bytes_exhausted {
+                break;
+            }
         }
     } else if let Some(array) = message(&cf, 4) {
         // Array { element = 1 }; Element { source = 1; comment = 2; item = 3 }. The binary table
@@ -407,7 +470,10 @@ fn compound_items(compound: &[u8], budget: &mut usize, truncated: &mut bool) -> 
         for (n, f) in fields(array)? {
             let (1, Field::Bytes(eb)) = (n, f) else { continue };
             let ef = fields(eb)?;
-            push(format!("@{:#010x}", 0), message(&ef, 3), budget, truncated)?;
+            push(format!("@{:#010x}", 0), message(&ef, 3), budget, bytes_left, truncated, bytes_exhausted, string_truncated)?;
+            if *bytes_exhausted {
+                break;
+            }
         }
     } else if let Some(plural) = message(&cf, 5) {
         // Plural { entry = 1 }; Entry { source = 1; comment = 2; arity = 3; item = 4 }. The binary
@@ -424,7 +490,10 @@ fn compound_items(compound: &[u8], budget: &mut usize, truncated: &mut bool) -> 
                 4 => 0x0100_0009,
                 _ => 0x0100_0004,
             };
-            push(format!("@{id:#010x}"), message(&ef, 4), budget, truncated)?;
+            push(format!("@{id:#010x}"), message(&ef, 4), budget, bytes_left, truncated, bytes_exhausted, string_truncated)?;
+            if *bytes_exhausted {
+                break;
+            }
         }
     } else {
         return Ok(None);
@@ -438,25 +507,33 @@ fn compound_items(compound: &[u8], budget: &mut usize, truncated: &mut bool) -> 
 /// mode, screen size, SDK version…). Styles, arrays and plurals list their items as a binary
 /// table's bags do; attribute and styleable definitions are listed without items.
 pub fn parse_table(data: &[u8], max_entries: usize) -> Result<crate::arsc::Table, FormatError> {
+    parse_table_with_budget(data, max_entries, MAX_RETAINED_BYTES)
+}
+
+/// Same as [`parse_table`] with an explicit retained-byte ceiling on cloned names and values.
+fn parse_table_with_budget(data: &[u8], max_entries: usize, max_retained_bytes: usize) -> Result<crate::arsc::Table, FormatError> {
     use crate::arsc::{Entry, Package, Table, TypeInfo};
     let mut t = Table::default();
     let mut bag_budget = MAX_BAG_TOTAL;
     let mut bag_truncated = false;
+    let mut string_truncated = false;
+    let mut bytes_left = max_retained_bytes;
+    let mut bytes_exhausted = false;
     let mut unlisted_compound = false;
     // ResourceTable { source_pool = 1; package = 2 }
-    for (n, f) in fields(data)? {
+    'packages: for (n, f) in fields(data)? {
         let (2, Field::Bytes(pb)) = (n, f) else { continue };
         // Package { package_id = 1; package_name = 2; type = 3 }
         let pf = fields(pb)?;
         let pid = wrapped_id(&pf, 1)?;
-        let pname = string_field(&pf, 2).unwrap_or_default();
+        let pname = string_field(&pf, 2, &mut string_truncated).unwrap_or_default();
         let mut types = Vec::new();
         for (tn, tf) in &pf {
             let (3, Field::Bytes(tb)) = (tn, tf) else { continue };
             // Type { type_id = 1; name = 2; entry = 3 }
             let tff = fields(tb)?;
             let tid = wrapped_id(&tff, 1)?;
-            let tname = string_field(&tff, 2).unwrap_or_default();
+            let tname = string_field(&tff, 2, &mut string_truncated).unwrap_or_default();
             let mut count = 0u32;
             let mut configs: Vec<String> = Vec::new();
             for (en, ef) in &tff {
@@ -465,7 +542,7 @@ pub fn parse_table(data: &[u8], max_entries: usize) -> Result<crate::arsc::Table
                 // Entry { entry_id = 1; name = 2; config_value = 6 }
                 let eff = fields(eb)?;
                 let eid = wrapped_id(&eff, 1)?;
-                let key = string_field(&eff, 2).unwrap_or_default();
+                let key = string_field(&eff, 2, &mut string_truncated).unwrap_or_default();
                 for (cn, cf) in &eff {
                     let (6, Field::Bytes(cb)) = (cn, cf) else { continue };
                     if t.entries.len() >= max_entries {
@@ -475,33 +552,61 @@ pub fn parse_table(data: &[u8], max_entries: usize) -> Result<crate::arsc::Table
                     // ConfigValue { config = 1 (Configuration); value = 2 }
                     let cvf = fields(cb)?;
                     let (config, locale) = match message(&cvf, 1) {
-                        Some(c) => config_qualifiers(c)?,
+                        Some(c) => config_qualifiers_tracked(c, &mut string_truncated)?,
                         None => ("default".to_string(), String::new()),
                     };
                     if !configs.contains(&config) && configs.len() < 256 {
                         configs.push(config.clone());
                     }
+                    // Enforce the retained-byte budget BEFORE cloning `pname`, `tname`, and `key`.
+                    let base_cost = 10usize
+                        .saturating_add(pname.len())
+                        .saturating_add(tname.len())
+                        .saturating_add(key.len())
+                        .saturating_add(config.len())
+                        .saturating_add(locale.len());
+                    if base_cost > bytes_left {
+                        bytes_exhausted = true;
+                        t.truncated = true;
+                        break;
+                    }
+                    bytes_left -= base_cost;
                     // Value { item = 4; compound_value = 5 }
                     let mut parent = None;
                     let mut bag = Vec::new();
                     let (value, value_type, raw) = match message(&cvf, 2).map(fields).transpose()? {
                         Some(vf) => match (message(&vf, 4), message(&vf, 5)) {
                             (Some(i), _) => {
-                                let (v, r) = item(i)?;
+                                let (v, r) = item(i, &mut string_truncated)?;
+                                if v.len() > bytes_left {
+                                    bytes_exhausted = true;
+                                    t.truncated = true;
+                                    break;
+                                }
+                                bytes_left -= v.len();
                                 (Some(v), Some(r.type_name()), Some(r))
                             }
-                            (None, Some(c)) => match compound_items(c, &mut bag_budget, &mut bag_truncated)? {
-                                // A style, array or plural: its items, like a binary table's bag.
-                                Some((p, items)) => {
-                                    parent = p;
-                                    bag = items;
-                                    (None, None, None)
+                            (None, Some(c)) => {
+                                match compound_items(c, &mut bag_budget, &mut bytes_left, &mut bag_truncated, &mut bytes_exhausted, &mut string_truncated)? {
+                                    // A style, array or plural: its items, like a binary table's bag.
+                                    Some((p, items)) => {
+                                        let parent_cost = p.as_ref().map_or(0, String::len);
+                                        if parent_cost > bytes_left {
+                                            bytes_exhausted = true;
+                                            t.truncated = true;
+                                            break;
+                                        }
+                                        bytes_left -= parent_cost;
+                                        parent = p;
+                                        bag = items;
+                                        (None, None, None)
+                                    }
+                                    None => {
+                                        unlisted_compound = true;
+                                        (None, Some("compound"), None)
+                                    }
                                 }
-                                None => {
-                                    unlisted_compound = true;
-                                    (None, Some("compound"), None)
-                                }
-                            },
+                            }
                             _ => (None, None, None),
                         },
                         None => (None, None, None),
@@ -519,12 +624,25 @@ pub fn parse_table(data: &[u8], max_entries: usize) -> Result<crate::arsc::Table
                         bag,
                         raw,
                     });
+                    if bytes_exhausted {
+                        t.truncated = true;
+                        break;
+                    }
+                }
+                if bytes_exhausted {
+                    break;
                 }
             }
             types.push(TypeInfo { id: u8::try_from(tid).unwrap_or(0), name: tname, entry_count: count, configs });
+            if bytes_exhausted {
+                break;
+            }
         }
         let keys = types.iter().map(|t| t.entry_count as usize).sum();
         t.packages.push(Package { id: pid, name: pname, types, keys, libraries: Vec::new() });
+        if bytes_exhausted {
+            break 'packages;
+        }
     }
     if unlisted_compound {
         t.warnings.push("read from a bundle's resources.pb: attribute and styleable definitions are listed without their items".into());
@@ -532,6 +650,14 @@ pub fn parse_table(data: &[u8], max_entries: usize) -> Result<crate::arsc::Table
     if bag_truncated {
         t.truncated = true;
         t.warnings.push("read from a bundle's resources.pb: the items of some styles, arrays or plurals were left out (item limit reached)".into());
+    }
+    if string_truncated {
+        t.truncated = true;
+        t.warnings.push(format!("read from a bundle's resources.pb: one or more strings exceeded {MAX_STRING} bytes and were truncated"));
+    }
+    if bytes_exhausted {
+        t.truncated = true;
+        t.warnings.push(format!("resource value budget ({max_retained_bytes} bytes) reached: remaining resource entries were left out"));
     }
     Ok(t)
 }
@@ -778,5 +904,64 @@ mod tests {
         let starts = doc.nodes.iter().filter(|n| matches!(n, Node::Start { .. })).count();
         let ends = doc.nodes.iter().filter(|n| matches!(n, Node::End { .. })).count();
         assert_eq!((starts, ends), (MAX_DEPTH, MAX_DEPTH));
+    }
+
+    #[test]
+    fn proto_edge_cases_colors_gender_regions_varint_root_and_budgets() {
+        // Varint byte 10 overflow rejected; 0x00 and 0x01 remain valid.
+        let mut overflow = [0x80u8; 10];
+        overflow[9] = 0x02;
+        assert!(varint(&overflow, &mut 0).is_err());
+        overflow[9] = 0x01;
+        assert_eq!(varint(&overflow, &mut 0).unwrap(), 1u64 << 63);
+        overflow[9] = 0x00;
+        assert_eq!(varint(&overflow, &mut 0).unwrap(), 0);
+
+        // Protobuf XML with no root element is rejected.
+        assert!(parse(&[]).is_err());
+
+        // Color primitive fields 9..=12 preserve distinct Android types 0x1c..=0x1f.
+        for (field_no, expected_ty) in [(9u64, 0x1cu8), (10, 0x1d), (11, 0x1e), (12, 0x1f)] {
+            let prim = [key(field_no, 0), var(0xff11_2233)].concat();
+            let it = bytes(7, &prim);
+            let mut tr = false;
+            let (s, raw) = item(&it, &mut tr).unwrap();
+            assert_eq!((s.as_str(), raw.data_type, raw.data), ("#ff112233", expected_ty, 0xff11_2233));
+        }
+
+        // Numeric 3-digit regions match binary table spelling (`en-r001`); extended subtags keep `b+`.
+        assert_eq!(qualifier_locale("en-001"), "en-r001");
+        assert_eq!(qualifier_locale("es-419"), "es-r419");
+        assert_eq!(qualifier_locale("zh-Hans-CN"), "b+zh+Hans+CN");
+
+        // Grammatical gender (field 26) keeps feminine/masculine distinct in `config` while keeping `locale`.
+        let fem = [bytes(3, b"fr"), key(26, 0), var(2)].concat();
+        let masc = [bytes(3, b"fr"), key(26, 0), var(3)].concat();
+        assert_eq!(config_qualifiers(&fem).unwrap(), ("fr-feminine".into(), "fr".into()));
+        assert_eq!(config_qualifiers(&masc).unwrap(), ("fr-masculine".into(), "fr".into()));
+
+        // Oversized string (> MAX_STRING) marks the resource table partial.
+        let huge = "a".repeat(MAX_STRING + 64);
+        let str_item = bytes(2, &bytes(1, huge.as_bytes()));
+        let cv = bytes(2, &bytes(4, &str_item));
+        let entry = [bytes(1, &[key(1, 0), var(0)].concat()), bytes(2, b"big"), bytes(6, &cv)].concat();
+        let ty = [bytes(1, &[key(1, 0), var(1)].concat()), bytes(2, b"string"), bytes(3, &entry)].concat();
+        let pkg = [bytes(1, &[key(1, 0), var(0x7f)].concat()), bytes(2, b"com.x"), bytes(3, &ty)].concat();
+        let tbl = bytes(2, &pkg);
+        let parsed = parse_table(&tbl, 100).unwrap();
+        assert!(parsed.truncated);
+        assert!(parsed.warnings.iter().any(|w| w.contains("exceeded")), "{:?}", parsed.warnings);
+
+        // Retained-byte budget bounds cloned names before paging.
+        let long_key = "k".repeat(1024);
+        let cvs: Vec<u8> = (0..10).flat_map(|i| bytes(6, &[bytes(1, &[key(24, 0), var(21 + i)].concat()), bytes(2, &bytes(4, &bytes(2, &bytes(1, b"v"))))].concat())).collect();
+        let big_entry = [bytes(1, &[key(1, 0), var(0)].concat()), bytes(2, long_key.as_bytes()), cvs].concat();
+        let ty2 = [bytes(1, &[key(1, 0), var(1)].concat()), bytes(2, b"string"), bytes(3, &big_entry)].concat();
+        let pkg2 = [bytes(1, &[key(1, 0), var(0x7f)].concat()), bytes(2, b"com.x"), bytes(3, &ty2)].concat();
+        let tbl2 = bytes(2, &pkg2);
+        let budgeted = parse_table_with_budget(&tbl2, 100, 3000).unwrap();
+        assert!(budgeted.truncated);
+        assert!(budgeted.entries.len() < 10, "retained-byte budget must stop cloning early: {}", budgeted.entries.len());
+        assert!(budgeted.warnings.iter().any(|w| w.starts_with("resource value budget")), "{:?}", budgeted.warnings);
     }
 }

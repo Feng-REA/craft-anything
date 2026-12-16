@@ -22,6 +22,7 @@
 //! published runtime sources state them for each release tag, and checked where a real file was
 //! at hand; each table entry says which.
 
+use object::{Object, ObjectSection, ObjectSymbol};
 use serde::Serialize;
 
 /// Most DEX files listed from one file.
@@ -130,12 +131,20 @@ pub enum ArtFile {
         dex_files: Option<usize>,
         /// DEX files whose bytecode is inside it (found by their header).
         embedded_dex: usize,
+        /// Whether the parsed layout established `embedded_dex` (false when the header or DEX
+        /// section was truncated or the layout is unknown).
+        embedded_dex_known: bool,
+        /// True when counting embedded DEX files stopped at [`MAX_DEX`] with unscanned bytes left.
+        embedded_dex_truncated: bool,
         warnings: Vec<String>,
     },
     Oat {
         version: String,
         /// The `oat\n` header's offset in the file.
         header_offset: usize,
+        /// True when `header_offset` was confirmed via the ELF `oatdata` symbol; false when located
+        /// heuristically by scanning for the `oat\nNNN\0` magic.
+        header_confirmed: bool,
         /// The header's fields, when this version's layout is known.
         header: Option<OatHeader>,
         /// Settings dex2oat recorded, by key (`compiler-filter`, `dex2oat-cmdline`, `classpath`…).
@@ -144,6 +153,8 @@ pub enum ArtFile {
         dex_list: Vec<OatDex>,
         /// DEX file headers found anywhere in the file; not proof that whole bytecode is there.
         embedded_dex: usize,
+        /// True when counting embedded DEX files stopped at [`MAX_DEX`] with unscanned bytes left.
+        embedded_dex_truncated: bool,
         warnings: Vec<String>,
     },
     Image {
@@ -378,29 +389,37 @@ fn u32_at(data: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b))
 }
 
+fn u32_at_order(data: &[u8], off: usize, le: bool) -> Option<u32> {
+    let b: [u8; 4] = data.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+}
+
 /// `[magic]NNN\0`: a three-digit version after a four-byte magic.
 fn versioned_magic(w: &[u8], magic: &[u8; 4]) -> bool {
     w.starts_with(magic) && w.get(4..7).is_some_and(|v| v.iter().all(u8::is_ascii_digit)) && w.get(7) == Some(&0)
 }
 
-/// Validate a candidate standard DEX (`dex\nNNN\0`) or CompactDex (`cdexNNN\0`) header at `off`
-/// and return its declared `file_size` when header size, endian tag and bounds match.
+/// Validate a candidate standard DEX (`dex\nNNN\0`, including 041's 0x78 container header) or
+/// CompactDex (`cdexNNN\0`) header at `off` and return its declared `file_size` when header size,
+/// endian tag and bounds match.
 fn valid_dex_size(data: &[u8], off: usize) -> Option<usize> {
     let w = data.get(off..off.checked_add(8)?)?;
     let expected_header = if versioned_magic(w, b"dex\n") {
-        0x70u32
+        if w.get(4..7) == Some(b"041") { 0x78u32 } else { 0x70u32 }
     } else if versioned_magic(w, b"cdex") {
         0x88u32
     } else {
         return None;
     };
-    let file_size = u32_at(data, off.checked_add(32)?)? as usize;
-    let header_size = u32_at(data, off.checked_add(36)?)?;
-    let endian_tag = u32_at(data, off.checked_add(40)?)?;
+    let endian_bytes: [u8; 4] = data.get(off.checked_add(40)?..off.checked_add(44)?)?.try_into().ok()?;
+    let le = match endian_bytes {
+        [0x78, 0x56, 0x34, 0x12] => true,
+        [0x12, 0x34, 0x56, 0x78] => false,
+        _ => return None,
+    };
+    let file_size = u32_at_order(data, off.checked_add(32)?, le)? as usize;
+    let header_size = u32_at_order(data, off.checked_add(36)?, le)?;
     if header_size != expected_header {
-        return None;
-    }
-    if endian_tag != 0x1234_5678 && endian_tag != 0x7856_3412 {
         return None;
     }
     if file_size < expected_header as usize || off.checked_add(file_size)? > data.len() {
@@ -409,13 +428,17 @@ fn valid_dex_size(data: &[u8], off: usize) -> Option<usize> {
     Some(file_size)
 }
 
-/// Validated DEX (`dex\n0NN\0`) and CompactDex (`cdexNNN\0`) files inside `data`. Advances past
+/// Validated DEX (`dex\n0NN\0`) and CompactDex (`cdexNNN\0`) files inside `data`, plus whether
+/// the [`MAX_DEX`] cap stopped scanning while additional candidate bytes remained. Advances past
 /// each validated file's bounds so string literals (such as `"cdex001\0"`) inside a DEX cannot be
 /// double-counted as embedded files.
-fn count_dex(data: &[u8]) -> usize {
+fn count_dex(data: &[u8]) -> (usize, bool) {
     let mut count = 0usize;
     let mut off = 0usize;
-    while off + 8 <= data.len() && count < MAX_DEX {
+    while off + 8 <= data.len() {
+        if count >= MAX_DEX {
+            return (count, true);
+        }
         if let Some(size) = valid_dex_size(data, off) {
             count += 1;
             off = off.saturating_add(size);
@@ -423,7 +446,7 @@ fn count_dex(data: &[u8]) -> usize {
             off += 1;
         }
     }
-    count
+    (count, false)
 }
 
 fn version_text(b: &[u8]) -> String {
@@ -446,15 +469,35 @@ pub fn parse_vdex(data: &[u8]) -> Option<ArtFile> {
     let mut warnings = Vec::new();
     let mut dex_files = None;
     let mut embedded = 0usize;
+    let mut embedded_known = false;
+    let mut embedded_truncated = false;
     let mut old_header = None;
     if version == "027" {
-        let n = u32_at(data, 8).unwrap_or(0) as usize;
+        let Some(n) = u32_at(data, 8) else {
+            warnings.push("the VDEX 027 header ends before its section count".into());
+            return Some(ArtFile::Vdex {
+                version,
+                sections,
+                old_header,
+                dex_files,
+                embedded_dex: 0,
+                embedded_dex_known: false,
+                embedded_dex_truncated: false,
+                warnings,
+            });
+        };
+        let n = n as usize;
+        let mut section_list_complete = true;
         if n > 16 {
+            section_list_complete = false;
             warnings.push(format!("{n} sections listed; read the first 16"));
         }
+        let mut saw_dex_section = false;
+        let mut dex_section_readable = true;
         for i in 0..n.min(16) {
             let at = 12usize.saturating_add(i.saturating_mul(12));
             let (Some(kind), Some(offset), Some(size)) = (u32_at(data, at), u32_at(data, at + 4), u32_at(data, at + 8)) else {
+                section_list_complete = false;
                 warnings.push("the section list ends early".into());
                 break;
             };
@@ -468,31 +511,59 @@ pub fn parse_vdex(data: &[u8]) -> Option<ArtFile> {
             let body = (offset as usize).checked_add(size as usize).and_then(|end| data.get(offset as usize..end));
             if body.is_none() && size > 0 {
                 warnings.push(format!("the {name} section runs past the end of the file"));
+                if kind == 1 {
+                    saw_dex_section = true;
+                    dex_section_readable = false;
+                }
             }
             match (kind, body) {
                 (0, Some(_)) => dex_files = Some((size / 4) as usize),
-                (1, Some(b)) => embedded = count_dex(b),
+                (1, Some(b)) => {
+                    saw_dex_section = true;
+                    let (c, trunc) = count_dex(b);
+                    embedded = c;
+                    embedded_truncated |= trunc;
+                }
                 _ => {}
             }
             sections.push(Section { kind: name, offset, size });
         }
+        embedded_known = (saw_dex_section && dex_section_readable) || (section_list_complete && !saw_dex_section);
     } else if let Some(header_size) = old_vdex_header_size(&version) {
         match parse_old_vdex(data, &version, header_size, &mut warnings) {
-            Some((h, e)) => {
+            Some((h, e, known, trunc)) => {
                 dex_files = Some(h.dex_file_count as usize);
                 embedded = e;
+                embedded_known = known;
+                embedded_truncated = trunc;
                 old_header = Some(h);
             }
             None => {
                 warnings.push(format!("the VDEX {version} header ends early; only DEX headers were counted"));
-                embedded = count_dex(data);
+                let (c, trunc) = count_dex(data);
+                embedded = c;
+                embedded_truncated = trunc;
             }
         }
     } else {
         warnings.push(format!("VDEX version {version} isn't one whose layout is read here (019, 021, 027); only DEX headers were counted"));
-        embedded = count_dex(data);
+        let (c, trunc) = count_dex(data);
+        embedded = c;
+        embedded_truncated = trunc;
     }
-    Some(ArtFile::Vdex { version, sections, old_header, dex_files, embedded_dex: embedded, warnings })
+    if embedded_truncated {
+        warn(&mut warnings, format!("more than {MAX_DEX} embedded DEX files may be present; stopped counting at {MAX_DEX}"));
+    }
+    Some(ArtFile::Vdex {
+        version,
+        sections,
+        old_header,
+        dex_files,
+        embedded_dex: embedded,
+        embedded_dex_known: embedded_known,
+        embedded_dex_truncated: embedded_truncated,
+        warnings,
+    })
 }
 
 /// The fixed header's size for VDEX versions before 027. Both from the runtime's sources
@@ -508,7 +579,7 @@ fn old_vdex_header_size(version: &str) -> Option<usize> {
 
 /// An old VDEX: magic, version, DEX section version (4 bytes each), then u32 fields; a checksum
 /// per DEX file follows, then the DEX section's header when the DEX section version is `002`.
-fn parse_old_vdex(data: &[u8], version: &str, header_size: usize, warnings: &mut Vec<String>) -> Option<(VdexOldHeader, usize)> {
+fn parse_old_vdex(data: &[u8], version: &str, header_size: usize, warnings: &mut Vec<String>) -> Option<(VdexOldHeader, usize, bool, bool)> {
     let dex_section_version = version_text(data.get(8..12)?);
     let dex_file_count = u32_at(data, 12)?;
     let verifier_deps_size = u32_at(data, 16)?;
@@ -516,6 +587,8 @@ fn parse_old_vdex(data: &[u8], version: &str, header_size: usize, warnings: &mut
         if version == "021" { (Some(u32_at(data, 20)?), Some(u32_at(data, 24)?)) } else { (None, None) };
     let checksums_end = (dex_file_count as usize).checked_mul(4).and_then(|n| n.checked_add(header_size));
     let mut embedded = 0;
+    let mut embedded_known = false;
+    let mut embedded_truncated = false;
     let mut dex_section = None;
     match checksums_end {
         Some(end) if end <= data.len() => match dex_section_version.as_str() {
@@ -524,36 +597,75 @@ fn parse_old_vdex(data: &[u8], version: &str, header_size: usize, warnings: &mut
                     let start = end.saturating_add(12);
                     let stop = start.checked_add(dex_size as usize);
                     match stop.and_then(|s| data.get(start..s)) {
-                        Some(b) => embedded = count_dex(b),
+                        Some(b) => {
+                            let (c, trunc) = count_dex(b);
+                            embedded = c;
+                            embedded_truncated = trunc;
+                            embedded_known = true;
+                        }
                         None => {
                             warn(warnings, "the DEX section runs past the end of the file".into());
-                            embedded = count_dex(data.get(start..).unwrap_or_default());
+                            let (c, trunc) = count_dex(data.get(start..).unwrap_or_default());
+                            embedded = c;
+                            embedded_truncated = trunc;
                         }
                     }
                     dex_section = Some(VdexDexSection { dex_size, shared_data_size, quickening_info_size });
                 }
                 _ => warn(warnings, "the DEX section's header ends early".into()),
             },
-            "000" => {}
+            "000" => {
+                embedded_known = true;
+            }
             other => {
                 warn(warnings, format!("DEX section version {other} isn't one read here (000, 002); only DEX headers were counted"));
-                embedded = count_dex(data);
+                let (c, trunc) = count_dex(data);
+                embedded = c;
+                embedded_truncated = trunc;
             }
         },
         _ => warn(warnings, format!("{dex_file_count} DEX checksums are listed but the file ends before them")),
     }
     let header =
         VdexOldHeader { dex_section_version, dex_file_count, verifier_deps_size, boot_class_path_checksums_size, class_loader_context_size, dex_section };
-    Some((header, embedded))
+    Some((header, embedded, embedded_known, embedded_truncated))
 }
 
-/// Read an ODEX/OAT file (an ELF): find its `oat\n` header and read it by version.
+/// Resolve the `oat\n` header file offset via the ELF `oatdata` symbol, as Android's ART loader
+/// does. Returns `None` when the ELF has no valid `oatdata` symbol pointing to an OAT magic.
+fn elf_oatdata_offset(data: &[u8]) -> Option<usize> {
+    let file = object::File::parse(data).ok()?;
+    let sym = file.dynamic_symbols().chain(file.symbols()).find(|s| s.is_definition() && s.name().ok() == Some("oatdata"))?;
+    let off = if let Some(idx) = sym.section_index() {
+        let sec = file.section_by_index(idx).ok()?;
+        let (sec_off, sec_size) = sec.file_range()?;
+        let delta = sym.address().checked_sub(sec.address())?;
+        if delta >= sec_size {
+            return None;
+        }
+        usize::try_from(sec_off.checked_add(delta)?).ok()?
+    } else {
+        let phdrs = crate::elf::program_headers(data).ok()?;
+        usize::try_from(craft_elf::va_to_off(&phdrs, sym.address())?).ok()?
+    };
+    let magic = data.get(off..off.checked_add(8)?)?;
+    versioned_magic(magic, b"oat\n").then_some(off)
+}
+
+/// Read an ODEX/OAT file (an ELF): locate its `oat\n` header through the ELF `oatdata` symbol
+/// when present, or fall back to a bounded signature scan (marked `header_confirmed: false`).
 pub fn parse_oat(data: &[u8]) -> Option<ArtFile> {
     if !data.starts_with(b"\x7fELF") {
         return None;
     }
-    let search = data.get(..OAT_SEARCH.min(data.len()))?;
-    let header_offset = search.windows(8).position(|w| versioned_magic(w, b"oat\n"))?;
+    let (header_offset, header_confirmed) = match elf_oatdata_offset(data) {
+        Some(off) => (off, true),
+        None => {
+            let search = data.get(..OAT_SEARCH.min(data.len()))?;
+            let off = search.windows(8).position(|w| versioned_magic(w, b"oat\n"))?;
+            (off, false)
+        }
+    };
     let version = version_text(data.get(header_offset.checked_add(4)?..header_offset.checked_add(8)?)?);
     let oat = data.get(header_offset..)?;
     let mut warnings = Vec::new();
@@ -576,7 +688,11 @@ pub fn parse_oat(data: &[u8]) -> Option<ArtFile> {
         },
         None => settings_by_key(oat),
     };
-    Some(ArtFile::Oat { version, header_offset, header, settings, dex_list, embedded_dex: count_dex(data), warnings })
+    let (embedded_dex, embedded_dex_truncated) = count_dex(data);
+    if embedded_dex_truncated {
+        warn(&mut warnings, format!("more than {MAX_DEX} embedded DEX files may be present; stopped counting at {MAX_DEX}"));
+    }
+    Some(ArtFile::Oat { version, header_offset, header_confirmed, header, settings, dex_list, embedded_dex, embedded_dex_truncated, warnings })
 }
 
 /// The header's fields and where the key-value store starts (both from the header's start).
@@ -640,7 +756,10 @@ fn read_key_values(oat: &[u8], start: usize, size: u32, warnings: &mut Vec<Strin
         };
         let key = text(rest.get(..k_end).unwrap_or_default(), warnings, "a key");
         rest = rest.get(k_end.saturating_add(1)..).unwrap_or_default();
-        let v_end = rest.iter().position(|c| *c == 0).unwrap_or(rest.len());
+        let Some(v_end) = rest.iter().position(|c| *c == 0) else {
+            warn(warnings, format!("the key-value store ends inside the value of {key}; omitted incomplete setting"));
+            break;
+        };
         let value = text(rest.get(..v_end).unwrap_or_default(), warnings, &key);
         rest = rest.get(v_end.saturating_add(1)..).unwrap_or_default();
         out.push((key, value));
@@ -945,5 +1064,81 @@ mod tests {
         assert_eq!(parse_image(b"art\n108\0rest"), Some(ArtFile::Image { version: "108".into() }));
         assert_eq!(parse_any(b"art\n108\0"), Some(ArtFile::Image { version: "108".into() }));
         assert!(parse_image(b"art\n").is_none() && parse_image(b"art\nabc\0").is_none() && parse_any(b"hello world").is_none());
+    }
+
+    #[test]
+    fn vdex_dex041_reverse_endian_unterminated_kv_and_cap_edge_cases() {
+        // Missing VDEX 027 section count must not report embedded_dex_known = true.
+        let ArtFile::Vdex { embedded_dex, embedded_dex_known, warnings, .. } = parse_vdex(b"vdex027\0").unwrap() else { panic!() };
+        assert_eq!((embedded_dex, embedded_dex_known), (0, false));
+        assert!(warnings.iter().any(|w| w.contains("section count")), "{warnings:?}");
+
+        // DEX 041 (0x78 header) and reverse-endian DEX headers are both recognized.
+        let dex041 = fake_dex(b"dex\n041\0", 0x78, &[0; 8]);
+        let mut be_dex = vec![0u8; 0x70];
+        be_dex[0..8].copy_from_slice(b"dex\n039\0");
+        be_dex[32..36].copy_from_slice(&(0x70u32).to_be_bytes());
+        be_dex[36..40].copy_from_slice(&(0x70u32).to_be_bytes());
+        be_dex[40..44].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+        let both = [dex041.as_slice(), be_dex.as_slice()].concat();
+        assert_eq!(count_dex(&both), (2, false));
+
+        // Exact MAX_DEX without remaining bytes is not truncated; one extra DEX marks truncated.
+        let unit = fake_dex(b"dex\n039\0", 0x70, &[]);
+        let exact = unit.repeat(MAX_DEX);
+        assert_eq!(count_dex(&exact), (MAX_DEX, false));
+        let over = [exact.as_slice(), unit.as_slice()].concat();
+        assert_eq!(count_dex(&over), (MAX_DEX, true));
+
+        // Unterminated final OAT setting value is omitted with a warning, keeping earlier pairs.
+        let mut warnings = Vec::new();
+        let store = b"pic\0true\0compiler-filter\0speed";
+        let kv = read_key_values(store, 0, store.len() as u32, &mut warnings);
+        assert_eq!(kv, vec![("pic".into(), "true".into())]);
+        assert!(warnings.iter().any(|w| w.contains("compiler-filter")), "{warnings:?}");
+
+        // Minimal valid ELF64 with a real `oatdata` symbol beats an earlier decoy magic.
+        let mut elf = vec![0u8; 0x400];
+        elf[0..16].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        elf[40..48].copy_from_slice(&0x200u64.to_le_bytes()); // e_shoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf[60..62].copy_from_slice(&5u16.to_le_bytes()); // e_shnum
+        elf[62..64].copy_from_slice(&4u16.to_le_bytes()); // e_shstrndx
+        // Decoy magic at 0x60 (earlier than real oatdata at 0x100).
+        elf[0x60..0x68].copy_from_slice(b"oat\n999\0");
+        // Real OAT magic at 0x100 (.rodata).
+        elf[0x100..0x108].copy_from_slice(b"oat\n238\0");
+        elf[0x110..0x127].copy_from_slice(b"compiler-filter\0verify\0");
+        // .strtab at 0x180: "\0oatdata\0"
+        elf[0x180..0x189].copy_from_slice(b"\0oatdata\0");
+        // .symtab at 0x190: null sym (24B) + oatdata sym (24B) pointing to sec 1 addr 0x1000
+        let sym = 0x190 + 24;
+        elf[sym..sym + 4].copy_from_slice(&1u32.to_le_bytes()); // st_name = "oatdata"
+        elf[sym + 4] = 0x11; // STB_GLOBAL | STT_OBJECT
+        elf[sym + 6..sym + 8].copy_from_slice(&1u16.to_le_bytes()); // st_shndx = 1 (.rodata)
+        elf[sym + 8..sym + 16].copy_from_slice(&0x1000u64.to_le_bytes()); // st_value
+        elf[sym + 16..sym + 24].copy_from_slice(&0x80u64.to_le_bytes()); // st_size
+        // .shstrtab at 0x1c0: "\0.rodata\0.symtab\0.strtab\0.shstrtab\0"
+        elf[0x1c0..0x1e3].copy_from_slice(b"\0.rodata\0.symtab\0.strtab\0.shstrtab\0");
+        let write_sh = |buf: &mut [u8], idx: usize, name: u32, ty: u32, addr: u64, off: u64, size: u64, link: u32, entsize: u64| {
+            let s = 0x200 + idx * 64;
+            buf[s..s + 4].copy_from_slice(&name.to_le_bytes());
+            buf[s + 4..s + 8].copy_from_slice(&ty.to_le_bytes());
+            buf[s + 16..s + 24].copy_from_slice(&addr.to_le_bytes());
+            buf[s + 24..s + 32].copy_from_slice(&off.to_le_bytes());
+            buf[s + 32..s + 40].copy_from_slice(&size.to_le_bytes());
+            buf[s + 40..s + 44].copy_from_slice(&link.to_le_bytes());
+            buf[s + 56..s + 64].copy_from_slice(&entsize.to_le_bytes());
+        };
+        write_sh(&mut elf, 1, 1, 1, 0x1000, 0x100, 0x80, 0, 0); // .rodata
+        write_sh(&mut elf, 2, 9, 2, 0, 0x190, 48, 3, 24); // .symtab
+        write_sh(&mut elf, 3, 17, 3, 0, 0x180, 9, 0, 0); // .strtab
+        write_sh(&mut elf, 4, 25, 3, 0, 0x1c0, 35, 0, 0); // .shstrtab
+        let ArtFile::Oat { version, header_offset, header_confirmed, .. } = parse_oat(&elf).unwrap() else { panic!() };
+        assert_eq!((version.as_str(), header_offset, header_confirmed), ("238", 0x100, true));
     }
 }

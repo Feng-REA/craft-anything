@@ -66,14 +66,28 @@ fn android_odex_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         "Machine code compiled from the DEX is not turned back into Java or Kotlin; read the app's own DEX (in its APK) for that.",
     )];
     let mut coverage = Coverage::complete(1);
+    let mut confidence = Confidence::Observed;
     let mut result = json!(file);
     let summary = match &file {
-        ArtFile::Vdex { version, dex_files, embedded_dex, warnings, .. } => {
+        ArtFile::Vdex { version, dex_files, embedded_dex, embedded_dex_known, embedded_dex_truncated, warnings, .. } => {
             lims.extend(warnings.iter().take(20).map(|w| Limitation::new("vdex_warning", w.clone())));
-            if *embedded_dex == 0 {
+            if *embedded_dex_known && *embedded_dex == 0 {
                 lims.push(Limitation::new(
                     "no_bytecode_inside",
                     "No DEX bytecode is inside this VDEX (since Android 12 it stays in the APK), so there is no code to read from it.",
+                ));
+            } else if !*embedded_dex_known {
+                coverage.status = CoverageStatus::Partial;
+                lims.push(Limitation::new(
+                    "bytecode_status_unknown",
+                    "The VDEX header or DEX section could not be read completely, so whether DEX bytecode is inside it is unknown.",
+                ));
+            }
+            if *embedded_dex_truncated {
+                coverage.status = CoverageStatus::Partial;
+                lims.push(Limitation::new(
+                    "embedded_dex_capped",
+                    "Embedded DEX counting stopped at the scan limit while more bytes remained; the actual count may be higher.",
                 ));
             }
             if version != "027" {
@@ -82,14 +96,36 @@ fn android_odex_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
                     "VDEX layouts before 027 were written from the runtime's published sources and haven't been checked on a real file; verification data and quickening data are not read.",
                 ));
             }
+            let bytecode_text = if *embedded_dex_known {
+                format!("{embedded_dex} with their bytecode inside.")
+            } else if *embedded_dex > 0 {
+                format!("at least {embedded_dex} DEX header(s) found (bytecode status incomplete).")
+            } else {
+                "embedded bytecode status unknown.".to_string()
+            };
             format!(
-                "{}: VDEX version {version}, {} DEX file(s) covered, {embedded_dex} with their bytecode inside.",
+                "{}: VDEX version {version}, {} DEX file(s) covered, {bytecode_text}",
                 input.name,
                 dex_files.map_or("an unknown number of".to_string(), |n| n.to_string())
             )
         }
-        ArtFile::Oat { version, header, settings, dex_list, embedded_dex, warnings, .. } => {
+        ArtFile::Oat { version, header_confirmed, header, settings, dex_list, embedded_dex, embedded_dex_truncated, warnings, .. } => {
             lims.extend(warnings.iter().take(20).map(|w| Limitation::new("oat_warning", w.clone())));
+            if !*header_confirmed {
+                confidence = Confidence::Inferred;
+                coverage.status = CoverageStatus::Partial;
+                lims.push(Limitation::new(
+                    "oat_header_heuristic",
+                    "No ELF oatdata symbol pointed to this header; it was located heuristically by signature scan and is unconfirmed.",
+                ));
+            }
+            if *embedded_dex_truncated {
+                coverage.status = CoverageStatus::Partial;
+                lims.push(Limitation::new(
+                    "embedded_dex_capped",
+                    "Embedded DEX counting stopped at the scan limit while more bytes remained; the actual count may be higher.",
+                ));
+            }
             let filter = settings.iter().find(|(k, _)| k == "compiler-filter").map_or("not recorded", |(_, v)| v.as_str());
             match header {
                 Some(h) => {
@@ -118,8 +154,11 @@ fn android_odex_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
                     ),
                 )),
             }
-            let (page, cov) = page(dex_list, p.offset, p.limit.unwrap_or(DEX_PAGE));
+            let (page, mut cov) = page(dex_list, p.offset, p.limit.unwrap_or(DEX_PAGE));
             if !dex_list.is_empty() {
+                if !*header_confirmed || *embedded_dex_truncated {
+                    cov.status = CoverageStatus::Partial;
+                }
                 coverage = cov;
             }
             if let Some(obj) = result.as_object_mut() {
@@ -132,7 +171,8 @@ fn android_odex_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
                 (Some(h), None) => format!(" {} DEX file(s) counted;", h.dex_file_count),
                 _ => String::new(),
             };
-            format!("{}: OAT version {version} (compiled code){isa}, compiler filter {filter};{listed} {embedded_dex} DEX header(s) found in it.", input.name)
+            let kind_note = if *header_confirmed { "(compiled code)" } else { "(heuristic OAT match, no oatdata symbol)" };
+            format!("{}: OAT version {version} {kind_note}{isa}, compiler filter {filter};{listed} {embedded_dex} DEX header(s) found in it.", input.name)
         }
         ArtFile::Image { version } => {
             lims.push(Limitation::new(
@@ -145,9 +185,10 @@ fn android_odex_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let e = builder(ctx, ODEX_TOOL, input.subject.clone(), json!({"path": p.path, "offset": p.offset, "limit": p.limit}))
         .authority(Authority::OriginalFiles)
         .location(Location::new("path", input.path.display().to_string()))
+        .target_content(true)
         .result(result)
         .summary(summary)
-        .confidence(Confidence::Observed)
+        .confidence(confidence)
         .limitations(lims)
         .coverage(coverage)
         .build()?;
