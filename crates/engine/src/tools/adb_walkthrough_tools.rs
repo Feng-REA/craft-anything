@@ -25,7 +25,7 @@ use craft_anything_engines::adb::Adb;
 use craft_anything_engines::android_input::{self, Command, Step};
 use craft_anything_engines::android_ui::{UiNode, UiTree};
 use craft_anything_evidence::{Coverage, CoverageStatus, ErrorCode, Limitation, Location, ToolError};
-use craft_anything_platform::fs::write_atomic;
+use craft_anything_platform::fs::{read_file_capped, write_atomic};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -49,6 +49,8 @@ const MAX_NAME: usize = 120;
 use craft_anything_engines::android_walk::SECRET_WORDS;
 /// Longest `by` (who recorded a walk).
 const MAX_BY: usize = 40;
+/// Marker written when an append dispatched input to the device but failed to save `walkthrough.json`.
+const APPEND_INTERRUPTED_MARKER: &str = ".append-interrupted";
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![
@@ -71,7 +73,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             REPLAY_TOOL,
             "Replay a walkthrough",
-            "Run a walkthrough saved by adb_walkthrough_record again, on the same app, a rebuild of it or another device, saving new captures the same way, and say for each capture what changed from the recording: the app on screen, the controls a person can act on that were added or removed (by class, id and label; at most 20 named each way), the controls both have that sit somewhere else (`moved`, each with its edges as shares of the screen in the recording and the replay; a screen of another size compares, one of another shape doesn't), and whether the picture is byte for byte the same. walkthrough is the saved walkthrough.json (or its folder); texts it kept out are given in secrets, in the order they're typed, and are kept out of the new file too. other_app replays it on another app (a rebuild of the recorded one): the app's name is not compared and controls are matched by kind and label only. output_directory must be absolute and must not exist yet. Changes the device.",
+            "Run a walkthrough saved by adb_walkthrough_record again, on the same app, a rebuild of it or another device, saving new captures the same way, and say for each capture what changed from the recording: the app on screen, the controls a person can act on that were added or removed (by class, id and label; at most 20 named each way), the controls both have that sit somewhere else (`moved`, each with its edges as shares of the screen in the recording and the replay; a screen of another size compares, one of another shape doesn't), and whether the picture is byte for byte the same. walkthrough is the saved walkthrough.json (or its folder); texts it kept out are given in secrets, in the order they're typed, and are kept out of the new file too. Incomplete recordings are refused unless allow_incomplete is true, in which case only the steps completed before it stopped are replayed. other_app replays it on another app (a rebuild of the recorded one): the app's name is not compared and controls are matched by kind and label only. output_directory must be absolute and must not exist yet. Changes the device.",
             "Do a recorded walk through an app again and see which screens came out different.",
             Toolset::Adb,
             Effects::MUTATES_SESSION
@@ -379,11 +381,52 @@ fn screen_clear_of_secrets(tree: Option<&UiTree>) -> bool {
     !t.incomplete && t.dropped == 0 && has_usable && !t.nodes.iter().any(|n| looks_secret(n) || n.text_hidden)
 }
 
+/// Sleep up to `dur`, returning `false` promptly when `cancel` is triggered before it elapses.
+fn sleep_cancellable(dur: Duration, cancel: &craft_anything_platform::cancel::CancelToken) -> bool {
+    let deadline = std::time::Instant::now() + dur;
+    loop {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
+/// Record that an append dispatched input to the device before failing to persist `walkthrough.json`.
+fn mark_append_interrupted(dir: &Path, reason: &str) -> Result<(), ToolError> {
+    let payload = serde_json::to_vec_pretty(&json!({"interrupted": true, "reason": reason})).unwrap_or_default();
+    write_atomic(&dir.join(APPEND_INTERRUPTED_MARKER), &payload)
+}
+
+/// Persist the extended manifest after an append walk; if input already ran on the device and
+/// writing `walkthrough.json` fails, leave `.append-interrupted` so a retry cannot replay against
+/// the stale baseline.
+fn commit_append_manifest<F>(dir: &Path, doc: &Value, settle_ms: u32, w: &Walk, dispatched: bool, write: F) -> Result<std::path::PathBuf, ToolError>
+where
+    F: FnOnce(&Path, &Value) -> Result<std::path::PathBuf, ToolError>,
+{
+    let extended = extend_manifest(doc, settle_ms, w);
+    match write(dir, &extended) {
+        Ok(file) => Ok(file),
+        Err(err) => {
+            if dispatched {
+                let _ = mark_append_interrupted(dir, &err.message);
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Send `steps` one by one, capturing the screen before the first and after each but a wait.
 /// A text step whose `keep_out` is true is kept out of the record whatever the screen shows.
 /// `after` is how many captures the walk already has when steps are added to it: the screen is
 /// then read but not saved before the first step (the last capture is that screen), and the new
-/// captures carry on its numbering.
+/// captures carry on its numbering. `dispatched` is set to `true` as soon as a shell input command
+/// is sent to the device.
 #[allow(clippy::too_many_arguments)]
 fn walk(
     ctx: &mut Ctx<'_>,
@@ -397,6 +440,7 @@ fn walk(
     after: usize,
     initial_secret_active: bool,
     append_check: Option<&AppendCheck>,
+    dispatched: &mut bool,
 ) -> Result<Walk, ToolError> {
     let mut tree: Option<UiTree> = None;
     let mut captures = Vec::new();
@@ -435,11 +479,14 @@ fn walk(
         if secret {
             secret_active = true;
         }
-        secrets = secrets.saturating_add(usize::from(secret));
-        kept.push(recorded(step, secret));
+        let step_record = recorded(step, secret);
         match command {
             Command::Pause(ms) => {
-                std::thread::sleep(Duration::from_millis(u64::from(*ms)));
+                if !sleep_cancellable(Duration::from_millis(u64::from(*ms)), &ctx.cancel) {
+                    stopped = Some(json!({"at_step": i.saturating_add(1), "reason": "stopped by the person"}));
+                    break;
+                }
+                kept.push(step_record);
                 continue;
             }
             Command::Shell(line) => {
@@ -459,6 +506,7 @@ fn walk(
                         }
                     }
                 }
+                *dispatched = true;
                 let refused = match adb.shell(serial, line) {
                     Ok(out) => {
                         let said = format!("{}{}", out.stdout_text(), out.stderr_text());
@@ -474,7 +522,12 @@ fn walk(
                 }
             }
         }
-        std::thread::sleep(settle);
+        if !sleep_cancellable(settle, &ctx.cancel) {
+            stopped = Some(json!({"at_step": i.saturating_add(1), "reason": "stopped by the person"}));
+            break;
+        }
+        secrets = secrets.saturating_add(usize::from(secret));
+        kept.push(step_record.clone());
         // Keep screenshots suppressed after a secret step until a fresh complete control tree
         // verifies no secret/hidden-text field remains visible on screen.
         let suppress_now = if secret_active && !secret {
@@ -488,7 +541,7 @@ fn walk(
         } else {
             secret_active
         };
-        captures.push(capture(adb, serial, dir, after.saturating_add(captures.len()), recorded(step, secret), suppress_now, &mut tree)?);
+        captures.push(capture(adb, serial, dir, after.saturating_add(captures.len()), step_record, suppress_now, &mut tree)?);
     }
     Ok(Walk { steps: kept, captures, stopped, secrets, secret_active })
 }
@@ -528,6 +581,12 @@ fn adb_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         if !given.is_absolute() {
             return Err(ToolError::invalid("output_directory must be an absolute path."));
         }
+        if given.join(APPEND_INTERRUPTED_MARKER).exists() {
+            return Err(ToolError::invalid(
+                "Cannot append: an earlier append sent input to the device before failing to save walkthrough.json, so the saved baseline may no longer match the device.",
+            )
+            .with_remediation("Start a new recording, or inspect the folder and remove .append-interrupted only after restoring the device to the last saved capture."));
+        }
         let file = given.join("walkthrough.json");
         if !file.is_file() {
             return Err(ToolError::new(ErrorCode::NotFound, format!("{} has no walkthrough.json to append to.", given.display())));
@@ -541,7 +600,18 @@ fn adb_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     };
     let settle_ms = match (&earlier, p.settle_ms) {
         (Some(doc), None) => doc.get("settle_ms").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(settle_ms),
-        _ => settle_ms,
+        (Some(doc), Some(requested)) => {
+            if let Some(existing) = doc.get("settle_ms").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok())
+                && existing != requested
+            {
+                return Err(ToolError::invalid(format!(
+                    "Cannot append with settle_ms {requested}: this walkthrough was recorded with settle_ms {existing}, and changing it would alter earlier steps' replay timing."
+                ))
+                .with_remediation(format!("Omit settle_ms (or pass settle_ms: {existing}) to match the recording, or start a new recording.")));
+            }
+            requested
+        }
+        (None, _) => settle_ms,
     };
     let settle = check_settle(settle_ms)?;
     let adb = adb_for(ctx)?.timeout(STEP_TIMEOUT.max(DUMP_TIMEOUT)).idle_timeout(STEP_TIMEOUT.max(DUMP_TIMEOUT));
@@ -563,14 +633,24 @@ fn adb_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
             let prior_secret = doc.get("secret_active").and_then(Value::as_bool).unwrap_or(false)
                 || doc.get("steps").and_then(Value::as_array).is_some_and(|s| s.iter().any(|x| x.get("secret").and_then(Value::as_bool) == Some(true)));
             let after = doc.get("captures").and_then(Value::as_array).map_or(0, Vec::len);
-            let w = walk(ctx, &adb, serial, &dir, &p.steps, &commands, settle, &[], after, prior_secret, Some(&expected))?;
-            let file = write_manifest(&dir, &extend_manifest(doc, settle_ms, &w))?;
+            let mut dispatched = false;
+            let w = match walk(ctx, &adb, serial, &dir, &p.steps, &commands, settle, &[], after, prior_secret, Some(&expected), &mut dispatched) {
+                Ok(w) => w,
+                Err(e) => {
+                    if dispatched {
+                        let _ = mark_append_interrupted(&dir, &e.message);
+                    }
+                    return Err(e);
+                }
+            };
+            let file = commit_append_manifest(&dir, doc, settle_ms, &w, dispatched, write_manifest)?;
             (dir, file, w)
         }
         None => {
             let dir = create_absent_dir(&p.output_directory)?;
             let made = UnlessWritten::new(&dir);
-            let w = walk(ctx, &adb, serial, &dir, &p.steps, &commands, settle, &[], 0, false, None)?;
+            let mut dispatched = false;
+            let w = walk(ctx, &adb, serial, &dir, &p.steps, &commands, settle, &[], 0, false, None, &mut dispatched)?;
             let file = write_manifest(&dir, &manifest(p.name.as_deref(), p.by.as_deref(), serial, settle_ms, &w))?;
             made.keep();
             (dir, file, w)
@@ -643,6 +723,9 @@ struct ReplayParams {
     /// compared, and controls are matched by kind and label, not by their ids.
     #[serde(default)]
     other_app: bool,
+    /// Replay the completed prefix of an incomplete recording instead of refusing it.
+    #[serde(default)]
+    allow_incomplete: bool,
 }
 
 /// Largest walkthrough.json or controls file read back.
@@ -653,23 +736,39 @@ const MAX_PICTURE: u64 = 64 * 1024 * 1024;
 const MAX_LISTED: usize = 20;
 
 fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, ToolError> {
-    let len = std::fs::metadata(path).map_err(|e| ToolError::new(ErrorCode::NotFound, format!("Can't read {}: {e}", path.display())))?.len();
-    if len > cap {
-        return Err(ToolError::invalid(format!("{} is larger than {cap} bytes.", path.display())));
-    }
-    std::fs::read(path).map_err(|e| ToolError::new(ErrorCode::NotFound, format!("Can't read {}: {e}", path.display())))
+    read_file_capped(path, cap)
 }
 
 /// The steps of a saved walk, with the kept-out texts filled from `secrets` in order, and for each
-/// whether its text was kept out. Also whether waits are known (files that list every step).
-fn saved_steps(doc: &Value, secrets: &[String]) -> Result<(Vec<Step>, Vec<bool>, bool), ToolError> {
+/// whether its text was kept out. Also returns whether waits are known (files that list every step)
+/// and whether the source recording was complete. Refuses incomplete recordings unless
+/// `allow_incomplete` is true, and strips any failed tail step recorded at `stopped.at_step`.
+fn saved_steps(doc: &Value, secrets: &[String], allow_incomplete: bool) -> Result<(Vec<Step>, Vec<bool>, bool, bool), ToolError> {
+    let source_complete = doc.get("complete").and_then(Value::as_bool) != Some(false) && doc.get("stopped").is_none_or(Value::is_null);
+    if !source_complete && !allow_incomplete {
+        return Err(ToolError::invalid("This walkthrough ended early and is incomplete.")
+            .with_remediation("Record a complete walkthrough, or pass allow_incomplete: true to replay only the steps completed before it stopped."));
+    }
     let listed = doc.get("steps").and_then(Value::as_array).filter(|s| !s.is_empty());
-    let source: Vec<&Value> = match listed {
+    let mut source: Vec<&Value> = match listed {
         Some(s) => s.iter().collect(),
         None => {
             doc.get("captures").and_then(Value::as_array).map(|c| c.iter().filter_map(|c| c.get("step")).filter(|s| !s.is_null()).collect()).unwrap_or_default()
         }
     };
+    if !source_complete {
+        let cut = doc
+            .pointer("/stopped/at_step")
+            .or_else(|| doc.pointer("/stopped/before_step"))
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .map(|one_based| one_based.saturating_sub(1));
+        if let Some(limit) = cut
+            && source.len() > limit
+        {
+            source.truncate(limit);
+        }
+    }
     let needed = source.iter().filter(|s| s.get("action").and_then(Value::as_str) == Some("text") && !s.get("text").is_some_and(Value::is_string)).count();
     if needed != secrets.len() {
         return Err(ToolError::invalid(format!(
@@ -695,7 +794,7 @@ fn saved_steps(doc: &Value, secrets: &[String]) -> Result<(Vec<Step>, Vec<bool>,
             kept_out.push(false);
         }
     }
-    Ok((steps, kept_out, listed.is_some()))
+    Ok((steps, kept_out, listed.is_some(), source_complete))
 }
 
 /// The controls a person can act on in a saved controls file, each with its name (class, id and
@@ -717,9 +816,13 @@ fn acted_on(tree: &Value, with_ids: bool) -> impl Iterator<Item = (String, &Valu
         })
 }
 
-/// The controls a person can act on in a saved controls file, each as class, id and label.
-fn control_names(tree: &Value, with_ids: bool) -> std::collections::BTreeSet<String> {
-    acted_on(tree, with_ids).map(|(name, _)| name).collect()
+/// Multiplicity of actionable controls per identity (`class [id] "label"`).
+fn control_counts(tree: &Value, with_ids: bool) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for (name, _) in acted_on(tree, with_ids) {
+        *counts.entry(name).or_insert(0) += 1;
+    }
+    counts
 }
 
 /// How far an edge of a control may sit from where the recording has it, as a share of the
@@ -830,9 +933,25 @@ fn compare_capture(old_dir: &Path, old: Option<&Value>, new_dir: &Path, new: &Va
     // tree being complete so a partial tree cannot imply a control was absent.
     let (added, removed, controls_known, controls_complete) = match (&old_tree, &new_tree) {
         (Some(a), Some(b)) => {
-            let (a, b) = (control_names(a, !other_app), control_names(b, !other_app));
-            let added = if old_complete { b.difference(&a).cloned().collect::<Vec<_>>() } else { Vec::new() };
-            let removed = if new_complete { a.difference(&b).cloned().collect::<Vec<_>>() } else { Vec::new() };
+            let (a, b) = (control_counts(a, !other_app), control_counts(b, !other_app));
+            let mut added = Vec::new();
+            if old_complete {
+                for (name, &b_count) in &b {
+                    let a_count = a.get(name).copied().unwrap_or(0);
+                    for _ in a_count..b_count {
+                        added.push(name.clone());
+                    }
+                }
+            }
+            let mut removed = Vec::new();
+            if new_complete {
+                for (name, &a_count) in &a {
+                    let b_count = b.get(name).copied().unwrap_or(0);
+                    for _ in b_count..a_count {
+                        removed.push(name.clone());
+                    }
+                }
+            }
             (added, removed, true, old_complete && new_complete)
         }
         _ => (vec![], vec![], false, false),
@@ -930,7 +1049,7 @@ fn adb_walkthrough_replay(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         Some(v) if v == u64::from(VERSION) => {}
         v => return Err(ToolError::invalid(format!("This reads walkthrough version {VERSION}; the file says {v:?}."))),
     }
-    let (steps, kept_out, waits_known) = saved_steps(&doc, &p.secrets)?;
+    let (steps, kept_out, waits_known, source_complete) = saved_steps(&doc, &p.secrets, p.allow_incomplete)?;
     let commands = android_input::commands(&steps)?;
     let settle_ms = p.settle_ms.or_else(|| doc.get("settle_ms").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok())).unwrap_or(DEFAULT_SETTLE_MS);
     let settle = check_settle(settle_ms)?;
@@ -940,12 +1059,14 @@ fn adb_walkthrough_replay(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let dir = create_absent_dir(&p.output_directory)?;
     let made = UnlessWritten::new(&dir);
 
-    let w = walk(ctx, &adb, serial, &dir, &steps, &commands, settle, &kept_out, 0, false, None)?;
+    let mut dispatched = false;
+    let w = walk(ctx, &adb, serial, &dir, &steps, &commands, settle, &kept_out, 0, false, None, &mut dispatched)?;
     let old_captures = doc.get("captures").and_then(Value::as_array).cloned().unwrap_or_default();
     let changes: Vec<Value> = w.captures.iter().enumerate().map(|(k, c)| compare_capture(&old_dir, old_captures.get(k), &dir, c, p.other_app)).collect();
     let mut out = manifest(doc.get("name").and_then(Value::as_str), None, serial, settle_ms, &w);
     if let Value::Object(m) = &mut out {
         m.insert("replay_of".into(), json!(file));
+        m.insert("source_complete".into(), json!(source_complete));
         m.insert("changes".into(), json!(changes));
     }
     let new_file = write_manifest(&dir, &out)?;
@@ -953,6 +1074,9 @@ fn adb_walkthrough_replay(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
 
     let changed = changes.iter().filter(|c| c["changed"].as_bool() == Some(true)).count();
     let mut lims = vec![Limitation::new("device_changed", "This acted on the device's screen.")];
+    if !source_complete {
+        lims.push(Limitation::new("source_incomplete", "The original walkthrough ended early; only the steps completed before it stopped were replayed."));
+    }
     for c in &changes {
         let idx = c.get("index").and_then(Value::as_u64).unwrap_or(0);
         if let Some(m) = c.get("limitations").and_then(Value::as_object) {
@@ -986,7 +1110,7 @@ fn adb_walkthrough_replay(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         dir.display()
     );
     let mut coverage = Coverage::complete(w.captures.len() as u64);
-    if w.stopped.is_some() {
+    if w.stopped.is_some() || !source_complete {
         coverage.status = CoverageStatus::Partial;
     }
     let e = dev_ev(
@@ -995,7 +1119,7 @@ fn adb_walkthrough_replay(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         serial,
         json!({"serial": serial, "walkthrough": file, "output_directory": dir, "secrets": p.secrets.len(), "settle_ms": settle_ms}),
     )
-    .result(json!({"file": new_file, "replay_of": file, "complete": w.stopped.is_none(), "stopped": w.stopped, "changed": changed, "layouts_changed": moved, "pictures_changed": pictures, "changes": changes}))
+    .result(json!({"file": new_file, "replay_of": file, "source_complete": source_complete, "complete": w.stopped.is_none(), "stopped": w.stopped, "changed": changed, "layouts_changed": moved, "pictures_changed": pictures, "changes": changes}))
     .summary(summary)
     .limitations(lims)
     .location(Location::new("path", new_file.to_string_lossy()))
@@ -1109,8 +1233,8 @@ mod tests {
         }
         assert_eq!(doc, one_shot);
         // The replay reads it as it reads any recording.
-        let (steps, _, waits) = saved_steps(&doc, &[]).unwrap();
-        assert_eq!((steps.len(), waits), (3, true));
+        let (steps, _, waits, complete) = saved_steps(&doc, &[], false).unwrap();
+        assert_eq!((steps.len(), waits, complete), (3, true, true));
 
         // What can't be added to, each refused with BadInput.
         let refused = |doc: &Value, serial: &str, more: usize| appendable(doc, serial, more).unwrap_err().code;
@@ -1197,20 +1321,35 @@ mod tests {
             {"action": "text", "text": "hi", "secret": false, "characters": 2},
             {"action": "text", "text": null, "secret": true, "characters": 1},
         ]});
-        let (steps, out, waits) = saved_steps(&doc, &["abcd".into(), "z".into()]).unwrap();
-        assert!(waits);
+        let (steps, out, waits, complete) = saved_steps(&doc, &["abcd".into(), "z".into()], false).unwrap();
+        assert!(waits && complete);
         assert_eq!(out, vec![false, true, false, false, true]);
         assert_eq!(steps[1], Step::Text { text: "abcd".into(), secret: true });
         assert_eq!(steps[4], Step::Text { text: "z".into(), secret: true });
         assert_eq!(steps[3], Step::Text { text: "hi".into(), secret: false });
         for wrong in [vec![], vec!["a".to_string()], vec!["a".into(), "b".into(), "c".into()]] {
-            assert_eq!(saved_steps(&doc, &wrong).unwrap_err().code, ErrorCode::BadInput);
+            assert_eq!(saved_steps(&doc, &wrong, false).unwrap_err().code, ErrorCode::BadInput);
         }
         // An older file without the step list: steps from the captures, waits unknown.
         let old = json!({"captures": [{"step": null}, {"step": {"action": "key", "key": "back"}}]});
-        let (steps, _, waits) = saved_steps(&old, &[]).unwrap();
-        assert_eq!((steps, waits), (vec![Step::Key { key: "back".into() }], false));
-        assert!(saved_steps(&json!({"steps": [{"action": "reboot"}]}), &[]).is_err());
+        let (steps, _, waits, complete) = saved_steps(&old, &[], false).unwrap();
+        assert_eq!((steps, waits, complete), (vec![Step::Key { key: "back".into() }], false, true));
+        assert!(saved_steps(&json!({"steps": [{"action": "reboot"}]}), &[], false).is_err());
+
+        // Incomplete recordings are refused by default; with allow_incomplete, the failed tail
+        // step at stopped.at_step is stripped and source_complete is false.
+        let incomplete = json!({
+            "complete": false,
+            "stopped": {"at_step": 2, "reason": "Error: refused"},
+            "steps": [
+                {"action": "tap", "x": 10, "y": 20},
+                {"action": "key", "key": "back"},
+            ],
+        });
+        assert_eq!(saved_steps(&incomplete, &[], false).unwrap_err().code, ErrorCode::BadInput);
+        let (prefix, _, _, src_complete) = saved_steps(&incomplete, &[], true).unwrap();
+        assert!(!src_complete);
+        assert_eq!(prefix, vec![Step::Tap { x: 10, y: 20 }]);
     }
 
     #[test]
@@ -1480,5 +1619,95 @@ mod tests {
         assert_eq!(c["layout_compared"].as_bool(), Some(false), "partial tree must skip layout matching: {c}");
         assert!(c["controls_moved"].is_null());
         assert!(c["limitations"].get("right").is_some(), "right limitation must be preserved: {c}");
+    }
+
+    #[test]
+    fn duplicate_control_count_changes_are_reported_only_when_opposite_tree_is_complete() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let two_rows = layout_capture(a.path(), Some((1080, 2400)), &[("Row", [0, 240, 1080, 480]), ("Row", [0, 480, 1080, 720])]);
+        let one_row = layout_capture(b.path(), Some((1080, 2400)), &[("Row", [0, 240, 1080, 480])]);
+        let c = compare_capture(a.path(), Some(&two_rows), b.path(), &one_row, true);
+        assert_eq!(c["changed"].as_bool(), Some(true), "missing duplicate row must count as changed: {c}");
+        assert_eq!(c["controls_removed"].as_u64(), Some(1));
+        assert_eq!(c["removed"], json!(["Button \"Row\""]));
+
+        // Reverse direction: replay added a second identical Row.
+        let c_add = compare_capture(b.path(), Some(&one_row), a.path(), &two_rows, true);
+        assert_eq!(c_add["changed"].as_bool(), Some(true));
+        assert_eq!(c_add["controls_added"].as_u64(), Some(1));
+        assert_eq!(c_add["added"], json!(["Button \"Row\""]));
+
+        // If the replay tree is partial, a missing duplicate row is NOT reported as removed.
+        std::fs::write(
+            b.path().join("step-01.json"),
+            serde_json::to_vec(&json!({
+                "incomplete": true,
+                "nodes": [{"class": "android.widget.Button", "resource_id": "", "label": "Row", "clickable": true, "bounds": {"left": 0, "top": 240, "right": 1080, "bottom": 480}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let c_partial = compare_capture(a.path(), Some(&two_rows), b.path(), &one_row, true);
+        assert_eq!(c_partial["controls_removed"].as_u64(), Some(0));
+        assert_eq!(c_partial["controls_complete"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn append_rejects_mismatched_settle_ms_and_marks_interrupted_post_dispatch_write_failure() {
+        let (e, d) = engine_with_stand_in_adb();
+        let opts = || CallOptions::new(Caller::Mcp).with_consent(Consent::Granted);
+        let walk_dir = d.path().join("walk");
+        std::fs::create_dir_all(&walk_dir).unwrap();
+        let good = json!({
+            "format": FORMAT,
+            "version": VERSION,
+            "serial": "emulator-5554",
+            "settle_ms": 1000,
+            "steps": [{"action": "tap", "x": 10, "y": 20}],
+            "captures": [{"index": 0, "step": null}, {"index": 1, "step": {"action": "tap", "x": 10, "y": 20}}],
+            "complete": true,
+            "stopped": null,
+        });
+        std::fs::write(walk_dir.join("walkthrough.json"), serde_json::to_vec(&good).unwrap()).unwrap();
+
+        // Mismatched settle_ms is rejected before touching the device.
+        let err = e
+            .call(
+                WALKTHROUGH_TOOL,
+                json!({"serial": "emulator-5554", "output_directory": walk_dir, "steps": [{"action": "wait", "ms": 10}], "append": true, "settle_ms": 0}),
+                opts(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadInput);
+        assert!(err.message.contains("settle_ms"), "{}", err.message);
+
+        // A pre-dispatch manifest failure leaves no marker, whereas a post-dispatch failure writes
+        // `.append-interrupted` and blocks subsequent appends.
+        let empty_walk = Walk { steps: vec![], captures: vec![], stopped: None, secrets: 0, secret_active: false };
+        let pre = commit_append_manifest(&walk_dir, &good, 1000, &empty_walk, false, |_, _| Err(ToolError::new(ErrorCode::Internal, "disk full")));
+        assert!(pre.is_err());
+        assert!(!walk_dir.join(APPEND_INTERRUPTED_MARKER).exists());
+
+        let post = commit_append_manifest(&walk_dir, &good, 1000, &empty_walk, true, |_, _| Err(ToolError::new(ErrorCode::Internal, "disk full")));
+        assert!(post.is_err());
+        assert!(walk_dir.join(APPEND_INTERRUPTED_MARKER).exists());
+
+        let blocked = e
+            .call(
+                WALKTHROUGH_TOOL,
+                json!({"serial": "emulator-5554", "output_directory": walk_dir, "steps": [{"action": "wait", "ms": 10}], "append": true}),
+                opts(),
+            )
+            .unwrap_err();
+        assert_eq!(blocked.code, ErrorCode::BadInput);
+        assert!(blocked.message.contains("earlier append"), "{}", blocked.message);
+    }
+
+    #[test]
+    fn sleep_cancellable_stops_when_cancelled() {
+        let cancel = craft_anything_platform::cancel::CancelToken::default();
+        assert!(sleep_cancellable(Duration::from_millis(0), &cancel));
+        cancel.cancel();
+        assert!(!sleep_cancellable(Duration::from_secs(5), &cancel));
     }
 }

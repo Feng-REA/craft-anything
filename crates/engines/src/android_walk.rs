@@ -256,6 +256,12 @@ fn lacks_bounds_for_known_control(first_bounded: &BTreeSet<String>, current: &Va
     nodes(current).any(|n| eligible_clickable(n) && flag(n, "enabled") && centre(n).is_none() && first_bounded.contains(&name(n)))
 }
 
+/// Whether `tree` contains an enabled eligible clickable control whose bounds are absent (`null`
+/// or omitted), as opposed to zero-area or off-screen bounds.
+fn has_missing_bounds(tree: &Value) -> bool {
+    nodes(tree).any(|n| eligible_clickable(n) && flag(n, "enabled") && n.get("bounds").is_none_or(Value::is_null))
+}
+
 /// The next step. `first` is the capture of the app's first screen and `current` the last one;
 /// `app` is the package being walked; `after_back` says the last step was a Back this function
 /// asked for.
@@ -263,9 +269,13 @@ pub fn next(plan: &Plan, first: &Value, current: &Value, app: &str, after_back: 
     if tree_is_partial(current) {
         return Next::Done(Why::Incomplete);
     }
-    if package(current) != Some(app) {
-        // A share sheet, a browser, a permission dialog: one Back, then give up.
-        return if after_back { Next::Done(Why::LeftApp) } else { Next::Back };
+    match package(current) {
+        None => return Next::Done(Why::Incomplete),
+        Some(other) if other != app => {
+            // A share sheet, a browser, a permission dialog: one Back, then give up.
+            return if after_back { Next::Done(Why::LeftApp) } else { Next::Back };
+        }
+        Some(_) => {}
     }
     if screen_of(current) != screen_of(first) {
         // The tap led somewhere: go back to the first screen before the next tap.
@@ -296,6 +306,7 @@ pub fn next(plan: &Plan, first: &Value, current: &Value, app: &str, after_back: 
     match all.iter().find(|(key, _, _)| !plan.tried.contains(key)) {
         Some((key, x, y)) => Next::Tap { x: *x, y: *y, key: key.clone() },
         None if all.is_empty() && nodes(current).any(typed_into) => Next::Done(Why::AsksForText),
+        None if has_missing_bounds(first) || has_missing_bounds(current) => Next::Done(Why::Incomplete),
         None => Next::Done(Why::AllTried),
     }
 }
@@ -428,8 +439,8 @@ mod tests {
         let plan = Plan { tried: BTreeSet::new(), taps: MAX_TAPS };
         assert_eq!(next(&plan, &first, &first, "com.me.app", false), Next::Done(Why::TapLimit));
         for odd in [json!(null), json!({}), json!({"nodes": 3}), json!({"nodes": [1, "x", {"bounds": {"left": "a"}}, {"class": 7, "clickable": "yes"}]})] {
-            // No package named: it is not this app's screen.
-            assert_eq!(next(&Plan::default(), &odd, &odd, "com.me.app", false), Next::Back);
+            // No package named: unknown screen stops as Incomplete instead of sending Back.
+            assert_eq!(next(&Plan::default(), &odd, &odd, "com.me.app", false), Next::Done(Why::Incomplete));
             assert!(controls(&odd).len() <= 4);
         }
         let huge = screen(vec![with(node("Button", "Far", 0, 0), "bounds", json!({"left": 0, "top": i64::MAX - 1, "right": i64::MAX, "bottom": i64::MAX}))]);
@@ -510,5 +521,14 @@ mod tests {
         assert_eq!(next(&plan, &first, &partial_short, "com.me.app", false), Next::Done(Why::Incomplete));
         let partial_empty = json!({"incomplete": true, "nodes": []});
         assert_eq!(next(&plan, &first, &partial_empty, "com.me.app", false), Next::Done(Why::Incomplete));
+        // An enabled eligible control on the first screen with null/absent bounds returns
+        // Incomplete rather than AllTried so a study never replaces a complete baseline.
+        let first_no_bounds = screen(vec![with(node("Button", "Open", 100, 0), "bounds", Value::Null)]);
+        assert_eq!(next(&Plan::default(), &first_no_bounds, &first_no_bounds, "com.me.app", false), Next::Done(Why::Incomplete));
+        // Unknown package stops as Incomplete instead of issuing Back, while a known different
+        // package still issues Back.
+        let no_pkg = screen(vec![with(node("Button", "Open", 100, 0), "package", json!(""))]);
+        assert_eq!(next(&Plan::default(), &first, &no_pkg, "com.me.app", false), Next::Done(Why::Incomplete));
+        assert_eq!(next(&Plan::default(), &first, &no_pkg, "com.me.app", true), Next::Done(Why::Incomplete));
     }
 }
