@@ -530,8 +530,12 @@ Every round spends the person's money or quota. One that can't do anything shoul
       the run's tokens, and a cost only where it can be attributed. The app adds up the run's
       `TurnDone` events (`usage::RunTally`) and shows a cost only when every turn reported its
       own; otherwise tokens only, saying why — PR #2236
-- [ ] The Try again line is kept in memory only: after a restart the error card has no line, and
-      the CLI and MCP see each turn's `TurnDone` but no run total
+- [x] The Try again line is kept in memory only: after a restart the error card has no line, and
+      the CLI and MCP see each turn's `TurnDone` but no run total — `usage.json` version 4 keeps
+      `last_run` with the attempt id it belongs to; the build run's agent turns (the builder's and
+      any extractor's) add to it, a question does not, a
+      new attempt clears it and gets a new id, the app reads it after a restart, and `project_show`
+      exposes it — PR #2820
 - [x] **decision** A spending limit on builds (#399): a model that changes code without ever
       running a build isn't caught by the stops above. Decided: each project gets a spending
       limit for builds billed to an API key, on by default at $10. Subscription and local-model
@@ -704,6 +708,10 @@ Every round spends the person's money or quota. One that can't do anything shoul
       `r5.3-build-spending-limit.md`, and `r5.3-limit-cards.md` for the cards)
 - [ ] Watch a real long build step (a Claude Code subagent's `find /` on Windows, as in #2429) and
       check the note appears once, names the command, and stops after Pause
+- [x] The command limit's note on a builder that has our tools (Codex, OpenCode) says the limit
+      reaches the commands it runs through Craft Anything, as Codex builds do since #2864, and not
+      its own shell commands; it said the limit reached none of them (#2973) — claimed:
+      justinjohn0306, branch bugfix/r5.3-codex-limit-note
 
 ### R5.4 Local models can build
 Owner: open · Status: todo
@@ -951,6 +959,8 @@ been run live.
 
 ### R5.5 API-key builds fail in words people can use
 Owner: open · Status: todo
+- [x] Keep empty streamed text blocks and turns emptied by context trimming out of Claude API
+      requests, retaining signed thinking, tool calls and empty tool results
 - [x] Show the wait and attempt count during temporary builder failures, then explain how to
       continue the saved project if all three retries fail (#2502)
 - [x] `rebuild --backend <an API backend>` still adds the first agent app it finds to the person's
@@ -1694,6 +1704,10 @@ Owner: open · Status: in progress
       approve that tool in Codex's own `config.toml` instead, and keep the setup hint for the tools
       setup approves (`AGENT_APP_PREAPPROVED_TOOLS`)
       — claimed: FuryNocturn, branch bugfix/r2.2-codex-blocked-tool-hint
+- [ ] Codex (#1867): a Codex build refused `build_command_run`, so it couldn't run `npm install`
+      or any build command and stopped with the build unchecked. Approve it on Codex's side for
+      builds only; Craft Anything's own approval still judges each command, as for other builders
+      — claimed: justinjohn0306, branch bugfix/r2.2-codex-build-commands
 - [x] Codex's approval guidance now adds the tool inside the inline `tools` table setup writes;
       the dotted-table form failed with "cannot extend value of type inline table with a dotted
       key" (#1867). A config-shape regression keeps the hint and the generated table valid.
@@ -2115,6 +2129,13 @@ Owner: open · Status: in progress
       not `target_abi`. Read Cargo's ABI values, including the empty one, and cover the active and
       inactive cases; commit `8a797cd3`
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-target-abi
+- [x] A Cargo target table keyed by a literal triple is matched by rebuilding the triple from the
+      host's parts, so a near miss counts: on `x86_64-unknown-linux-gnu`,
+      `[target.x86_64-unknown-linux-gnueabi.dependencies]` is read as this build's, and a table
+      for a target whose environment spelling the code can't rebuild (an x32 target's `gnux32`,
+      Mac Catalyst's `macabi`) is left out. Match Cargo's exact `TARGET` from a build script
+      instead, and cover the exact and near-miss cases (review of #2604); PR #2715
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.7-exact-target-triple
 - [x] `cfg_value` still treats current Cargo target values it doesn't list as unreadable:
       `target_env` has `sim`, `macabi`, `relibc`, `ohos`, `mlibc`, `p1`–`p3`, `nto*` and `v5`;
       `target_vendor` has `espressif`, `uwp`, `win7`, `kmc`, `nintendo`, `mti`, `vex`, `unikraft`,
@@ -2134,6 +2155,17 @@ Owner: open · Status: in progress
       first (`export_png` panics without it), then exit, and say that `root_ui()` widgets aren't in
       that picture
       — claimed: justinjohn0306, branch bugfix/r2.7-macroquad-screenshot
+- [x] On Linux a Unity build's check never passed: the steps ask for `Build/Game.x86_64`, but
+      `is_program` only took files with no extension, so the player was never found (#2898).
+      A program with the exec bit may now end in `.x86_64` too
+      — claimed: justinjohn0306, branch bugfix/r2.7-linux-unity-player
+- [x] `--build-with rust` (the Rust game default) built a console request as a macroquad game, and a
+      console request with no `--build-with` got a windowed egui app: only a Deep look at a target
+      could pick "Rust (console)" (#2920). A console or app request now gets that stack of an engine
+      id's toolchain (Unity, Unreal and Godot keep theirs; a request naming no kind keeps the
+      game default), and the app kind takes "console program", "command line", "CLI" and "terminal
+      app" requests as console ones
+      — claimed: justinjohn0306, branch bugfix/r2.7-build-with-rust-console
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
@@ -2918,10 +2950,16 @@ Gaps found while using the app for real projects.
 - [ ] The local builder's core tool list (`LOCAL_BUILDER_CORE`, `crates/ai/src/agent.rs`) names
       `rebuild_words`, `assets_spent` and `assets_note`, which are functions, not tools. Drop them,
       and test that every name in the list is a registered tool (found reviewing #503)
+- [ ] One build lock per project across processes: a CLI `rebuild` start must not clear a desktop
+      run's saved `last_run` tally, and two processes must not build one project at once. Needed by
+      R2.11 and by R5.3's Try again line (review of #2820)
 - [ ] A portable copy (`portable.txt`) or one run with `CRAFT_ANYTHING_CONFIG_DIR` saves its
       window state (last project, unsent Make request and chat text) to the per-user `app.ron`,
       shared with the installed app and every other copy (#2893). Save it in that config dir
       — claimed: justinjohn0306, branch bugfix/r2.9-portable-ui-state
+- [x] Esc closes the Check for Updates window, after Settings or a dialog drawn over it; only the
+      mouse could close it (#2957). An update that is installing keeps it open
+      — claimed: justinjohn0306, branch bugfix/r2.9-esc-update-window
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress
@@ -3373,6 +3411,9 @@ Owner: open · Status: in progress
 ### R3.12 Format parser correctness
 
 Owner: open · Status: in progress
+- [x] Keep quoted Flutter marker strings as weak hints without identifying an unrelated native
+      program as Flutter or directing the reader to its supposed Dart code (#2738).
+      — claimed: Afloat16, branch bugfix/r3.12-flutter-marker-triage
 - [x] Read Python 3.14 marshal TYPE_SLICE (`:`) as a non-sequence value (`Value::Other`) instead of a 3-element sequence, so slice constants are no longer mistaken for tuples.
       — claimed: Chr0mium24, branch bugfix/r3.12-python-3-14-slices-type-slice-are-exposed-as
 - [ ] Read released Python 3.15 bytecode and its marshal frozen-dictionary constants,
@@ -3640,6 +3681,11 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-sqlite-real-affinity
 - [x] Tokenize tight SQLite `CREATE TABLE` identifiers, declared type spans, adjacent column constraints, signed or leading-dot `DEFAULT` clauses (`DEFAULT-5`, `DEFAULT.5`), and semicolon-terminated table options (`STRICT;`, `WITHOUT ROWID;`) without whitespace (#2108). — claimed: Plastic-time, branch bugfix/r3.12-sqlite-tight-type-and-clause-tokens
 - [x] Read `DEFAULT+X'41'` as the blob, and bare `DEFAULT` words with non-ASCII characters or a later `$` as their text, as SQLite does for rows written before the column was added, and skip a byte order mark where a token starts; the `--` after `e` fixture is DDL SQLite creates (#2108 follow-up). — claimed: Plastic-time, branch bugfix/r3.12-sqlite-default-followups
+- [x] Read a signed hex blob default, bare or in parentheses, as SQLite does: a unary plus keeps the
+      blob, so `DEFAULT (+X'41')` is a one-byte blob `A`, and a unary minus is the number at the start
+      of the blob's bytes, negated and taken with the column's affinity, so `DEFAULT (-X'41')` is 0 and
+      `DEFAULT (-X'3132')` is -12; all of them showed NULL with a note before.
+      — claimed: Chr0mium24, branch bugfix/r3.12-evaluate-parenthesized-signed-blob-default-li
 - [x] Fill an added SQLite column whose DEFAULT wraps its literal in any number of redundant
       parentheses (`DEFAULT ((5))`, `DEFAULT (((('x'))))`) with that literal, as SQLite reads
       rows written before the column existed; they showed NULL with the note until this change. A

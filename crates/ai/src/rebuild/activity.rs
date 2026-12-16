@@ -186,6 +186,12 @@ impl Activity {
 
     /// Take in one event. Returns the lines it added, for the log.
     pub(super) fn record(&self, e: &RunEvent) -> Vec<ActivityLine> {
+        // A usage save is bookkeeping beside the run, not something the run did: it doesn't end
+        // what the builder was saying, add a line, or make the run look busy. A turn's save
+        // result is the same bookkeeping.
+        if matches!(e, RunEvent::UsageSaved { .. } | RunEvent::TurnUsage { .. }) {
+            return Vec::new();
+        }
         self.touch();
         let at = self.began.elapsed();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -267,6 +273,7 @@ impl Activity {
                 new.push((result, format!("Check {}: {}", c.check, c.note)));
             }
             RunEvent::Preview(url) => new.push((LineKind::Note, format!("Preview at {url}"))),
+            RunEvent::UsageSaved { .. } | RunEvent::TurnUsage { .. } => {}
             RunEvent::Finished { ok, message, paused } => {
                 state.going.clear();
                 new.push((if *ok || *paused { LineKind::Stage } else { LineKind::Problem }, message.clone()));
@@ -578,6 +585,21 @@ mod tests {
         a.record(&RunEvent::Step { step: Step::Check, text: "Checking".into() });
         let texts: Vec<String> = a.lines_in(0..9).into_iter().map(|l| l.text).collect();
         assert_eq!(texts, ["Looking at it.", "warning: x", "Next", "Checking"]);
+    }
+
+    /// A usage save beside the run doesn't break up what the builder is saying or look like work.
+    #[test]
+    fn a_usage_save_is_not_activity() {
+        let a = Activity::new(Vec::new());
+        a.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "Looking at ".into() }));
+        std::thread::sleep(Duration::from_millis(20));
+        a.record(&RunEvent::UsageSaved { attempt: Some(7) });
+        a.record(&RunEvent::TurnUsage { attempt: Some(7) });
+        a.record(&RunEvent::TurnUsage { attempt: None });
+        assert_eq!(a.len(), 0, "no line is added");
+        assert!(a.quiet_for() >= Duration::from_millis(10), "the quiet clock isn't touched");
+        a.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "it.\n".into() }));
+        assert_eq!(a.lines_in(0..9)[0].text, "Looking at it.", "the half-said line isn't ended early");
     }
 
     #[test]

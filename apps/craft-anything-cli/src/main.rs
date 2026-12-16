@@ -270,13 +270,22 @@ fn allow_run_for(caller: Caller, asked: bool) -> bool {
 pub fn interrupt_token() -> CancelToken {
     let token = CancelToken::default();
     let t = token.clone();
-    let _ = std::thread::Builder::new().name("ctrl-c-watch".into()).spawn(move || {
+    let watcher = std::thread::Builder::new().name("ctrl-c-watch".into()).spawn(move || {
         while !INTERRUPTED.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         t.cancel();
     });
+    if let Err(e) = watcher {
+        // The logger is off by default, so tell the user on stderr; stdout stays clean.
+        report_watcher_failure(&mut std::io::stderr(), &e);
+    }
     token
+}
+
+/// Tell the user Ctrl-C won't cancel because the watcher thread couldn't start. Best effort.
+fn report_watcher_failure(w: &mut impl std::io::Write, e: &std::io::Error) {
+    let _ = writeln!(w, "warning: couldn't start the Ctrl-C watcher, so Ctrl-C won't cancel: {e}");
 }
 
 fn run(mut cli: Cli) -> u8 {
@@ -585,5 +594,19 @@ fn tool(cli: &Cli, args: &[String], f: Format) -> u8 {
             0
         }
         Err(e) => fail(&e, f),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watcher_failure_is_reported_once_on_the_given_writer() {
+        let mut buf = Vec::new();
+        report_watcher_failure(&mut buf, &std::io::Error::other("no threads"));
+        let text = String::from_utf8(buf).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("Ctrl-C") && text.contains("no threads"));
     }
 }
