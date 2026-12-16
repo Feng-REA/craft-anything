@@ -625,10 +625,11 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
         && let (Some(l), Some(r)) = (launched, &seen)
     {
         let boot_id = r.online().then(|| emulator_boot_id(&adb, &r.serial)).flatten();
-        headless(ctx).0.lock().unwrap_or_else(PoisonError::into_inner).insert(
-            r.serial.clone(),
-            HeadlessRecord { avd_name: name.to_string(), boot_id, launched: l },
-        );
+        headless(ctx)
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(r.serial.clone(), HeadlessRecord { avd_name: name.to_string(), boot_id, launched: l });
     }
     Ok(Started {
         serial: seen.as_ref().map(|r| r.serial.clone()),

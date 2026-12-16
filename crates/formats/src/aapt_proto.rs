@@ -264,10 +264,8 @@ pub fn parse(data: &[u8]) -> Result<Document, FormatError> {
                 (1, Field::Bytes(b)) => {
                     // XmlNamespace { prefix = 1; uri = 2 }
                     let nf = fields(b)?;
-                    let (prefix, uri) = (
-                        string_field(&nf, 1, &mut string_truncated).unwrap_or_default(),
-                        string_field(&nf, 2, &mut string_truncated).unwrap_or_default(),
-                    );
+                    let (prefix, uri) =
+                        (string_field(&nf, 1, &mut string_truncated).unwrap_or_default(), string_field(&nf, 2, &mut string_truncated).unwrap_or_default());
                     if doc.namespaces.len() < 256 {
                         doc.namespaces.push((prefix.clone(), uri.clone()));
                     }
@@ -315,8 +313,7 @@ fn wrapped_id(fs: &[(u64, Field<'_>)], num: u64) -> Result<u32, FormatError> {
 fn qualifier_locale(l: &str) -> String {
     match l.split_once('-') {
         Some((lang, region))
-            if (region.len() == 2 && region.chars().all(|c| c.is_ascii_alphabetic()))
-                || (region.len() == 3 && region.chars().all(|c| c.is_ascii_digit())) =>
+            if (region.len() == 2 && region.chars().all(|c| c.is_ascii_alphabetic())) || (region.len() == 3 && region.chars().all(|c| c.is_ascii_digit())) =>
         {
             format!("{lang}-r{}", region.to_ascii_uppercase())
         }
@@ -954,7 +951,9 @@ mod tests {
 
         // Retained-byte budget bounds cloned names before paging.
         let long_key = "k".repeat(1024);
-        let cvs: Vec<u8> = (0..10).flat_map(|i| bytes(6, &[bytes(1, &[key(24, 0), var(21 + i)].concat()), bytes(2, &bytes(4, &bytes(2, &bytes(1, b"v"))))].concat())).collect();
+        let cvs: Vec<u8> = (0..10)
+            .flat_map(|i| bytes(6, &[bytes(1, &[key(24, 0), var(21 + i)].concat()), bytes(2, &bytes(4, &bytes(2, &bytes(1, b"v"))))].concat()))
+            .collect();
         let big_entry = [bytes(1, &[key(1, 0), var(0)].concat()), bytes(2, long_key.as_bytes()), cvs].concat();
         let ty2 = [bytes(1, &[key(1, 0), var(1)].concat()), bytes(2, b"string"), bytes(3, &big_entry)].concat();
         let pkg2 = [bytes(1, &[key(1, 0), var(0x7f)].concat()), bytes(2, b"com.x"), bytes(3, &ty2)].concat();

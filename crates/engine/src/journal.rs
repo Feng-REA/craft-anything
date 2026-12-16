@@ -93,8 +93,21 @@ pub fn redacted(v: &Value) -> Value {
 }
 
 /// Names whose value is a secret when they end a `name=value` or `name: value`.
-const SECRET_NAMES: &[&str] =
-    &["token", "secret", "secrets", "password", "passwd", "passphrase", "apikey", "api_key", "api-key", "credential", "credentials", "authorization", "private_key"];
+const SECRET_NAMES: &[&str] = &[
+    "token",
+    "secret",
+    "secrets",
+    "password",
+    "passwd",
+    "passphrase",
+    "apikey",
+    "api_key",
+    "api-key",
+    "credential",
+    "credentials",
+    "authorization",
+    "private_key",
+];
 
 fn is_secret_name(name: &str) -> bool {
     let name = name.trim_start_matches('-').trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();

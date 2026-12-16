@@ -174,11 +174,8 @@ fn android_frameworks_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         .unwrap_or_default();
     // Read type descriptors from each DEX's type ID table (not the raw string pool) so string
     // literals that resemble class descriptors cannot fabricate framework signals.
-    let classes: Vec<String> = dexes
-        .iter()
-        .flat_map(|(_, d)| (0..d.header.type_ids).map(|i| d.type_desc(i)))
-        .filter(|s| s.starts_with('L') && s.ends_with(';'))
-        .collect();
+    let classes: Vec<String> =
+        dexes.iter().flat_map(|(_, d)| (0..d.header.type_ids).map(|i| d.type_desc(i))).filter(|s| s.starts_with('L') && s.ends_with(';')).collect();
     // Resource types with entries, from the resource table (file paths may be shortened).
     let mut lims = warn_lims(&warnings);
     let table_file = if pkg.module.is_some() { "resources.pb" } else { "resources.arsc" };
@@ -1729,7 +1726,10 @@ mod tests {
         // Base APK discovery enforces cumulative budget and distinguishes unreadable candidates.
         let bad_set = zip_stored(&[("splits/broken.apk", b"not-a-zip")]);
         let bad_z = craft_anything_formats::zip::parse(&bad_set, 100).unwrap();
-        assert!(matches!(super::base_of_set(&bad_set, &bad_z, &crate::CancelToken::default()).unwrap(), super::SetBase::Incomplete { unreadable: 1, total: 1 }));
+        assert!(matches!(
+            super::base_of_set(&bad_set, &bad_z, &crate::CancelToken::default()).unwrap(),
+            super::SetBase::Incomplete { unreadable: 1, total: 1 }
+        ));
         let two_apks = zip_stored(&[("splits/a.apk", &[0u8; 1024]), ("splits/b.apk", &[0u8; 1024])]);
         let two_z = craft_anything_formats::zip::parse(&two_apks, 100).unwrap();
         assert!(matches!(

@@ -485,8 +485,7 @@ impl Check for ScreenCheck {
             return Ok(unknown(format!("The screens were replayed, but saving them into checks/round-{round}/screens/ failed: {}", e.message)));
         }
         let changes: Vec<Value> = replay.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
-        let source_incomplete =
-            replay.get("source_complete").and_then(Value::as_bool) == Some(false) || super::android_study::walk_manifest_incomplete(&walk);
+        let source_incomplete = replay.get("source_complete").and_then(Value::as_bool) == Some(false) || super::android_study::walk_manifest_incomplete(&walk);
         let baseline_incomplete = super::android_study::study_outcome(&walk) == Some(false) || source_incomplete;
         Ok(screen_result(id, round, &changes, replay.get("complete").and_then(Value::as_bool) == Some(false), baseline_incomplete))
     }
@@ -807,7 +806,10 @@ mod tests {
         assert_eq!(eval_install_screen(&json!({"packages": ["com.me.rebuild"], "incomplete": true, "dropped": 5}), "com.me.rebuild"), InstallScreen::Up);
         // Absence on a partial or node-dropping dump is unknown, not closed.
         assert_eq!(eval_install_screen(&json!({"packages": [], "incomplete": true, "dropped": 0}), "com.me.rebuild"), InstallScreen::UnknownPartial);
-        assert_eq!(eval_install_screen(&json!({"packages": ["com.android.launcher"], "incomplete": false, "dropped": 3}), "com.me.rebuild"), InstallScreen::UnknownPartial);
+        assert_eq!(
+            eval_install_screen(&json!({"packages": ["com.android.launcher"], "incomplete": false, "dropped": 3}), "com.me.rebuild"),
+            InstallScreen::UnknownPartial
+        );
         // Absence on a complete dump with 0 dropped nodes reports NotUp.
         assert_eq!(
             eval_install_screen(&json!({"packages": ["com.android.launcher"], "incomplete": false, "dropped": 0}), "com.me.rebuild"),

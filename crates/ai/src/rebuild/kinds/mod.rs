@@ -286,7 +286,7 @@ impl CheckCx<'_> {
         drop(_guard);
         match result {
             Err(e) if e.code == craft_anything_evidence::ErrorCode::Cancelled && !self.worker.stop.is_cancelled() && Instant::now() >= until => {
-                Err(within_limit(Some(until), Instant::now()).unwrap_err())
+                Err(ToolError::new(craft_anything_evidence::ErrorCode::TimedOut, "The check ran past its time limit, so it was stopped."))
             }
             other => other,
         }

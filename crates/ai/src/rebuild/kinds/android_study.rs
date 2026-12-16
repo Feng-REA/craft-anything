@@ -265,7 +265,9 @@ fn promote_walk(walk: &Path, new: &Path, backup: &Path, intent: &Path, new_compl
         let _ = std::fs::remove_dir_all(new);
         return Err(BackupError::new(
             BackupErrorKind::PersonWalkPresent,
-            format!("A walk recorded by a person appeared in capture/{ORIGINAL_WALK}/ while the study was running, so it was kept and the study's walk wasn't put in its place."),
+            format!(
+                "A walk recorded by a person appeared in capture/{ORIGINAL_WALK}/ while the study was running, so it was kept and the study's walk wasn't put in its place."
+            ),
         ));
     }
     let had_old = walk.exists();
