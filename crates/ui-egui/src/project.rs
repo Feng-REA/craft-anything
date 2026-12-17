@@ -1902,6 +1902,30 @@ fn steps(app: &CraftApp, ui: &mut Ui, ws: &Workspace) -> bool {
             if let Some(usage) = u.tokens() {
                 widgets::stat_row(ui, "Tokens", &usage).on_hover_text(tip());
             }
+            // The plan's limits as the builder last reported them (#941), from memory like the rest.
+            let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let faint = |ui: &mut Ui, text: &str| {
+                ui.add(
+                    egui::Label::new(RichText::new(text).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap(),
+                )
+            };
+            match u.limits(now_s) {
+                Some(crate::usage::PlanLimits::Rows { rows, reported }) => {
+                    for row in &rows {
+                        let shown = widgets::stat_row(ui, &row.label, &row.value);
+                        if let Some(when) = &reported {
+                            shown.on_hover_text(when);
+                        }
+                    }
+                    if let Some(when) = &reported {
+                        faint(ui, when);
+                    }
+                }
+                Some(crate::usage::PlanLimits::NotReported(words)) => {
+                    faint(ui, &words);
+                }
+                None => {}
+            }
             // Said where it can be fixed: until then no run adds to the record.
             if u.unreadable {
                 ui.add(
@@ -2502,16 +2526,23 @@ fn claims_list(ui: &mut Ui, c: &CheckResult, t: &Tokens) {
     }
 }
 
+/// A check card's title: its own number among the build's checks (a round runs several checks,
+/// so the round alone gave two cards the same title, #2814), and how alike when compared.
+fn check_title(c: &CheckResult) -> String {
+    let n = c.shown_number().to_string();
+    match c.similarity {
+        Some(s) => trf("Check {n}: about {s}% like the original", &[("n", &n), ("s", &format!("{s:.0}"))]),
+        None => trf("Check {n}", &[("n", &n)]),
+    }
+}
+
 fn check_card(app: &mut CraftApp, ui: &mut Ui, ctx: &egui::Context, ws: &Workspace, c: &CheckResult) {
     let t = Tokens::get(ui.ctx());
     widgets::card(&t).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             icons::show(ui, "scan-search", theme::icon::LG, t.accent_ink);
-            let title = match c.similarity {
-                Some(s) => trf("Check {n}: about {s}% like the original", &[("n", &c.round.to_string()), ("s", &format!("{s:.0}"))]),
-                None => trf("Check {n}", &[("n", &c.round.to_string())]),
-            };
+            let title = check_title(c);
             ui.label(RichText::new(title).font(theme::semibold(theme::BODY)));
         });
         // The per-width measurements are for Advanced mode; a failed check's reason always shows.
@@ -4668,6 +4699,19 @@ mod tests {
         apply(&mut feed, &RunEvent::Finished { ok: false, message: "Paused.".into(), paused: true });
         assert!(matches!(feed.last(), Some(FeedItem::Paused)));
         assert_eq!(feed.iter().filter(|f| matches!(f, FeedItem::Error { .. })).count(), 1, "a pause adds no error");
+    }
+
+    /// #2814: two checks of one round, and a retry's round after them, each get their own title.
+    #[test]
+    fn check_cards_in_one_round_have_different_titles() {
+        let numbered = |check: &str, round, number| CheckResult { number, ..CheckResult::new(check, round, true, "n") };
+        let compared = CheckResult { similarity: Some(88.0), ..numbered(CheckResult::WEB_VISUAL, 1, 2) };
+        let cards = [numbered(CheckResult::BUILD, 1, 1), numbered("mechanics", 1, 2), numbered(CheckResult::BUILD, 2, 3)];
+        let titles: Vec<String> = cards.iter().map(check_title).collect();
+        assert_eq!(titles, ["Check 1", "Check 2", "Check 3"]);
+        assert_eq!(check_title(&compared), "Check 2: about 88% like the original");
+        // A result no manifest numbered keeps its round, as before.
+        assert_eq!(check_title(&CheckResult::new(CheckResult::BUILD, 4, true, "n")), "Check 4");
     }
 
     /// #966: a newly created project appears in app.projects immediately so the sidebar lists it.

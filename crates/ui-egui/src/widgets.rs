@@ -284,6 +284,21 @@ pub fn named(resp: Response, name: &str) -> Response {
     resp
 }
 
+/// Give the resize handle of the panel `panel` (the salt it was shown with, inside `parent`) the
+/// translated `name`; egui gives it none, so it was a nameless stop when tabbing (#2813). egui
+/// keeps the handle under the panel's id (the parent's scope id salted with the panel's) with
+/// `"__resize"`; only a handle that egui drew is named, never one made up here.
+pub fn name_resize_handle(parent: &Ui, panel: &str, name: &str) {
+    let ctx = parent.ctx();
+    let id = parent.scope_id().with_salt(egui::IdSalt::new(panel)).with("__resize");
+    if ctx.read_response(id).is_some() {
+        ctx.accesskit_node_builder(id, |b| {
+            b.set_role(egui::accesskit::Role::Splitter);
+            b.set_label(name);
+        });
+    }
+}
+
 /// A suggestion: a sentence in a hairline box that fills in a field when clicked. Wraps when
 /// it's wider than the space it has; fills the width in a justified layout (a tidy list).
 pub fn suggestion(ui: &mut Ui, text: &str) -> Response {
@@ -673,13 +688,14 @@ pub fn link_sized(ui: &mut Ui, label: &str, size: f32) -> Response {
 /// [`link`] with its text styled by the caller (an id in the mono font), and not translated.
 pub fn link_text(ui: &mut Ui, text: RichText) -> Response {
     let t = Tokens::get(ui.ctx());
-    let r = ui.add(egui::Label::new(text.color(t.accent_ink)).sense(Sense::click()));
-    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if r.hovered() {
-        let y = r.rect.bottom();
-        ui.painter().hline(r.rect.x_range(), y, Stroke::new(1.0, t.accent_ink));
-    }
-    r
+    // egui's link, so screen readers hear a link with its text as the name, not plain text
+    // (#2813); it underlines itself on hover and on keyboard focus. Not selectable: egui's text
+    // selection gives a selectable link the role of plain text again. Set on this `ui`, not in a
+    // scope, so the link still wraps with the line it closes.
+    let selectable = std::mem::replace(&mut ui.style_mut().interaction.selectable_labels, false);
+    let r = ui.add(egui::Link::new(text.color(t.accent_ink)));
+    ui.style_mut().interaction.selectable_labels = selectable;
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A [`link`] at the size of the caption it sits in.
