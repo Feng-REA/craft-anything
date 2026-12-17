@@ -100,7 +100,7 @@ pub const GHIDRA_STOPPED: &str = "ghidra-stopped";
 pub const GHIDRA_STOP_LOCK: &str = "ghidra-stop.lock";
 
 /// The current `craft.json` format version. Bumping it means appending a step to [`MANIFEST_STEPS`].
-pub const MANIFEST_VERSION: u32 = 11;
+pub const MANIFEST_VERSION: u32 = 12;
 
 /// The steps that bring an older `craft.json` forward; step `i` goes from version `i` to `i + 1`.
 const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
@@ -115,6 +115,7 @@ const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
     manifest_v8_to_v9,
     manifest_v9_to_v10,
     manifest_v10_to_v11,
+    manifest_v11_to_v12,
 ];
 const _: () = assert!(MANIFEST_STEPS.len() == MANIFEST_VERSION as usize, "one step per craft.json version");
 
@@ -205,6 +206,12 @@ fn manifest_v9_to_v10(doc: &mut Value) -> Result<(), String> {
 /// none by default: the whole method, as before. The number is new so an older build, which would
 /// drop the person's stage when it saves, opens such a project read-only instead.
 fn manifest_v10_to_v11(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
+}
+
+/// Version 12 distinguishes Deep repository snapshots from ordinary starter file lists.
+/// Ordinary projects keep their existing representation.
+fn manifest_v11_to_v12(doc: &mut Value) -> Result<(), String> {
     if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
 }
 
@@ -560,6 +567,27 @@ fn known_stage<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BuildSta
     Ok(v.and_then(|v| serde_json::from_value(v).ok()))
 }
 
+// A version bump alone still lets old clients read and duplicate newer workspaces.
+// A distinct wire type makes readers expecting Vec<String> refuse repository imports.
+#[derive(Deserialize, JsonSchema)]
+enum StartFiles {
+    #[serde(rename = "deep_repository")]
+    Repository,
+    #[serde(untagged)]
+    Names(Vec<String>),
+}
+
+fn read_start_files<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match StartFiles::deserialize(d)? {
+        StartFiles::Repository => vec![REPOSITORY_REFERENCE.into()],
+        StartFiles::Names(names) => names,
+    })
+}
+
+fn write_start_files<S: serde::Serializer>(files: &[String], serializer: S) -> Result<S::Ok, S::Error> {
+    if files == [REPOSITORY_REFERENCE] { serializer.serialize_str("deep_repository") } else { files.serialize(serializer) }
+}
+
 /// A workspace's manifest (`craft.json`): what the person asked for, the target, status and history.
 /// Its schema is published in `docs/schemas/craft.schema.json` (`cargo xtask schemas`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -647,6 +675,8 @@ pub struct Manifest {
     /// The names in the person's folder when the project started there (at most
     /// [`START_FILES_SHOWN`]), so the builder knows what to start from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(serialize_with = "write_start_files", deserialize_with = "read_start_files")]
+    #[schemars(with = "StartFiles")]
     pub start_files: Vec<String>,
     /// The AI the person chose to build this project (a backend's name); none: the default
     /// builder. The person's, like the budget.
@@ -1436,6 +1466,39 @@ impl Workspace {
     /// [`Workspace::create`], with `init` filling in what the project starts with before its first
     /// save, so a project on disk never lacks them (a second save could fail and leave it without).
     pub fn create_with(projects_dir: &Path, name: &str, request: &str, target: TargetRef, init: impl FnOnce(&mut Manifest)) -> Result<Workspace, ToolError> {
+        let mut ws = Self::reserve_new(projects_dir, name, request, target)?;
+        init(&mut ws.manifest);
+        ws.save()?;
+        Ok(ws)
+    }
+
+    /// Prepare a fresh workspace before publishing its manifest. A failed or interrupted
+    /// preparation cannot appear in the project list as a usable project.
+    pub fn create_repository(
+        projects_dir: &Path,
+        name: &str,
+        request: &str,
+        init: impl FnOnce(&mut Manifest),
+        snapshot: &[u8],
+    ) -> Result<Workspace, ToolError> {
+        let mut ws = Self::reserve_new(projects_dir, name, request, TargetRef::None)?;
+        init(&mut ws.manifest);
+        ws.manifest.start_files = vec![REPOSITORY_REFERENCE.into()];
+        ws.publish_repository(snapshot)
+    }
+
+    fn publish_repository(self, snapshot: &[u8]) -> Result<Workspace, ToolError> {
+        let path = self.root.join(REPOSITORY_REFERENCE);
+        if let Err(error) = craft_anything_platform::write_atomic_private(&path, snapshot) {
+            let _ = std::fs::remove_dir(self.reference_dir());
+            let _ = std::fs::remove_dir(&self.root);
+            return Err(error);
+        }
+        self.save()?;
+        Ok(self)
+    }
+
+    fn reserve_new(projects_dir: &Path, name: &str, request: &str, target: TargetRef) -> Result<Workspace, ToolError> {
         std::fs::create_dir_all(projects_dir).map_err(|e| ToolError::io(projects_dir.display(), e))?;
         let base = slug(name);
         let mut root = projects_dir.join(&base);
@@ -1448,11 +1511,7 @@ impl Workspace {
             root = projects_dir.join(format!("{base}-{n}"));
             n += 1;
         }
-        let mut manifest = Manifest::new(name, request, target);
-        init(&mut manifest);
-        let ws = Workspace { root, manifest };
-        ws.save()?;
-        Ok(ws)
+        Ok(Workspace { root, manifest: Manifest::new(name, request, target) })
     }
 
     /// Rename the project (its name, not its folder). The name is the person's: a run saving the
@@ -1472,7 +1531,10 @@ impl Workspace {
     pub fn duplicate(&self, name: &str) -> Result<Workspace, ToolError> {
         let parent = self.root.parent().ok_or_else(|| ToolError::invalid(format!("{} has no parent folder to copy it into.", self.root.display())))?;
         let m = &self.manifest;
-        let mut copy = Workspace::create(parent, name, &m.request, m.target.clone())?;
+        let mut copy = Workspace::reserve_new(parent, name, &m.request, m.target.clone())?;
+        if m.start_files == [REPOSITORY_REFERENCE] {
+            copy.manifest.start_files.clone_from(&m.start_files);
+        }
         let in_place = m.app_in_root;
         let app = self.app_dir();
         if app.is_dir() {
@@ -1484,8 +1546,8 @@ impl Workspace {
                 copy_tree(&from, &copy.root.join(dir), &rebuilt, 0)?;
             }
         }
-        if m.start_files == [REPOSITORY_REFERENCE] {
-            copy.manifest.start_files.clone_from(&m.start_files);
+        if m.start_files == [REPOSITORY_REFERENCE] && !copy.root.join(REPOSITORY_REFERENCE).is_file() {
+            return Err(ToolError::invalid("The repository snapshot is missing. Import the repository again."));
         }
         copy.manifest.stack.clone_from(&m.stack);
         copy.manifest.checks.clone_from(&m.checks);
@@ -3312,6 +3374,30 @@ mod tests {
         let got = ws.add_attachments(&[src.join("b.PNG"), src.join("notes.txt")]).unwrap();
         assert_eq!(got, vec![ws.attachments_dir().join("picture-1.png")]);
         assert_eq!(ws.references().len(), 2, "attachments aren't pictures of the original");
+    }
+
+    #[test]
+    fn repository_write_failure_never_publishes_the_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::reserve_new(tmp.path(), "Example", "Test", TargetRef::None).unwrap();
+        let blocker = ws.reference_dir();
+        std::fs::write(&blocker, b"keep").unwrap();
+        assert!(!ws.root.join(MANIFEST).exists());
+        assert!(ws.publish_repository(b"{}").is_err());
+        assert!(Workspace::list(tmp.path()).is_empty());
+        assert_eq!(std::fs::read(blocker).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn repository_older_readers_cannot_treat_the_snapshot_as_starter_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::create_repository(tmp.path(), "Example", "Test", |_| {}, b"{}").unwrap();
+        let raw: Value = serde_json::from_slice(&std::fs::read(ws.root.join(MANIFEST)).unwrap()).unwrap();
+        assert!(serde_json::from_value::<Vec<String>>(raw["start_files"].clone()).is_err());
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.start_files, [REPOSITORY_REFERENCE]);
+        std::fs::remove_file(ws.root.join(REPOSITORY_REFERENCE)).unwrap();
+        assert!(ws.duplicate("Copy").is_err());
+        assert_eq!(Workspace::list(tmp.path()).len(), 1);
     }
 
     #[test]

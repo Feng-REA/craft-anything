@@ -99,6 +99,17 @@ pub struct MakeDraft {
     pub game: bool,
 }
 
+impl MakeDraft {
+    /// A recheck of even the same commit is a new review, not the one that authorized Start.
+    pub(crate) fn same_review(&self, current: &Self) -> bool {
+        match (&self.repository, &current.repository) {
+            (None, None) => true,
+            (Some(old), Some(new)) => matches!((&old.snapshot, &new.snapshot), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a,b)) && self == current,
+            _ => false,
+        }
+    }
+}
+
 impl Default for MakeDraft {
     fn default() -> Self {
         MakeDraft {

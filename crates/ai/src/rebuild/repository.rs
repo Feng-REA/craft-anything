@@ -1,5 +1,5 @@
 //! Read a pinned, public repository as inert reference text. Never unpack paths or run Git hooks.
-use craft_anything_engine::workspace::{TargetRef, Workspace};
+use craft_anything_engine::workspace::Workspace;
 use craft_anything_evidence::ToolError;
 use craft_anything_formats::zip;
 use serde_json::{Value, json};
@@ -163,31 +163,22 @@ fn collect(repo: String, commit: &str, license: String, bytes: &[u8]) -> Result<
 
 impl Snapshot {
     pub fn create(&self, parent: &Path, request: &str, fields: super::project::NewProjectFields<'_>) -> Result<Workspace, ToolError> {
-        let ws = Workspace::create_with(parent, &self.repo, request, TargetRef::None, |m| {
-            fields.fill(m);
-            m.start_files = vec![FILE.into()];
-        })?;
-        self.write_reference(ws)
-    }
-
-    fn write_reference(&self, ws: Workspace) -> Result<Workspace, ToolError> {
-        if let Err(error) = craft_anything_platform::write_atomic_private(&ws.root.join(FILE), &self.data) {
-            // Unpublish the new workspace. Leave unrelated files alone if another writer arrived.
-            use craft_anything_engine::workspace::{MANIFEST, MANIFEST_LOCK};
-            std::fs::remove_file(ws.root.join(MANIFEST)).map_err(|e| ToolError::io(ws.root.display(), e))?;
-            let _ = std::fs::remove_file(ws.root.join(MANIFEST_LOCK));
-            let _ = std::fs::remove_dir(ws.root.join("inbox"));
-            let _ = std::fs::remove_dir(ws.reference_dir());
-            let _ = std::fs::remove_dir(&ws.root);
-            return Err(error);
-        }
-        Ok(ws)
+        Workspace::create_repository(parent, &self.repo, request, |m| fields.fill(m), &self.data)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repository_migration_preserves_ordinary_starter_files() {
+        let doc = br#"{"version":11,"name":"x","request":"x","target":{"kind":"none"},"created_ms":1,"updated_ms":1,"start_files":["src","README.md"]}"#;
+        let manifest = craft_anything_engine::workspace::read_manifest(doc).unwrap();
+        assert_eq!(manifest.version, craft_anything_engine::workspace::MANIFEST_VERSION);
+        assert_eq!(manifest.start_files, ["src", "README.md"]);
+        assert_eq!(json!(manifest)["start_files"], json!(["src", "README.md"]));
+    }
+
     #[test]
     fn repository_addresses_are_public_roots_only() {
         assert_eq!(name("https://github.com/owner/project.git/").as_deref(), Some("owner/project"));
@@ -211,20 +202,6 @@ mod tests {
         let bytes = craft_anything_testkit::electron::zip_stored(&files);
         let snapshot = collect("o/r".into(), "abc", "MIT".into(), &bytes).unwrap();
         assert_eq!((snapshot.count, snapshot.skipped), (1, names.len()));
-    }
-
-    #[test]
-    fn repository_write_failure_unpublishes_only_the_new_workspace() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = Workspace::create(tmp.path(), "Example", "Test", TargetRef::None).unwrap();
-        let root = ws.root.clone();
-        let blocker = ws.reference_dir();
-        std::fs::write(&blocker, b"keep").unwrap();
-        let bytes = craft_anything_testkit::electron::zip_stored(&[("repo/a.txt", b"example")]);
-        let snapshot = collect("o/r".into(), "abc", "MIT".into(), &bytes).unwrap();
-        assert!(snapshot.write_reference(ws).is_err());
-        assert!(!root.join(craft_anything_engine::workspace::MANIFEST).exists());
-        assert_eq!(std::fs::read(blocker).unwrap(), b"keep");
     }
 
     #[test]

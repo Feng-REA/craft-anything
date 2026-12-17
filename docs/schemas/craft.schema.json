@@ -181,10 +181,7 @@
     },
     "start_files": {
       "description": "The names in the person's folder when the project started there (at most\n[`START_FILES_SHOWN`]), so the builder knows what to start from.",
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
+      "$ref": "#/$defs/StartFiles"
     },
     "status": {
       "$ref": "#/$defs/Status",
@@ -444,6 +441,22 @@
           "description": "Answered at once with \"decide yourself and say what you chose\".",
           "type": "string",
           "const": "decide"
+        }
+      ]
+    },
+    "StartFiles": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "deep_repository"
+          ]
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       ]
     },

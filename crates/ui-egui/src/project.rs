@@ -114,6 +114,9 @@ impl CraftApp {
     /// Start a new project from `draft` (Make's, or one that waited for Ghidra).
     pub(crate) fn start_draft(&mut self, draft: MakeDraft) {
         let request = draft.request.trim().to_string();
+        if !draft.same_review(&self.state.make) {
+            return self.toast(tr("The repository review changed. Start again."), true);
+        }
         if draft.repository.as_ref().is_some_and(|r| !r.ready(self.settings.deep_mode) || draft.folder.is_some()) {
             return self.toast(tr("Review the repository and confirm permission first."), true);
         }
@@ -191,12 +194,13 @@ impl CraftApp {
             let ws = created.map_err(|e| e.for_people())?;
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);
             let feed = if attached { feed::for_display_with(&ws, delivery_notice) } else { Vec::new() };
-            Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached, feed })
+            Ok(Done::Created { ws: Box::new(ws), draft: Box::new(draft), backend, pictures, attached, feed })
         }));
     }
 
     /// A project from [`Self::start_make`] was made: its build starts.
-    pub(crate) fn created(&mut self, ws: Workspace, request: String, backend: String, pictures: Option<String>, attached: bool, saved_feed: Vec<FeedItem>) {
+    pub(crate) fn created(&mut self, ws: Workspace, draft: &MakeDraft, backend: String, pictures: Option<String>, attached: bool, saved_feed: Vec<FeedItem>) {
+        let request = draft.request.trim().to_owned();
         self.conversation_jobs.reading = None;
         if let Some(e) = pictures {
             self.toast(format!("{} {}", tr("Couldn't add the pictures:"), e), true);
@@ -233,7 +237,10 @@ impl CraftApp {
         }
         self.start_run(ws, Some(backend), message.clone(), message, Vec::new());
         // Keep an edited draft; clear it only once this request is running or queued.
-        if self.state.make.request.trim() == request && (self.runs.is_running(&root) || self.runs.position(&root).is_some()) {
+        if draft.same_review(&self.state.make)
+            && self.state.make.request.trim() == request
+            && (self.runs.is_running(&root) || self.runs.position(&root).is_some())
+        {
             self.state.make = MakeDraft::default();
         }
     }
@@ -3337,7 +3344,7 @@ mod tests {
                 }
                 starter(hub, ws, opts)
             }));
-            app.created(ws.clone(), "Add search".into(), "Agent".into(), None, true, feed::for_display(&ws));
+            app.created(ws.clone(), &MakeDraft { request: "Add search".into(), ..Default::default() }, "Agent".into(), None, true, feed::for_display(&ws));
             let old_job = app.conversation_jobs.reading.as_ref().unwrap().job.unwrap();
             let old_read = wait_for_job(&mut app, old_job);
             // Exercise the locale-refresh route without changing the process-wide catalog
@@ -3488,7 +3495,7 @@ mod tests {
                 let other = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
                 app.runs.start(&app.hub, other, RunOptions::default()).unwrap();
             }
-            app.created(ws.clone(), "Add search".into(), "Agent".into(), None, true, stale);
+            app.created(ws.clone(), &MakeDraft { request: "Add search".into(), ..Default::default() }, "Agent".into(), None, true, stale);
             settle_conversation(&mut app);
             assert!(
                 app.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: Some(answer), .. }
@@ -4563,6 +4570,16 @@ mod tests {
     }
 
     #[test]
+    fn repository_a_new_review_survives_an_older_start_with_the_same_request() {
+        let mut old = MakeDraft { request: "Build this".into(), ..Default::default() };
+        let mut current = old.clone();
+        current.repository = Some(crate::state::RepositoryDraft { url: "https://github.com/a/new".into(), ..Default::default() });
+        assert!(!old.same_review(&current));
+        old.repository = Some(crate::state::RepositoryDraft { url: "https://github.com/a/old".into(), accepted: true, ..Default::default() });
+        assert!(!old.same_review(&current));
+    }
+
+    #[test]
     fn repository_leaving_deep_revokes_deferred_starts_even_after_navigation() {
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.settings.deep_mode = true;
@@ -4716,7 +4733,7 @@ mod tests {
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         assert!(app.projects.is_empty());
-        app.created(ws.clone(), "A notes app".into(), "test-backend".into(), None, false, Vec::new());
+        app.created(ws.clone(), &MakeDraft { request: "A notes app".into(), ..Default::default() }, "test-backend".into(), None, false, Vec::new());
         assert!(!app.projects.is_empty(), "project is added to app.projects immediately");
         assert_eq!(app.projects[0].root, ws.root);
     }
@@ -4767,7 +4784,7 @@ mod tests {
         cfg.upsert(BackendEntry { config: local, options: Default::default() });
         app.hub.save_config(&cfg).unwrap();
         // "Off" isn't a backend: the attached project must use the builder it saved instead.
-        app.created(ws.clone(), "add a jump".into(), "Off".into(), None, true, feed::for_display(&ws));
+        app.created(ws.clone(), &MakeDraft { request: "add a jump".into(), ..Default::default() }, "Off".into(), None, true, feed::for_display(&ws));
         assert!(app.state.feed.iter().any(|i| matches!(i, FeedItem::User(u) if u.text() == "earlier message")), "the saved feed is kept: {:?}", app.state.feed);
         assert!(app.state.feed.iter().any(|i| matches!(i, FeedItem::User(u) if u.text() == "add a jump")), "the new request is appended: {:?}", app.state.feed);
         let saved_feed = craft_anything_ai::rebuild::feed::load(&ws);
