@@ -23,7 +23,7 @@ use craft_anything_engine::inbox::{Answer, Inbox, InboxDir, Request};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::questions::AskedQuestion;
 use craft_anything_engine::workspace::progress::{AppFingerprintCache, BuildProgress};
-use craft_anything_engine::workspace::{CheckResult, ProjectUsage, Status, TargetRef, Workspace};
+use craft_anything_engine::workspace::{CheckResult, LimitWindow, PlanUsage, ProjectUsage, Status, TargetRef, Workspace};
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Engine, ToolOutput};
 use craft_anything_engines::game;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -396,7 +396,7 @@ impl RebuildRun {
                 // continuation and no study kept in this mode) starts a new one.
                 let continuing = opts.continuing || (opts.message.is_none() && kept_without_api.in_mode);
                 if !continuing && !ws.capture_dir().exists() {
-                    let _ = std::fs::remove_file(ws.transcript_path());
+                    crate::fsio::present(std::fs::remove_file(ws.transcript_path()), "Removing the transcript file");
                 }
                 Some(hub.start_builder(&entry, opts.beginner, Some(ws.transcript_path()), run_deep, Some(notes::notes_dir(&ws.inbox_dir())), gate.clone())?)
             }
@@ -406,7 +406,7 @@ impl RebuildRun {
         let fresh = opts.message.is_none() || !capture_in_mode(&ws, run_deep);
         let extractor = match extractor_entry {
             Some(e) if fresh && e.config.kind != BackendKind::AgentCli && !clean_room => {
-                let _ = std::fs::remove_file(ws.root.join(EXTRACT_TRANSCRIPT));
+                crate::fsio::present(std::fs::remove_file(ws.root.join(EXTRACT_TRANSCRIPT)), "Removing the extract transcript file");
                 // Held against the same limit, by the builder's gate or one of its own.
                 let held = gate.clone().or_else(|| spending::key_billed(&e.config).then(|| ledger::SpendGate::new(&ws.root)));
                 Some((e.config.name.clone(), hub.start_extractor(&e, opts.beginner, Some(ws.root.join(EXTRACT_TRANSCRIPT)), held.clone())?, held))
@@ -470,7 +470,7 @@ impl RebuildRun {
                     ctx.run(&mut ws, entry, api, extractor, kept_without_api, &opts)
                 }));
                 let (ok, message, paused) = run_outcome(result, &mut ws);
-                ctx.record_usage(None);
+                ctx.record_usage(None, &[]);
                 // The CLI can exit as soon as it sees completion: release the helper while its
                 // supervisor threads are still available to stop it.
                 drop(awake);
@@ -831,7 +831,9 @@ impl Worker {
     /// [`UsageClock::pending_turns`]. A later save that works adds every failed turn once; their
     /// tokens were lost, so the counts are marked incomplete. A reported `$0.00` stays distinct
     /// from a turn that reported no price.
-    fn record_usage(&mut self, turn: Option<&AgentEvent>) {
+    ///
+    /// `limits` are the plan's limit windows the turn's agent reported during it (#941).
+    fn record_usage(&mut self, turn: Option<&AgentEvent>, limits: &[LimitWindow]) {
         let Some(clock) = self.usage.as_mut() else { return };
         let pending = clock.pending();
         let is_turn = matches!(turn, Some(AgentEvent::TurnDone { .. }));
@@ -858,8 +860,9 @@ impl Worker {
                     }
                     u.tokens_incomplete = true;
                 }
-                if let Some(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) = turn {
+                if let Some(AgentEvent::TurnDone { backend, input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate }) = turn {
                     u.add_run_turn(*input_tokens, *output_tokens, *tokens_unknown, *cost_usd, *cost_is_estimate, first_turn);
+                    u.plan = Some(PlanUsage::record(u.plan.take(), backend, limits, crate::cli_agents::unix_now()));
                 } else if clear_unstarted {
                     // A reset that failed before the run must not leave an old line under this run
                     // when it ends without a builder turn.
@@ -996,8 +999,14 @@ impl Worker {
         for n in &notes {
             self.emit(RunEvent::Note { shown: n.shown.clone(), pictures: n.pictures.clone() });
         }
-        // A cancelled step can't be reported, but the notes go in either way.
-        let _ = self.step(ws, Step::Build, Status::Building, "Reading what you added…");
+        // A cancelled step or a status that can't be saved isn't reported, but the notes go in
+        // either way.
+        match self.step(ws, Step::Build, Status::Building, "Reading what you added…") {
+            Ok(()) => {}
+            Err(e) if e.code == ErrorCode::Cancelled => log::debug!("the run was cancelled before it reported reading the notes"),
+            // Only the error's code: its message can name the project's folder.
+            Err(e) => log::warn!("Saving the build status before reading the notes failed: {:?}", e.code),
+        }
         let attached: Vec<AskedQuestion> = notes.iter().flat_map(|n| n.questions.iter().cloned()).collect();
         // A note taken before the person asked something carries no answer for it; put the
         // remaining ones before the notes so the builder has both in this turn.
@@ -1251,8 +1260,9 @@ impl Worker {
             Some(m) if !first && has_history => follow_up(m, kind, api_loop) + &now(),
             // Carrying on after a stop: the same, told to finish what it was doing.
             None if carrying_on && !first && has_history => continue_prompt(kind, api_loop) + &now(),
+            // A later run with no session to carry on gets only the stage the project records (#2186).
             _ => {
-                let b = brief(kind, &cx, opts.message.as_deref());
+                let b = run_brief(kind, &cx, first, opts.message.as_deref());
                 if api_loop { format!("{API_BUILDER}{}\n\n{b}", if sees_pictures { "" } else { BLIND_BUILDER }) } else { b }
             }
         };
@@ -1388,7 +1398,12 @@ impl Worker {
             // A pause the last check didn't notice, or took for a failure: the round doesn't count,
             // and the build still awaits its check (#2430).
             self.stop.check()?;
-            ws.manifest.checks.extend(checks.iter().cloned());
+            // Each result is numbered by its place among the build's checks, carrying on from the
+            // checks earlier runs recorded, so every card in the feed has its own title (#2814).
+            let first = ws.manifest.checks.len();
+            ws.manifest.checks.extend(checks);
+            ws.manifest.number_checks();
+            let checks: Vec<CheckResult> = ws.manifest.checks.get(first..).unwrap_or_default().to_vec();
             ws.manifest.awaiting_check = false;
             // A round in which every check works (built and served) ends the streak; any other
             // round adds to it, across runs, until the limit stops the build.
@@ -2085,6 +2100,8 @@ impl Worker {
         }
         let mut reply = String::new();
         let mut failed = None;
+        // The plan's limit windows the agent reports during this turn, saved with it (#941).
+        let mut limits: Vec<LimitWindow> = Vec::new();
         // What the finished turn billed a key, as the limit counts it.
         let mut turn_billed = 0.0;
         let mut said = HashMap::new();
@@ -2140,6 +2157,7 @@ impl Worker {
                         ws.manifest.decompiled = true
                     }
                     AgentEvent::Error { message, remediation, .. } => failed = Some((message.clone(), remediation.clone())),
+                    AgentEvent::PlanUsage { windows } => limits.extend(windows.iter().cloned()),
                     _ => {}
                 }
                 let done = matches!(e, AgentEvent::TurnDone { .. });
@@ -2148,7 +2166,7 @@ impl Worker {
                     let counted = self.spend.as_billed(&e);
                     // The cap held for a coding agent's turn becomes what the turn reports.
                     self.spend.turn_reported(&counted);
-                    self.record_usage(Some(&counted));
+                    self.record_usage(Some(&counted), &limits);
                     // A request the limit held back was never sent: its turn's empty report isn't
                     // spending whose cost is unknown.
                     let withheld = self.gate.as_ref().is_some_and(|g| g.has_refused())
@@ -2222,7 +2240,7 @@ impl Worker {
                 return Err(error);
             }
             if self.usage.as_ref().is_some_and(|c| c.since.elapsed() >= USAGE_FLUSH) {
-                self.record_usage(None);
+                self.record_usage(None, &[]);
             }
             std::thread::sleep(Duration::from_millis(120));
         }
@@ -2439,7 +2457,7 @@ fn app_is_empty(ws: &Workspace) -> bool {
 
 /// Whether a folder holds nothing: no files or folders, or no folder at all.
 fn folder_is_empty(dir: &Path) -> bool {
-    std::fs::read_dir(dir).map(|mut entries| entries.next().is_none()).unwrap_or(true)
+    crate::fsio::present(std::fs::read_dir(dir), "Listing a project folder").is_none_or(|mut entries| entries.next().is_none())
 }
 
 /// Said when app/ is empty, so a builder that claims it built the project can't hide that nothing
@@ -2463,10 +2481,10 @@ const HANDOFF_CHARS: usize = 16_000;
 /// The builder's session as the project kept it, if it did.
 fn kept_session_bytes(ws: &Workspace) -> Option<Vec<u8>> {
     let path = ws.agent_session_path();
-    if std::fs::metadata(&path).ok()?.len() > MAX_KEPT_SESSION {
+    if crate::fsio::present(std::fs::metadata(&path), "Reading the size of the kept session")?.len() > MAX_KEPT_SESSION {
         return None;
     }
-    std::fs::read(path).ok()
+    crate::fsio::present(std::fs::read(&path), "Reading the kept session")
 }
 
 /// The kept session as text, for a handoff (a broken byte doesn't lose the rest).
@@ -2508,7 +2526,13 @@ pub fn builder_replacement(cfg: &crate::AiConfig, ws: &Workspace, explicit: Opti
     if project_builder(cfg, ws).is_some() {
         return None;
     }
-    let used = builder_backend(cfg, None).ok()?.config.name;
+    let used = match builder_backend(cfg, None) {
+        Ok(entry) => entry.config.name,
+        Err(e) => {
+            log::debug!("no AI is able to build instead of the saved one: {:?}", e.code);
+            return None;
+        }
+    };
     (used != saved).then(|| BuilderReplacement { saved: saved.to_string(), used })
 }
 
