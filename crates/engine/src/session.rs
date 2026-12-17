@@ -181,6 +181,8 @@ impl Session {
             self.drop_site_browser_if_chromium_changed(&app.settings);
             self.settings.clone_from(&app.settings);
             self.settings_rev = self.settings_rev.wrapping_add(1);
+        } else {
+            self.settings.saved.clone_from(&app.settings.saved);
         }
         self.settings_stamp = app.settings_stamp;
         self.followed_app_settings_rev = Some(app.settings_rev);
@@ -240,8 +242,9 @@ impl Session {
 
     /// Clear the cached `config.toml` stamp and bump `settings_rev` after this process saved
     /// `self.settings` to disk. Leaving the stamp unknown avoids recording another writer's stamp
-    /// if a concurrent write lands right after the save; the next check reads the file once and
-    /// applies whatever is on disk.
+    /// if a concurrent write lands right after the save, and ensures fields merged from disk by
+    /// [`Settings::save_to`] are picked up; the next check reads the file once and applies
+    /// whatever is on disk.
     pub fn refresh_settings_stamp(&mut self) {
         self.settings_stamp = None;
         self.settings_rev = self.settings_rev.wrapping_add(1);
@@ -273,6 +276,8 @@ impl Session {
             self.drop_site_browser_if_chromium_changed(&next);
             self.settings = next;
             self.settings_rev = self.settings_rev.wrapping_add(1);
+        } else {
+            self.settings.saved = next.saved;
         }
         self.settings_stamp = stamp;
     }
@@ -456,7 +461,18 @@ impl Session {
 
     pub fn add_target(&mut self, target: Target) -> TargetId {
         let id = target.id.clone();
-        let annotations = self.project.as_ref().and_then(|p| p.load_annotations(&target.sha256).ok()).unwrap_or_default();
+        let annotations = self
+            .project
+            .as_ref()
+            .and_then(|p| match p.load_annotations(&target.sha256) {
+                Ok(annotations) => Some(annotations),
+                Err(error) if error.code == ErrorCode::NotFound => None,
+                Err(error) => {
+                    log::warn!("couldn't load the saved annotations for {}: {}", target.path.display(), error.message);
+                    None
+                }
+            })
+            .unwrap_or_default();
         self.targets.insert(id.clone(), OpenTarget { target, annotations, cursor: Cursor::default(), ext: Extensions::default() });
         self.active = Some(id.clone());
         id
@@ -1139,5 +1155,51 @@ mod tests {
         assert_eq!(session.settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/fixed-chromium")));
         assert_eq!(session.settings_rev(), rev_before + 1);
         assert!(!session.reload_settings_if_changed());
+    }
+
+    /// When another process changes key A on disk and this session saves key B via
+    /// `Settings::save_to` (which merges B onto disk's A without mutating this session's A),
+    /// `refresh_settings_stamp` leaves the stamp unknown so the next reload check picks up A
+    /// while keeping B and runtime-only flags.
+    #[test]
+    fn merged_settings_save_of_other_key_exposes_external_change_on_next_reload() {
+        let dir = crate::testing::temp_dir();
+        let mut session = Session::isolated(&dir);
+        let path = session.settings_path();
+        session.settings.engines.only_configured = true;
+        session.settings.language = "en".into();
+        session.settings.theme = "system".into();
+        session.settings.save_to(&path).unwrap();
+        session.refresh_settings_stamp();
+        assert!(session.reload_settings_if_changed());
+        assert!(!session.reload_settings_if_changed(), "stamp is cached");
+
+        // Another process changes key A (`language`) on disk.
+        let mut external = Settings::load_from(&path);
+        external.language = "fr".into();
+        external.save_to(&path).unwrap();
+
+        // Without reloading first, this session changes key B (`theme`) and saves; `save_to`
+        // merges B onto disk's A and `refresh_settings_stamp` leaves the stamp unknown.
+        session.settings.theme = "studio".into();
+        session.settings.save_to(&path).unwrap();
+        session.refresh_settings_stamp();
+        assert!(session.settings_stamp().is_none());
+
+        // Even a second local save (key C) before reloading still preserves A on disk.
+        session.settings.auto_mode = false;
+        session.settings.save_to(&path).unwrap();
+        session.refresh_settings_stamp();
+
+        let on_disk = Settings::load_from(&path);
+        assert_eq!((on_disk.language.as_str(), on_disk.theme.as_str(), on_disk.auto_mode), ("fr", "studio", false));
+
+        // The next reload check reads the merged file and adopts key A into the session.
+        assert!(session.reload_settings_if_changed());
+        assert_eq!(session.settings.language, "fr");
+        assert_eq!(session.settings.theme, "studio");
+        assert!(!session.settings.auto_mode);
+        assert!(session.settings.engines.only_configured, "runtime-only flag survives reload");
+        assert!(!session.reload_settings_if_changed(), "stamp is cached after reload");
     }
 }
