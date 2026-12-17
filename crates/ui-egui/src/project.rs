@@ -4562,6 +4562,20 @@ mod tests {
         assert!(app.creating.is_some(), "it starts the retained draft");
     }
 
+    #[test]
+    fn repository_leaving_deep_revokes_deferred_starts_even_after_navigation() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.settings.deep_mode = true;
+        let mut draft = app.state.make.clone();
+        draft.repository = Some(crate::state::RepositoryDraft { accepted: true, ..Default::default() });
+        app.start_after_roles = Some(draft.clone());
+        app.start_after_pictures = Some(draft);
+        app.set_deep(false);
+        app.set_deep(true);
+        assert!(app.start_after_roles.is_none());
+        assert!(app.start_after_pictures.is_none());
+    }
+
     /// Editing Make while Start waits cancels that Start; the new draft is not started.
     #[test]
     fn changing_the_make_draft_cancels_the_deferred_start() {

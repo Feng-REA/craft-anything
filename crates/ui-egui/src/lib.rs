@@ -1164,10 +1164,18 @@ impl CraftApp {
     pub fn set_deep(&mut self, on: bool) {
         if self.settings.deep_mode != on {
             self.settings.deep_mode = on;
-            if !on && let Some(repo) = &mut self.state.make.repository {
-                repo.accepted = false;
-                repo.snapshot = None;
-                repo.job = None;
+            if !on {
+                if let Some(repo) = &mut self.state.make.repository {
+                    repo.accepted = false;
+                    repo.snapshot = None;
+                    repo.job = None;
+                }
+                // A deferred Start owns its own copy of the permission and snapshot.
+                for pending in [&mut self.start_after_roles, &mut self.start_after_pictures] {
+                    if pending.as_ref().is_some_and(|draft| draft.repository.is_some()) {
+                        *pending = None;
+                    }
+                }
             }
             self.settings_changed();
             self.log(false, if on { "Deep mode on" } else { "Clean room on" });

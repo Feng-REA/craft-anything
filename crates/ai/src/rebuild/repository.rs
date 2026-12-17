@@ -142,13 +142,13 @@ fn collect(repo: String, commit: &str, license: String, bytes: &[u8]) -> Result<
             continue;
         }
         let data = zip::read_entry(bytes, entry, 256 * 1024).map_err(|e| e.to_string())?;
-        total += data.len() + path.len();
-        if total > 4 * MIB {
-            return Err("Over 4 MiB of reference text. Choose a smaller project.".into());
-        }
         let Ok(text) = std::str::from_utf8(&data) else { continue };
         if text.contains('\0') {
             continue;
+        }
+        total += data.len() + path.len();
+        if total > 4 * MIB {
+            return Err("Over 4 MiB of reference text. Choose a smaller project.".into());
         }
         files.push(json!({"path":path, "text":text}));
         skipped -= 1;
@@ -167,8 +167,20 @@ impl Snapshot {
             fields.fill(m);
             m.start_files = vec![FILE.into()];
         })?;
-        let path = ws.root.join(FILE);
-        craft_anything_platform::write_atomic_private(&path, &self.data)?;
+        self.write_reference(ws)
+    }
+
+    fn write_reference(&self, ws: Workspace) -> Result<Workspace, ToolError> {
+        if let Err(error) = craft_anything_platform::write_atomic_private(&ws.root.join(FILE), &self.data) {
+            // Unpublish the new workspace. Leave unrelated files alone if another writer arrived.
+            use craft_anything_engine::workspace::{MANIFEST, MANIFEST_LOCK};
+            std::fs::remove_file(ws.root.join(MANIFEST)).map_err(|e| ToolError::io(ws.root.display(), e))?;
+            let _ = std::fs::remove_file(ws.root.join(MANIFEST_LOCK));
+            let _ = std::fs::remove_dir(ws.root.join("inbox"));
+            let _ = std::fs::remove_dir(ws.reference_dir());
+            let _ = std::fs::remove_dir(&ws.root);
+            return Err(error);
+        }
         Ok(ws)
     }
 }
@@ -188,6 +200,31 @@ mod tests {
         ] {
             assert!(name(bad).is_none());
         }
+    }
+
+    #[test]
+    fn repository_skipped_binary_data_does_not_spend_the_text_budget() {
+        let binary = vec![0; 256 * 1024];
+        let names: Vec<_> = (0..17).map(|i| format!("repo/{i}.txt")).collect();
+        let mut files: Vec<_> = names.iter().map(|name| (name.as_str(), binary.as_slice())).collect();
+        files.push(("repo/main.rs", b"fn main() {}"));
+        let bytes = craft_anything_testkit::electron::zip_stored(&files);
+        let snapshot = collect("o/r".into(), "abc", "MIT".into(), &bytes).unwrap();
+        assert_eq!((snapshot.count, snapshot.skipped), (1, names.len()));
+    }
+
+    #[test]
+    fn repository_write_failure_unpublishes_only_the_new_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(tmp.path(), "Example", "Test", TargetRef::None).unwrap();
+        let root = ws.root.clone();
+        let blocker = ws.reference_dir();
+        std::fs::write(&blocker, b"keep").unwrap();
+        let bytes = craft_anything_testkit::electron::zip_stored(&[("repo/a.txt", b"example")]);
+        let snapshot = collect("o/r".into(), "abc", "MIT".into(), &bytes).unwrap();
+        assert!(snapshot.write_reference(ws).is_err());
+        assert!(!root.join(craft_anything_engine::workspace::MANIFEST).exists());
+        assert_eq!(std::fs::read(blocker).unwrap(), b"keep");
     }
 
     #[test]
