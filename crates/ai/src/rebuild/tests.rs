@@ -6234,11 +6234,12 @@ fn filesystem_diagnostics_leave_out_the_path_and_the_raw_error() {
     log::set_max_level(log::LevelFilter::Trace);
     let d = tempfile::tempdir().unwrap();
     let private = d.path().join("private-client-folder");
-    std::fs::write(&private, b"a file, not a folder").unwrap();
-    let inside = private.join("notes.md");
+    std::fs::create_dir(&private).unwrap();
+    // Reading a folder as a file fails everywhere, but not with "not found" (Linux: is a directory, Windows: access denied).
+    let inside = &private;
 
     LOG.0.lock().unwrap().clear();
-    let got = crate::fsio::present(std::fs::read(&inside), "Reading a note file");
+    let got = crate::fsio::present(std::fs::read(inside), "Reading a note file");
     assert!(got.is_none());
     let logged = LOG.0.lock().unwrap().join("\n");
     assert!(logged.contains("Reading a note file failed"), "the failure is logged: {logged}");
