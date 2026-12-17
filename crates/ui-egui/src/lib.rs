@@ -164,6 +164,7 @@ pub struct BackendSnapshot {
 
 /// What a worker hands back to the UI thread.
 pub enum Done {
+    Repository(std::sync::Arc<craft_anything_ai::rebuild::repository::Snapshot>),
     Tool {
         tool: String,
         params: Value,
@@ -1163,10 +1164,15 @@ impl CraftApp {
     pub fn set_deep(&mut self, on: bool) {
         if self.settings.deep_mode != on {
             self.settings.deep_mode = on;
+            if !on && let Some(repo) = &mut self.state.make.repository {
+                repo.accepted = false;
+                repo.snapshot = None;
+                repo.job = None;
+            }
             self.settings_changed();
             self.log(false, if on { "Deep mode on" } else { "Clean room on" });
             // Deep mode wants Ghidra: offer to get it now rather than quietly going without.
-            if on && self.ghidra_missing() && self.ghidra.job.is_none() {
+            if on && self.state.make.repository.is_none() && self.ghidra_missing() && self.ghidra.job.is_none() {
                 self.state.modal = Some(state::Modal::Ghidra);
             }
         }
@@ -2138,6 +2144,11 @@ impl CraftApp {
             self.roles_floor = self.jobs.next_id();
         }
         self.chat_jobs.retain(|id| *id != job);
+        let current_repository = self.state.make.repository.as_mut().filter(|r| r.job == Some(job));
+        let repository_job = current_repository.is_some();
+        if let Some(repo) = current_repository {
+            repo.job = None;
+        }
         let done = match done.result {
             Ok(d) => d,
             Err(e) => {
@@ -2226,6 +2237,14 @@ impl CraftApp {
                         // is old. Read again from the workspace as it is now.
                         self.refresh_projects();
                     }
+                }
+            }
+            Done::Repository(snapshot) => {
+                if repository_job
+                    && self.settings.deep_mode
+                    && let Some(repo) = &mut self.state.make.repository
+                {
+                    repo.snapshot = Some(snapshot);
                 }
             }
             Done::Facts(f) => self.facts_read(job, Some(f)),

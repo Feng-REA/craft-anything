@@ -1,0 +1,17 @@
+# Rebuilding from a public repository
+
+Open **Make my own version → Repository**. Choose **Deep** only when you trust the source and have permission to share it. This setting applies to the whole app. Switch back to **Clean room** after using it if that is your usual mode.
+
+Paste a public project root URL such as `https://github.com/sindresorhus/decamelize`. Select **Build with**, then **Check repository**. This downloads the default branch at a specific commit. Check the reported license and file coverage. The license is repository metadata, which may omit file-specific terms. Confirm permission, describe the changes you want, and choose **Start**. A new workspace holds the reference in `reference/repository.json` and the result in `app/`. Changing the URL or leaving Deep mode discards the review.
+
+The same import is available to a person running the CLI. This command immediately shares the filtered reference with the configured builder.
+
+```sh
+craft-anything-cli rebuild --deep --repository --build-with Python \
+  https://github.com/sindresorhus/decamelize \
+  'Build a Python version that converts a batch of names at once.'
+```
+
+The importer uses no sign-in, follows no redirects and never executes or unpacks downloaded paths. The selected builder can run commands and may send source to its provider. Its instructions to treat the snapshot as untrusted data are not a sandbox. Review the project before using it. No secrets scanner is provided.
+
+Limits are 20 MiB per archive, 25,000 entries, 256 KiB per text file and 4 MiB of filtered text and paths. Only selected UTF-8 source and documentation types are included. Hidden paths, common dependency directories, binary files and symlinks are skipped. There is no branch selection, submodule checkout, LFS download, Git sync or automatic equivalence check. Large projects can exceed the builder's context. A successful import does not guarantee a successful build.

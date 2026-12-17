@@ -32,6 +32,8 @@ use std::sync::PoisonError;
 pub mod progress;
 
 pub const MANIFEST: &str = "craft.json";
+/// A nested path distinguishes repository imports from top-level start-from file names.
+pub const REPOSITORY_REFERENCE: &str = "reference/repository.json";
 
 /// The lock every writer of [`MANIFEST`] holds from its read to its write, so a save from another
 /// process can't land between them and be lost. It lives inside the project's reserved inbox, not
@@ -1481,6 +1483,9 @@ impl Workspace {
             if from.is_dir() {
                 copy_tree(&from, &copy.root.join(dir), &rebuilt, 0)?;
             }
+        }
+        if m.start_files == [REPOSITORY_REFERENCE] {
+            copy.manifest.start_files.clone_from(&m.start_files);
         }
         copy.manifest.stack.clone_from(&m.stack);
         copy.manifest.checks.clone_from(&m.checks);

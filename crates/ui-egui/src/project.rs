@@ -114,6 +114,9 @@ impl CraftApp {
     /// Start a new project from `draft` (Make's, or one that waited for Ghidra).
     pub(crate) fn start_draft(&mut self, draft: MakeDraft) {
         let request = draft.request.trim().to_string();
+        if draft.repository.as_ref().is_some_and(|r| !r.ready(self.settings.deep_mode) || draft.folder.is_some()) {
+            return self.toast(tr("Review the repository and confirm permission first."), true);
+        }
         if request.is_empty() {
             return;
         }
@@ -169,17 +172,21 @@ impl CraftApp {
             // from Make, in its first save; a folder that already held one keeps what the person
             // set there.
             let fields = rebuild::project::NewProjectFields {
-                stack: engine.map(|b| b.stack()),
+                stack: draft.repository.as_ref().map(|r| r.stack.as_str()).or_else(|| engine.map(|b| b.stack())),
                 budget,
                 build_budget,
                 generate_assets: generate,
                 builder: draft.ai.as_deref(),
             };
-            let fill = |m: &mut craft_anything_engine::workspace::Manifest| fields.fill(m);
-            let created = match &draft.folder {
-                Some(folder) if attached => Workspace::open(folder),
-                Some(folder) => Workspace::create_at_with(folder, &name, &request, target, draft.existing, fill),
-                None => Workspace::create_with(&projects_dir, &name, &request, target, fill),
+            let created = if let Some(repo) = &draft.repository {
+                repo.snapshot.as_ref().ok_or_else(|| tr("Check the repository first."))?.create(&projects_dir, &request, fields)
+            } else {
+                let fill = |m: &mut craft_anything_engine::workspace::Manifest| fields.fill(m);
+                match &draft.folder {
+                    Some(folder) if attached => Workspace::open(folder),
+                    Some(folder) => Workspace::create_at_with(folder, &name, &request, target, draft.existing, fill),
+                    None => Workspace::create_with(&projects_dir, &name, &request, target, fill),
+                }
             };
             let ws = created.map_err(|e| e.for_people())?;
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);

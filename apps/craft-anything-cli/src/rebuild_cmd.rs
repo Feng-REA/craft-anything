@@ -17,6 +17,10 @@ pub struct RebuildArgs {
     /// A web address, an absolute path to an app, game or file, or `-` for none. A folder that
     /// already holds a project keeps its saved target.
     pub target: String,
+    /// Treat TARGET as a public GitHub repository. Pass --deep and --build-with only for
+    /// trusted sources you may share with the selected AI. Creates a fresh project.
+    #[arg(long, requires_all = ["deep", "build_with"], conflicts_with_all = ["project_folder", "continue_in", "generate_assets"])]
+    pub repository: bool,
     /// What to make, in your words; a folder that already holds a project gets it as a follow-up.
     pub request: String,
     /// Where the new project folder goes (default: the projects folder from settings).
@@ -122,6 +126,25 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
         rebuild::builder_backend(&hub.config(), Some(name))?;
     }
     let (ws, message) = match &a.continue_in {
+        None if a.repository => {
+            if engine.session().clean_room() || std::env::var_os(craft_anything_engine::AGENT_ENV).is_some() {
+                return Err(ToolError::invalid("Repository imports require Deep mode and a user-initiated run."));
+            }
+            let stack =
+                rebuild::project::build_with(a.build_with.as_deref().unwrap_or_default(), &a.request, &craft_anything_engine::workspace::TargetRef::None)?;
+            let settings = engine.session().settings.clone();
+            let parent = a.projects_dir.clone().unwrap_or_else(|| settings.projects_dir());
+            let snapshot = rebuild::repository::inspect(&a.target).map_err(ToolError::invalid)?;
+            outln!(io, "{} @ {} · license {} · {} text files, {} skipped", snapshot.repo, snapshot.commit, snapshot.license, snapshot.count, snapshot.skipped);
+            let fields = rebuild::project::NewProjectFields {
+                stack: Some(&stack.name),
+                budget: settings.assets.budget(),
+                build_budget: settings.build.spending_limit(),
+                generate_assets: false,
+                builder: a.backend.as_deref(),
+            };
+            (snapshot.create(&parent, &a.request, fields)?, None)
+        }
         Some(dir) => (Workspace::open(&std::path::absolute(dir).map_err(|e| ToolError::io(dir.display(), e))?)?, (!a.resume).then(|| a.request.clone())),
         None => {
             use craft_anything_ai::rebuild::project::Place;

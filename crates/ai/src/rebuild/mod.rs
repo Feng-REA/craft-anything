@@ -53,6 +53,7 @@ mod output;
 pub mod project;
 pub mod question;
 mod queued_request;
+pub mod repository;
 pub mod runs;
 pub mod self_check;
 #[cfg(test)]
@@ -368,6 +369,9 @@ impl RebuildRun {
         // passes the mode instead, and the saved settings are the last fallback.
         let run_deep = run_deep_mode(hub, &opts);
         let clean_room = !run_deep;
+        if clean_room && ws.manifest.start_files == [repository::FILE] {
+            return Err(ToolError::invalid("Repository rebuilds require Deep mode. Switch to Deep before starting."));
+        }
         // A study is only carried on in the mode it was made in. A session kept in the other mode
         // may have read inside the original, and its capture must not be handed to this run.
         let saved_in_mode = ws.builder_session_in(run_deep);
