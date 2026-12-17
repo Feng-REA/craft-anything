@@ -3686,7 +3686,7 @@ fn a_workers_first_turn_replaces_the_previous_runs_tally() {
     .unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), on_plan: true });
     worker.record_usage(
         Some(&AgentEvent::TurnDone {
             backend: "stand-in".into(),
@@ -3717,7 +3717,7 @@ fn a_worker_with_no_turns_drops_a_stale_last_run() {
     ProjectUsage::update(&ws.root, |u| u.last_run = Some(stale)).unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), on_plan: true });
     worker.record_usage(None, &[]);
 
     assert!(ProjectUsage::read(&ws.root).known().unwrap().last_run.is_none(), "the unstarted run drops the old line");
@@ -3737,7 +3737,7 @@ fn a_bill_without_a_pending_turn_adds_no_run_turn() {
     ProjectUsage::update(&ws.root, |u| u.last_run = Some(stale)).unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), on_plan: true });
     worker.spend.unsaved_billed_usd = 0.25;
     worker.record_usage(None, &[]);
 
@@ -3762,7 +3762,7 @@ fn every_failed_turn_is_recovered_once() {
     std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), on_plan: true });
     let turn = |cost_usd| AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
@@ -3797,7 +3797,7 @@ fn failed_turns_keep_prices_estimates_and_unknowns_separate() {
     std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), on_plan: true });
     let turn = |cost_usd, cost_is_estimate| AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
@@ -3840,7 +3840,7 @@ fn a_failed_zero_dollar_turn_is_priced_not_unknown() {
     std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), on_plan: true });
     let turn = AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
@@ -3886,7 +3886,7 @@ fn a_failed_turn_is_recovered_by_the_next_update_including_none() {
     std::fs::write(ws.root.join("usage.json"), b"not a usage record").unwrap();
 
     let mut worker = check_worker(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), on_plan: true });
     let turn = |cost_usd| AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
@@ -3929,7 +3929,7 @@ fn a_turn_reports_its_own_save_result() {
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
     let (mut worker, events) = check_worker_with_events(&ws, false);
-    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() });
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), on_plan: true });
     let turn = |cost_usd| AgentEvent::TurnDone {
         backend: "stand-in".into(),
         input_tokens: 7,
