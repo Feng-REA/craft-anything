@@ -834,7 +834,9 @@ been run live.
       A Qwen model with a 512k window: 2 of 3 full-list builds of "a scientific calculator" were
       Ready, using the brief, handoff and finding tools; the third stopped when the model wrote a
       call to a tool that doesn't exist as text
-- [ ] Run a build live with the lean list on a small local model, and note the result in STATUS
+- [x] Run a build live with the lean list on a small local model, and note the result in STATUS
+      Two of three Qwen3 1.7B builds reached Ready, but neither counter worked in the browser.
+      The third build and a separate Qwen3.5 0.8B run produced no page
 - [x] Each AI's tool list in Settings → AI (beside what Auto works out to) and `ai tools <name>`
       — claimed: justinjohn0306, branch feature/r5.4-tool-list-setting
 - [x] A builder that can't see pictures (the API loop) is told it can't, then sent to open
