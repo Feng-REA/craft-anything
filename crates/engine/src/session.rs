@@ -124,7 +124,7 @@ pub struct Session {
     unsynced_app_base: Option<Settings>,
     /// UI settings edits pushed into this session but not yet written to disk. Re-applied on top
     /// of external reloads so an engine reload during the UI's debounce window never reverts an
-    /// unsaved user edit, and applied on top of a fresh disk read when saving.
+    /// unsaved user edit.
     pending_ui_edits: crate::settings::PendingUiEdits,
 }
 
@@ -185,8 +185,16 @@ impl Session {
             self.drop_site_browser_if_chromium_changed(&app.settings);
             self.settings.clone_from(&app.settings);
             self.settings_rev = self.settings_rev.wrapping_add(1);
+        } else {
+            self.settings.saved.clone_from(&app.settings.saved);
         }
         self.pending_ui_edits.clone_from(&app.pending_ui_edits);
+        // A child run overlays the app's pending UI edits in memory only; the app owns saving them.
+        // Treating the overlaid settings as this run's saved baseline ensures any `settings_set`
+        // call on the run writes only the field the run itself changed.
+        if !self.pending_ui_edits.is_empty() && self.settings.saved.is_present() {
+            self.settings.saved = crate::settings::SavedView::of(&self.settings);
+        }
         self.settings_stamp = app.settings_stamp;
         self.followed_app_settings_rev = Some(app.settings_rev);
         self.unsynced_app_base = None;
@@ -245,8 +253,9 @@ impl Session {
 
     /// Clear the cached `config.toml` stamp and bump `settings_rev` after this process saved
     /// `self.settings` to disk. Leaving the stamp unknown avoids recording another writer's stamp
-    /// if a concurrent write lands right after the save; the next check reads the file once and
-    /// applies whatever is on disk.
+    /// if a concurrent write lands right after the save, and ensures fields merged from disk by
+    /// [`Settings::save_to`] are picked up; the next check reads the file once and applies
+    /// whatever is on disk.
     pub fn refresh_settings_stamp(&mut self) {
         self.settings_stamp = None;
         self.settings_rev = self.settings_rev.wrapping_add(1);
@@ -262,7 +271,7 @@ impl Session {
 
     /// Copy runtime-only flags (`engines.only_configured`, `not_loaded`) from `self.settings`
     /// onto `settings` so comparisons and reloads preserve session-local flags.
-    pub(crate) fn with_runtime_flags(&self, mut settings: Settings) -> Settings {
+    fn with_runtime_flags(&self, mut settings: Settings) -> Settings {
         settings.engines.only_configured = self.settings.engines.only_configured;
         settings.not_loaded.clone_from(&self.settings.not_loaded);
         settings
@@ -310,36 +319,15 @@ impl Session {
         self.refresh_settings_stamp();
     }
 
-    /// Save pending UI edits by re-reading the latest `config.toml` from disk, applying only the
-    /// pending UI-edited fields on top (so external changes to other fields survive, and the user's
-    /// pending UI edit wins when both sides changed the same field), writing the merged result, and
-    /// clearing the pending record. A malformed, unreadable, or newer-version file is never
-    /// overwritten.
-    pub fn save_pending_ui_settings(&mut self) -> Result<(), ToolError> {
-        if self.pending_ui_edits.is_empty() {
-            return Ok(());
-        }
-        let path = self.settings_path();
-        let disk = crate::settings::read_for_merge_save(&path, &self.settings)?;
-        let disk = self.with_runtime_flags(disk);
-        let merged = self.pending_ui_edits.apply_to(&disk)?;
-        merged.save_to(&path)?;
-        self.drop_site_browser_if_chromium_changed(&merged);
-        self.settings = merged;
-        self.pending_ui_edits.clear();
-        self.refresh_settings_stamp();
-        Ok(())
+    /// Pending UI settings edits not yet persisted to disk.
+    pub fn pending_ui_edits(&self) -> &crate::settings::PendingUiEdits {
+        &self.pending_ui_edits
     }
 
-    /// Defer this session's pending UI edits to `config.pending.toml` for startup recovery when
-    /// saving to `config.toml` failed with a recoverable I/O error at exit. Startup recovery
-    /// merges only these pending edits onto the latest `config.toml` on disk so unrelated external
-    /// edits survive even when `config.toml` could not be read at shutdown.
-    pub fn defer_pending_ui_settings(&self) -> Result<(), ToolError> {
-        if self.pending_ui_edits.is_empty() {
-            return Ok(());
-        }
-        self.pending_ui_edits.defer_save_to(&self.settings_path(), &self.settings)
+    /// Clear every pending UI edit that matches `saved` after [`Settings::save_to`] persisted it,
+    /// keeping any newer edits recorded while the save ran without holding the session.
+    pub fn clear_saved_ui_edits(&mut self, saved: &crate::settings::PendingUiEdits) {
+        self.pending_ui_edits.remove_saved(saved);
     }
 
     /// Replace `self.settings` and `self.settings_stamp`, preserving runtime-only flags and any
@@ -348,12 +336,17 @@ impl Session {
     /// [`Session::refresh_settings_stamp`] caches the file stamp without invalidating child runs'
     /// tracked revisions.
     fn apply_settings_snapshot(&mut self, next: Settings, stamp: Option<crate::settings::SettingsStamp>) {
-        let next = self.with_runtime_flags(next);
-        let next = self.with_pending_ui_edits(next);
+        let mut next = self.with_runtime_flags(next);
+        next = self.with_pending_ui_edits(next);
+        if self.followed_app_settings_rev.is_some() && !self.pending_ui_edits.is_empty() && next.saved.is_present() {
+            next.saved = crate::settings::SavedView::of(&next);
+        }
         if next != self.settings {
             self.drop_site_browser_if_chromium_changed(&next);
             self.settings = next;
             self.settings_rev = self.settings_rev.wrapping_add(1);
+        } else {
+            self.settings.saved = next.saved;
         }
         self.settings_stamp = stamp;
     }
@@ -374,7 +367,13 @@ impl Session {
     ) -> Option<u64> {
         match expected_rev {
             Some(rev) if rev == self.settings_rev => {
+                // Keep the app's own saved baseline while it still holds unsaved UI edits, because
+                // a child run's saved view treats overlaid UI edits as already saved.
+                let saved_before = (!self.pending_ui_edits.is_empty()).then(|| self.settings.saved.clone());
                 self.apply_settings_snapshot(next, stamp);
+                if let Some(saved) = saved_before {
+                    self.settings.saved = saved;
+                }
                 Some(self.settings_rev)
             }
             Some(_) => {
@@ -537,7 +536,18 @@ impl Session {
 
     pub fn add_target(&mut self, target: Target) -> TargetId {
         let id = target.id.clone();
-        let annotations = self.project.as_ref().and_then(|p| p.load_annotations(&target.sha256).ok()).unwrap_or_default();
+        let annotations = self
+            .project
+            .as_ref()
+            .and_then(|p| match p.load_annotations(&target.sha256) {
+                Ok(annotations) => Some(annotations),
+                Err(error) if error.code == ErrorCode::NotFound => None,
+                Err(error) => {
+                    log::warn!("couldn't load the saved annotations for {}: {}", target.path.display(), error.message);
+                    None
+                }
+            })
+            .unwrap_or_default();
         self.targets.insert(id.clone(), OpenTarget { target, annotations, cursor: Cursor::default(), ext: Extensions::default() });
         self.active = Some(id.clone());
         id
@@ -1220,5 +1230,51 @@ mod tests {
         assert_eq!(session.settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/fixed-chromium")));
         assert_eq!(session.settings_rev(), rev_before + 1);
         assert!(!session.reload_settings_if_changed());
+    }
+
+    /// When another process changes key A on disk and this session saves key B via
+    /// `Settings::save_to` (which merges B onto disk's A without mutating this session's A),
+    /// `refresh_settings_stamp` leaves the stamp unknown so the next reload check picks up A
+    /// while keeping B and runtime-only flags.
+    #[test]
+    fn merged_settings_save_of_other_key_exposes_external_change_on_next_reload() {
+        let dir = crate::testing::temp_dir();
+        let mut session = Session::isolated(&dir);
+        let path = session.settings_path();
+        session.settings.engines.only_configured = true;
+        session.settings.language = "en".into();
+        session.settings.theme = "system".into();
+        session.settings.save_to(&path).unwrap();
+        session.refresh_settings_stamp();
+        assert!(session.reload_settings_if_changed());
+        assert!(!session.reload_settings_if_changed(), "stamp is cached");
+
+        // Another process changes key A (`language`) on disk.
+        let mut external = Settings::load_from(&path);
+        external.language = "fr".into();
+        external.save_to(&path).unwrap();
+
+        // Without reloading first, this session changes key B (`theme`) and saves; `save_to`
+        // merges B onto disk's A and `refresh_settings_stamp` leaves the stamp unknown.
+        session.settings.theme = "studio".into();
+        session.settings.save_to(&path).unwrap();
+        session.refresh_settings_stamp();
+        assert!(session.settings_stamp().is_none());
+
+        // Even a second local save (key C) before reloading still preserves A on disk.
+        session.settings.auto_mode = false;
+        session.settings.save_to(&path).unwrap();
+        session.refresh_settings_stamp();
+
+        let on_disk = Settings::load_from(&path);
+        assert_eq!((on_disk.language.as_str(), on_disk.theme.as_str(), on_disk.auto_mode), ("fr", "studio", false));
+
+        // The next reload check reads the merged file and adopts key A into the session.
+        assert!(session.reload_settings_if_changed());
+        assert_eq!(session.settings.language, "fr");
+        assert_eq!(session.settings.theme, "studio");
+        assert!(!session.settings.auto_mode);
+        assert!(session.settings.engines.only_configured, "runtime-only flag survives reload");
+        assert!(!session.reload_settings_if_changed(), "stamp is cached after reload");
     }
 }

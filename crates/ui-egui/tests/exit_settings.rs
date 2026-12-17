@@ -67,20 +67,52 @@ fn exit_save_preserves_latest_ai_and_pending_app_settings() {
         let start = std::time::Instant::now();
         app.on_exit();
         assert!(start.elapsed() < Duration::from_secs(1), "shutdown must not wait for the tool");
-        assert!(Settings::path().with_extension("pending.toml").exists());
+        let pending_path = Settings::path().with_extension("pending.toml");
+        assert!(pending_path.exists());
+        let sidecar = std::fs::read_to_string(&pending_path).unwrap();
+        assert!(craft_anything_engine::settings::read_settings(&sidecar).is_err(), "busy exit must write a pending-edits patch, not a full snapshot");
         release_tx.send(()).unwrap();
         worker.join().unwrap();
+        // An outside change to another key written before startup must also survive recovery.
+        external_mcp_set(&dir, "theme", serde_json::json!("studio"));
         let saved = Settings::load();
         assert_eq!(saved.ai, latest_ai, "startup keeps even an AI commit made after shutdown returned");
         assert_eq!(saved.mode, Mode::Experienced);
         assert_eq!(saved.language, "de");
-        assert!(!Settings::path().with_extension("pending.toml").exists());
+        assert_eq!(saved.theme, "studio", "outside change to another key must survive busy-exit patch recovery");
+        assert!(!pending_path.exists());
         assert_eq!(Settings::load(), saved, "recovery is durable and runs only once");
+
+        // Also cover a busy exit after `tick()` already flushed the edit (`settings_dirty == false`)
+        // during the debounce window: the UI-side pending patch must still preserve the edit and
+        // any outside change to another key.
+        let mut s2 = Session::isolated(&dir);
+        s2.settings = Settings::load_from(&Settings::path());
+        s2.settings.engines.only_configured = true;
+        s2.refresh_settings_stamp();
+        let engine2 = Arc::new(Engine::new(s2));
+        let hub2 = Arc::new(AiHub::with_stores(engine2.clone(), Settings::path(), KeyStore::file_only(dir.join("keys.toml"))));
+        let mut app2 = CraftApp::new(engine2.clone(), hub2);
+        app2.headless = true;
+        app2.settings.language = "fr".into();
+        app2.settings_changed();
+        app2.tick(&eframe::egui::Context::default());
+        let _busy_guard = engine2.session();
+        app2.on_exit();
+        drop(_busy_guard);
+        assert!(pending_path.exists());
+        external_mcp_set(&dir, "engines.tools.chromium", serde_json::json!("/nowhere/outside-chromium"));
+        let saved2 = Settings::load();
+        assert_eq!(saved2.language, "fr", "flushed pending edit must survive busy-exit deferral");
+        assert_eq!(saved2.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/outside-chromium")));
+        assert!(!pending_path.exists());
         return;
     }
     // A sidecar left by an earlier failed recovery must not undo this successful full save.
-    let stale = Settings { language: "fr".into(), mode: Mode::Beginner, ..app.settings.clone() };
-    stale.defer_save_to(&Settings::path()).unwrap();
+    let stale_edited = Settings { language: "fr".into(), mode: Mode::Beginner, ..app.settings.clone() };
+    let mut stale = craft_anything_engine::settings::PendingUiEdits::default();
+    stale.record_diff(&app.settings, &stale_edited).unwrap();
+    stale.defer_save_to(&Settings::path(), &app.settings).unwrap();
     app.on_exit();
     assert!(!Settings::path().with_extension("pending.toml").exists());
     Settings::discard_pending(&Settings::path()).unwrap(); // Already absent is also success.
@@ -287,15 +319,15 @@ fn pending_ui_edit_survives_engine_reload_and_exit_save() {
     assert_eq!(app.settings.engines.tools.chromium, Some(std::path::PathBuf::from("/nowhere/new-chromium-browser")));
 }
 
-/// #2756: a pending UI edit never overwrites a malformed `config.toml` on disk, on either the
+/// #2756: a pending UI edit never overwrites a newer-version `config.toml` on disk, on either the
 /// debounced save or the exit save path.
 #[test]
-fn pending_ui_edit_does_not_overwrite_malformed_config_toml() {
-    const CHILD: &str = "CRAFT_ANYTHING_PENDING_UI_MALFORMED_TEST";
+fn pending_ui_edit_does_not_overwrite_newer_version_config_toml() {
+    const CHILD: &str = "CRAFT_ANYTHING_PENDING_UI_NEWER_TEST";
     let Some(dir) = std::env::var_os(CHILD) else {
         let dir = tempfile::tempdir().unwrap();
         Process::new(std::env::current_exe().unwrap())
-            .args(["--exact", "pending_ui_edit_does_not_overwrite_malformed_config_toml", "--nocapture"])
+            .args(["--exact", "pending_ui_edit_does_not_overwrite_newer_version_config_toml", "--nocapture"])
             .env(CHILD, dir.path())
             .env("CRAFT_ANYTHING_CONFIG_DIR", dir.path())
             .timeout(Duration::from_secs(30))
@@ -320,21 +352,21 @@ fn pending_ui_edit_does_not_overwrite_malformed_config_toml() {
     app.settings_changed();
     app.tick(&ctx);
 
-    let broken = b"not valid toml = = = [broken";
-    std::fs::write(&path, broken).unwrap();
+    let newer = "version = 99\nlanguage = \"ja\"\nfuture_flag = true\n";
+    std::fs::write(&path, newer).unwrap();
     engine.reload_settings_if_changed();
     assert_eq!(engine.session().settings.language, "fr");
 
-    // Debounced save refuses to overwrite the malformed file.
-    assert!(wait_for_debounced_save(&mut app, &ctx).is_err(), "saving over malformed config.toml must fail");
-    assert_eq!(std::fs::read(&path).unwrap(), broken);
+    // Debounced save refuses to overwrite the newer-version file.
+    assert!(wait_for_debounced_save(&mut app, &ctx).is_err(), "saving over newer-version config.toml must fail");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
     assert!(!path.with_extension("pending.toml").exists());
 
-    // Exit save also refuses to overwrite the malformed file or leave a sidecar over it.
+    // Exit save also refuses to overwrite the newer-version file or leave a sidecar over it.
     app.settings.theme = "studio".into();
     app.settings_changed();
     app.on_exit();
-    assert_eq!(std::fs::read(&path).unwrap(), broken);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
     assert!(!path.with_extension("pending.toml").exists());
 }
 
@@ -392,9 +424,9 @@ fn pending_ui_edit_wins_over_external_change_to_same_field() {
     assert_eq!(app.settings.language, "fr");
 }
 
-/// After a debounced merge-save fails (e.g. because `config.toml` was temporarily malformed), the
-/// app keeps tracking unsaved edits so repairing the file and closing without another UI edit
-/// still persists the pending edits on exit.
+/// After a debounced save fails (e.g. because `config.toml` was temporarily unreadable), the app
+/// keeps tracking unsaved edits so restoring the file and closing without another UI edit still
+/// persists the pending edits on exit.
 #[test]
 fn exit_save_persists_pending_edits_after_failed_debounced_save_and_repair() {
     const CHILD: &str = "CRAFT_ANYTHING_EXIT_AFTER_FAILED_SAVE_TEST";
@@ -427,12 +459,15 @@ fn exit_save_persists_pending_edits_after_failed_debounced_save_and_repair() {
     app.settings_changed();
     app.tick(&ctx);
 
-    // Break config.toml during the debounce window so the merge-save fails.
-    std::fs::write(&path, b"not valid toml = = = [broken").unwrap();
+    // Block config.toml during the debounce window (a directory in its place can't be read or
+    // replaced on any platform) so the debounced save fails.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
     assert!(wait_for_debounced_save(&mut app, &ctx).is_err());
 
-    // Repair config.toml externally and close the app without making another UI edit.
-    let repaired = Settings { language: "en".into(), theme: "studio".into(), ..Settings::default() };
+    // Restore config.toml externally with a valid file and close without another UI edit.
+    std::fs::remove_dir(&path).unwrap();
+    let mut repaired = Settings { language: "en".into(), theme: "studio".into(), ..Settings::default() };
     repaired.save_to(&path).unwrap();
 
     app.on_exit();
@@ -444,7 +479,7 @@ fn exit_save_persists_pending_edits_after_failed_debounced_save_and_repair() {
 
 /// On a recoverable I/O error at exit (e.g. a valid `config.toml` temporarily held by another
 /// program), pending edits are durably deferred to `config.pending.toml` for startup recovery;
-/// malformed or newer-version files still refuse writes and sidecars.
+/// newer-version files still refuse writes and sidecars.
 #[test]
 fn exit_save_defers_on_recoverable_io_error_and_refuses_newer_version() {
     const CHILD: &str = "CRAFT_ANYTHING_EXIT_DEFER_IO_TEST";
@@ -482,7 +517,8 @@ fn exit_save_defers_on_recoverable_io_error_and_refuses_newer_version() {
     assert!(!pending_path.exists(), "newer-version config.toml must not get a deferred sidecar");
 
     // Part 2: recoverable I/O error on a valid config.toml defers durably for startup recovery.
-    let initial = Settings { language: "en".into(), theme: "system".into(), ..Settings::default() };
+    std::fs::remove_file(&path).unwrap();
+    let mut initial = Settings { language: "en".into(), theme: "system".into(), ..Settings::default() };
     initial.save_to(&path).unwrap();
     let mut s2 = Session::isolated(&dir);
     s2.settings = Settings::load_from(&path);

@@ -52,7 +52,7 @@ pub mod workbench;
 use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendOptions, Conversation, Detected};
 use craft_anything_engine::evidence::{ErrorCode, Evidence, ToolError, Unknown};
 use craft_anything_engine::tools::site_sign_in::{self, SIGN_IN_TOOL, SIGN_OUT_TOOL};
-use craft_anything_engine::{CallOptions, Caller, Consent, Engine, Mode, Settings, TargetKind, ToolOutput, clean_room};
+use craft_anything_engine::{CallOptions, Caller, Consent, Effects, Engine, Mode, Settings, TargetKind, ToolOutput, clean_room};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use state::{CenterTab, ChatItem, ConsentAnswer, Fill, GameJob, RailKind, Screen, UiState};
@@ -308,8 +308,13 @@ pub enum Done {
         /// draft edited while the SSH check runs is newer than this and must not be cleared.
         submitted_command: Option<String>,
     },
-    /// The projects folder was listed.
-    Projects(Vec<craft_anything_engine::workspace::Workspace>),
+    /// The projects folder was listed, with the active workspace it saw when the read began,
+    /// and the read's place in the order they started (`read`).
+    Projects {
+        projects: Vec<craft_anything_engine::workspace::Workspace>,
+        active: Option<Box<craft_anything_engine::workspace::Workspace>>,
+        read: u64,
+    },
     /// A new project's folder was made (see `CraftApp::start_make`).
     Created {
         ws: Box<craft_anything_engine::workspace::Workspace>,
@@ -357,6 +362,8 @@ pub enum Done {
         path: PathBuf,
         image: Option<egui::TextureHandle>,
     },
+    /// A debounced settings save wrote these pending UI edits to disk.
+    SavedSettings(craft_anything_engine::settings::PendingUiEdits),
     Nothing,
 }
 
@@ -634,10 +641,23 @@ pub struct CraftApp {
     pub session_usage: craft_anything_engine::workspace::ProjectUsage,
     /// What each project's latest run has used so far, shown beside Try again when it fails.
     last_run: std::collections::HashMap<PathBuf, usage::RunTally>,
+    /// The latest saved build attempt a run reported, kept so a late TurnDone carries the
+    /// attempt from when the run saved it, not when the UI received the event.
+    usage_attempt: std::collections::HashMap<PathBuf, u64>,
     /// The project shown on the Project screen.
     pub workspace: Option<craft_anything_engine::workspace::Workspace>,
     /// Conversation reads and answer writes never wait for the filesystem while drawing.
     conversation_jobs: project::ConversationJobs,
+    /// The newest projects read started. Reads can finish out of order, so one that began
+    /// earlier must not put its older list (or active workspace) back over a newer one.
+    projects_read: u64,
+    /// Project-list writes this app started but hasn't seen finish, by job. A projects read
+    /// started while one is in flight could see a project's entry from before it, so no read
+    /// starts until the last write finishes (see `refresh_projects` and `handle_done`).
+    workspace_writes: std::collections::HashSet<u64>,
+    /// Projects whose last local start was refused, so the previous failure's Try again line
+    /// isn't shown on the refusal card. A start that begins clears it.
+    start_refused: std::collections::HashSet<PathBuf>,
     /// Every project in the projects folder, newest first.
     pub projects: Vec<craft_anything_engine::workspace::Workspace>,
     /// A preview server for a project opened without a run.
@@ -701,6 +721,9 @@ pub struct CraftApp {
     /// True while UI settings edits have not yet been successfully saved to disk, even if
     /// `settings_dirty`, `save_due`, and `saving` are all clear after a failed debounced save.
     settings_unsaved: bool,
+    /// Unsaved UI edits recorded since the last successful save, kept on the UI side too so an
+    /// exit while the engine session is busy can still defer just the changed-field patch.
+    unsaved_ui_edits: craft_anything_engine::settings::PendingUiEdits,
     /// Baseline snapshot `self.settings` was last synced or flushed against, so diffing finds only
     /// fields the UI actually edited, never treats a concurrent external reload as a UI edit, and
     /// lets `refresh_view` keep direct demo/test edits when only `settings.ai` (or a no-op save)
@@ -760,6 +783,15 @@ impl CraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn show_update_outcome_on_start(&mut self) {
         self.updates.startup();
+    }
+
+    /// Look for a newer release once the native window begins drawing, when the person allows it
+    /// (Settings → General). Home offers one that is found; no answer says nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn check_for_updates_on_start(&mut self) {
+        if self.settings.check_for_updates {
+            self.updates.check_at_start();
+        }
     }
 
     /// Initialize UI state from the shared engine's saved settings, waiting rather than substituting defaults.
@@ -834,8 +866,12 @@ impl CraftApp {
             usage: Default::default(),
             session_usage: Default::default(),
             last_run: Default::default(),
+            usage_attempt: Default::default(),
             workspace: None,
             conversation_jobs: Default::default(),
+            projects_read: 0,
+            workspace_writes: Default::default(),
+            start_refused: Default::default(),
             projects: Vec::new(),
             preview: None,
             pins: Vec::new(),
@@ -865,6 +901,7 @@ impl CraftApp {
             toast_error_revision: 0,
             settings_dirty: false,
             settings_unsaved: false,
+            unsaved_ui_edits: Default::default(),
             settings_base,
             seen_settings_rev,
             save_due: None,
@@ -1110,6 +1147,9 @@ impl CraftApp {
         if s.settings.engines.ghidra != self.settings.engines.ghidra {
             self.ghidra.status = None;
         }
+        if let Err(e) = self.unsaved_ui_edits.record_diff(&self.settings_base, &self.settings) {
+            log::warn!("couldn't diff pending UI settings edits: {}", e.message);
+        }
         s.record_ui_edits(&self.settings_base, &self.settings);
         self.adopt_settings(s.settings.clone());
         self.seen_settings_rev = s.settings_rev();
@@ -1138,15 +1178,23 @@ impl CraftApp {
         }
         self.save_due = None;
         let engine = self.engine.clone();
-        // Re-read disk on the worker and overlay only the pending UI edits so concurrent external
-        // writes to other fields are preserved.
+        // What's in the session when it runs, so the newest settings are the ones written.
         self.saving = Some(self.jobs.spawn("Save settings", false, move |_| {
-            // Keep the guard through the write so a model-selection save cannot be overtaken
-            // by an older settings snapshot. This runs on the worker, never the UI thread.
+            // The session is let go before saving: the save may wait (a bounded time) for another
+            // process's save of config.toml. An older snapshot can't undo a later model selection:
+            // a save writes only the fields this copy changed since it was last saved.
+            let (mut snapshot, before, pending) = {
+                let session = engine.session();
+                session.label("Save settings");
+                (session.settings.clone(), session.settings.saved.clone(), session.pending_ui_edits().clone())
+            };
+            snapshot.save().map_err(|e| settings_ui::settings_not_saved(&e))?;
             let mut session = engine.session();
             session.label("Save settings");
-            session.save_pending_ui_settings().map_err(|e| settings_ui::settings_not_saved(&e))?;
-            Ok(Done::Nothing)
+            session.settings.saved_by(&before, &snapshot);
+            session.clear_saved_ui_edits(&pending);
+            session.refresh_settings_stamp();
+            Ok(Done::SavedSettings(pending))
         }));
     }
 
@@ -1311,6 +1359,7 @@ impl CraftApp {
         let title = spec.title.to_string();
         self.log(false, format!("Running {id}"));
         let chat = matches!(route, Route::Chat { .. });
+        let writes = self.changes_project_list(tool, &params);
         let job = self.jobs.spawn(title, true, move |j| {
             let detached_no_target = if detach_workspace {
                 let mut s = engine.session();
@@ -1331,6 +1380,11 @@ impl CraftApp {
             let result = engine.call(&id, params.clone(), opts);
             Ok(Done::Tool { tool: id, params, route, result, detach_workspace, detached_no_target: false })
         });
+        if writes {
+            self.workspace_writes.insert(job);
+            // A read already under way may have opened the file before this write.
+            self.refresh_projects();
+        }
         if chat {
             self.chat_jobs.push(job);
         }
@@ -1350,10 +1404,14 @@ impl CraftApp {
         self.act_with(tool, params, title, true)
     }
 
+    /// As [`CraftApp::act`], letting the caller decide whether to detach any attached build
+    /// workspace's `investigation.cany` before the tool runs. A tool that writes the open project
+    /// is tracked until it finishes, so project reads don't race it.
     pub(crate) fn act_with(&mut self, tool: &'static str, params: Value, title: String, detach_workspace: bool) -> u64 {
         let engine = self.engine.clone();
         let scope = params.clone();
-        self.jobs.spawn(title, false, move |j| {
+        let writes = self.changes_project_list(tool, &params);
+        let job = self.jobs.spawn(title, false, move |j| {
             if detach_workspace {
                 engine.session().detach_workspace_investigation();
             }
@@ -1361,7 +1419,21 @@ impl CraftApp {
             let opts = CallOptions::new(Caller::Ui).with_consent(Consent::Granted).with_cancel(j.cancel.clone()).with_progress(&progress);
             let result = engine.call(tool, params, opts).map(|o| o.to_json().get("result").cloned().unwrap_or(Value::Null));
             Ok(Done::Acted { tool, params: scope, result })
-        })
+        });
+        if writes {
+            self.workspace_writes.insert(job);
+            // A read already under way may have opened the file before this write.
+            self.refresh_projects();
+        }
+        job
+    }
+
+    /// Whether a tool call changes a project's saved entry or membership, which the project list
+    /// must read again. A write inside a project that leaves its `craft.json` alone (a pin copy,
+    /// an answer in the inbox, a usage reset) doesn't hold the list back.
+    fn changes_project_list(&self, tool: &str, params: &Value) -> bool {
+        let Some(spec) = self.engine.registry().get(tool) else { return false };
+        spec.effects.intersects(Effects::MUTATES_PROJECT) && params.get("project").and_then(Value::as_str).is_some()
     }
 
     /// Open a browser window on a website for the person to sign in to it themselves, so studies
@@ -2099,6 +2171,12 @@ impl CraftApp {
     /// Apply a completed background job, reporting failures and accepting picker results only for matching requests.
     fn handle_done(&mut self, done: jobs::Finished<Done>) {
         let job = done.job;
+        // A project write that just finished may have changed the open project's saved entry.
+        // A projects read started before it could hold the file from before it, so start a new
+        // one now (or when the last of several writes finishes, see `refresh_projects`).
+        if self.workspace_writes.remove(&job) {
+            self.refresh_projects();
+        }
         let checked_agent = self.agent_connection_jobs.remove(&job);
         let model_save = self.model_save_jobs.iter().find_map(|(name, id)| (*id == job).then(|| name.clone()));
         if let Some(name) = &model_save {
@@ -2115,8 +2193,11 @@ impl CraftApp {
         if self.saving == Some(job) {
             self.saving = None;
             self.view_dirty = true;
-            if done.result.is_ok() && !self.settings_dirty && self.save_due.is_none() {
-                self.settings_unsaved = false;
+            if let Ok(Done::SavedSettings(saved)) = &done.result {
+                self.unsaved_ui_edits.remove_saved(saved);
+                if !self.settings_dirty && self.save_due.is_none() && self.unsaved_ui_edits.is_empty() {
+                    self.settings_unsaved = false;
+                }
             }
         }
         if self.creating == Some(job) {
@@ -2197,17 +2278,38 @@ impl CraftApp {
             }
         };
         match done {
-            Done::Nothing => {}
-            Done::Projects(mut p) => {
-                p.retain(|w| self.settings.lists_project(&w.root));
-                if let Some(ws) = &self.workspace
-                    && self.settings.lists_project(&ws.root)
-                    && !p.iter().any(|w| w.root == ws.root)
-                {
-                    p.insert(0, ws.clone());
+            Done::Nothing | Done::SavedSettings(_) => {}
+            Done::Projects { mut projects, active, read } => {
+                // Reads can finish out of order. One that began before the newest read is
+                // already older than what the newest one will deliver, even if both began from
+                // the same workspace, so it can't put its list or active entry back.
+                if read == self.projects_read {
+                    projects.retain(|w| self.settings.lists_project(&w.root));
+                    // The disk listing is authoritative: a project deleted or moved outside the
+                    // app isn't put back from the open workspace's cached copy.
+                    // Only take the refreshed active project when it still matches the workspace
+                    // the read began with. A person-field change such as a budget through
+                    // `try_set_person` may not move `manifest.updated_ms`, so compare the
+                    // workspace itself; an unlisted active project stays as it is.
+                    let unchanged = match (active.as_deref(), &self.workspace) {
+                        (Some(snapshot), Some(current)) => snapshot == current,
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if unchanged
+                        && let Some(root) = self.workspace.as_ref().map(|ws| ws.root.clone())
+                        && let Some(refreshed) = projects.iter().find(|w| w.root == root).cloned()
+                    {
+                        self.workspace = Some(refreshed);
+                    }
+                    self.projects = projects;
+                    self.refresh_pins();
+                    if !unchanged {
+                        // The workspace changed while this read ran, so the active entry it saw
+                        // is old. Read again from the workspace as it is now.
+                        self.refresh_projects();
+                    }
                 }
-                self.projects = p;
-                self.refresh_pins();
             }
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
@@ -2270,7 +2372,7 @@ impl CraftApp {
                 }
             },
             Done::Detected(report, hints) => {
-                self.detect_hints = hints;
+                self.detect_hints = hints.into_iter().chain(report.hints).collect();
                 self.detecting = false;
                 self.log(false, format!("Found {} AI option(s) on this computer", report.found.len()));
                 self.detect_left_out = report.left_out;
@@ -2798,7 +2900,7 @@ impl CraftApp {
     }
 
     /// Keys that work on every screen: Ctrl/⌘ K for the palette, and Esc to close what's on top
-    /// (the palette, a dialog, Settings) or go back home.
+    /// (the palette, a dialog, Settings, the update window) or go back home.
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let (palette, esc) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::K), i.key_pressed(egui::Key::Escape)));
         if palette {
@@ -2833,6 +2935,8 @@ impl CraftApp {
                 home::dismiss(self);
             } else if self.state.settings_open {
                 self.state.settings_open = false;
+            } else if self.updates.dismiss() {
+                // After the dialogs and Settings: they are Modals, drawn over the update window.
             } else if !matches!(self.state.screen, Screen::Home | Screen::Workbench) && !self.text_was_focused {
                 // Back to Home, unless Esc was meant for a text field. egui has already let go of
                 // the field's focus this frame, so ask the last one; the field keeps its text,
@@ -2968,36 +3072,54 @@ impl eframe::App for CraftApp {
         // A change not written yet (or one being written as the window closed) is written now.
         if self.persist && (self.settings_dirty || self.settings_unsaved || self.save_due.is_some() || self.saving.is_some()) {
             let engine = self.engine.clone();
-            match engine.try_session() {
-                Some(mut session) => {
-                    session.label("Save settings on exit");
-                    self.push_ui_settings(&mut session);
-                    let path = session.settings_path();
-                    match session.save_pending_ui_settings() {
-                        Ok(()) => {
-                            self.adopt_settings(session.settings.clone());
+            let taken = engine.try_session().map(|mut session| {
+                session.label("Save settings on exit");
+                self.push_ui_settings(&mut session);
+                self.adopt_settings(session.settings.clone());
+                self.seen_settings_rev = session.settings_rev();
+                (session.settings_path(), session.settings.clone(), session.settings.saved.clone(), session.pending_ui_edits().clone())
+            });
+            // Saved after the session is let go: the save may wait (a bounded time) for another
+            // process's save of config.toml, and nothing else should wait behind that.
+            match taken {
+                Some((path, mut snapshot, before, pending)) => match snapshot.save_to(&path) {
+                    Ok(()) => {
+                        if let Some(mut session) = engine.try_session() {
+                            session.settings.saved_by(&before, &snapshot);
+                            session.clear_saved_ui_edits(&pending);
+                            session.refresh_settings_stamp();
                             self.seen_settings_rev = session.settings_rev();
-                            self.settings_unsaved = false;
-                            self.save_due = None;
-                            // This full save supersedes any deferred edits left by a failed recovery.
-                            if let Err(e) = Settings::discard_pending(&path) {
-                                log::error!("Couldn't discard superseded settings on exit: {}", e.message);
-                            }
                         }
-                        Err(e) => {
-                            log::error!("Couldn't save settings on exit: {}", e.message);
-                            if e.code != craft_anything_engine::evidence::ErrorCode::BadSettings
-                                && let Err(defer_err) = session.defer_pending_ui_settings()
-                            {
-                                log::error!("Couldn't keep pending settings on exit: {}", defer_err.message);
-                            }
+                        self.unsaved_ui_edits.remove_saved(&pending);
+                        self.settings_unsaved = !self.unsaved_ui_edits.is_empty();
+                        self.save_due = None;
+                        // This full save supersedes any deferred edits left by a failed recovery.
+                        if let Err(e) = Settings::discard_pending(&path) {
+                            log::error!("Couldn't discard superseded settings on exit: {}", e.message);
                         }
                     }
-                }
+                    Err(e) => {
+                        log::error!("Couldn't save settings on exit: {}", e.message);
+                        if e.code != craft_anything_engine::evidence::ErrorCode::BadSettings
+                            && !pending.is_empty()
+                            && let Err(defer_err) = pending.defer_save_to(&path, &snapshot)
+                        {
+                            log::error!("Couldn't keep pending settings on exit: {}", defer_err.message);
+                        }
+                    }
+                },
                 None => {
-                    if let Err(e) = self.settings.defer_save_to(&Settings::path()) {
-                        // A tool can hold the session for hours. Keep edits separately for startup recovery;
-                        // never race its eventual save by merging a disk snapshot into config.toml here.
+                    let mut pending = self.unsaved_ui_edits.clone();
+                    if self.settings_dirty
+                        && let Err(e) = pending.record_diff(&self.settings_base, &self.settings)
+                    {
+                        log::error!("Couldn't diff pending settings on exit: {}", e.message);
+                    }
+                    if !pending.is_empty()
+                        && let Err(e) = pending.defer_save_to(&Settings::path(), &self.settings)
+                    {
+                        // A tool can hold the session for hours. Keep only the pending UI edits
+                        // separately for startup recovery so unrelated external changes survive.
                         log::error!("Couldn't keep pending settings on exit: {}", e.message);
                     }
                 }

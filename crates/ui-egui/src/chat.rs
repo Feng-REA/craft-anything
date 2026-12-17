@@ -24,8 +24,9 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
                 chat.push(ChatItem::Assistant { text, backend: None, streaming: true });
             }
         }
-        // For logs and the Raw tab, not the conversation.
-        AgentEvent::Output { .. } | AgentEvent::Raw { .. } => {}
+        // For logs and the Raw tab, not the conversation; plan usage is shown with the project's
+        // usage (#941).
+        AgentEvent::Output { .. } | AgentEvent::Raw { .. } | AgentEvent::PlanUsage { .. } => {}
         // Native checklists belong to the project's plan card, not a running tool row.
         AgentEvent::PlanUpdated { .. } => {}
         AgentEvent::Status { text } => {
@@ -796,6 +797,8 @@ mod tests {
         for item in [ChatItem::User(text.into()), ChatItem::Assistant { text: text.into(), backend: None, streaming: false }] {
             let mut h = Harness::builder().build_ui(move |ui| {
                 theme::install_fonts(ui.ctx());
+                // As the app sets up: without them an icon draws a warning sign its fonts lack.
+                egui_extras::install_image_loaders(ui.ctx());
                 item_ui(ui, &item, false, false, false, &mut Vec::new());
             });
             h.get_by_label("Copy the message").click();

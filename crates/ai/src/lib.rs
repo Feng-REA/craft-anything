@@ -14,6 +14,7 @@ pub mod config;
 pub mod context;
 pub mod detect;
 mod failure;
+mod fsio;
 pub use craft_anything_engine::failure_log;
 pub mod http;
 pub mod key_tools;
@@ -489,6 +490,11 @@ pub enum AgentEvent {
         tool: String,
         title: String,
         explanation: String,
+    },
+    /// The agent reported where its plan's usage limits stand (Claude Code sends this when they
+    /// change). Each entry replaces what was known of its window.
+    PlanUsage {
+        windows: Vec<craft_anything_engine::workspace::LimitWindow>,
     },
     /// One assistant turn finished.
     TurnDone {

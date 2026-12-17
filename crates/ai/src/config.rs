@@ -643,8 +643,11 @@ mod tests {
         assert_eq!(on_disk.language, "en");
         assert_eq!(AiConfig::from_table(&on_disk.ai).unwrap().get("OpenCode").unwrap().options.cli_model.as_deref(), Some("test/new"));
 
-        // Flushing the pending UI edit merges both onto disk.
-        session.save_pending_ui_settings().unwrap();
+        // Flushing the pending UI edit merges both onto disk through `Settings::save_to`.
+        let pending = session.pending_ui_edits().clone();
+        session.settings.save_to(&path).unwrap();
+        session.clear_saved_ui_edits(&pending);
+        session.refresh_settings_stamp();
         let merged = craft_anything_engine::Settings::load_from(&path);
         assert_eq!(merged.language, "fr");
         assert_eq!(AiConfig::from_table(&merged.ai).unwrap().get("OpenCode").unwrap().options.cli_model.as_deref(), Some("test/new"));

@@ -19,10 +19,9 @@ pub const AGENT_APP_PREAPPROVED_TOOLS: &[&str] = &["rebuild_start", ASSETS_SPEND
 pub const ASSETS_SPENDING_TOOLS: [&str; 2] = ["assets_image_generate", "assets_model_generate"];
 
 /// Tools that merge `config.toml` themselves against the session's current snapshot (`ai_model_set`
-/// via `save_agent_selection`, `settings_set` via `read_for_merge_save`). Skipping the pre-call
-/// reload lets them detect stale, damaged or newer on-disk settings and refuse the save without
-/// mutating the session.
-const OWN_SETTINGS_MERGE_TOOLS: &[&str] = &["ai_model_set", "settings_set"];
+/// via `save_agent_selection`). Skipping the pre-call reload lets them detect stale, damaged or
+/// newer on-disk settings and refuse the save without mutating the session.
+const OWN_SETTINGS_MERGE_TOOLS: &[&str] = &["ai_model_set"];
 pub mod failure_log;
 pub mod feed;
 pub mod inbox;
@@ -1313,6 +1312,21 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), broken, "the file is neither overwritten nor moved aside");
     }
 
+    /// Mirror the UI's locked save path (snapshot, let go of session, `save_to`, `saved_by`,
+    /// `clear_saved_ui_edits`, `refresh_settings_stamp`).
+    fn save_app_settings(app: &Engine) -> Result<(), ToolError> {
+        let (path, mut snapshot, before, pending) = {
+            let s = app.session();
+            (s.settings_path(), s.settings.clone(), s.settings.saved.clone(), s.pending_ui_edits().clone())
+        };
+        snapshot.save_to(&path)?;
+        let mut s = app.session();
+        s.settings.saved_by(&before, &snapshot);
+        s.clear_saved_ui_edits(&pending);
+        s.refresh_settings_stamp();
+        Ok(())
+    }
+
     /// #2756: pending UI edits that clear optional fields survive external changes to sibling
     /// fields and engine reloads, while a newer-version `config.toml` on disk is never overwritten.
     #[test]
@@ -1357,7 +1371,7 @@ mod tests {
         }
 
         // Saving merges the cleared fields onto disk and keeps the external sibling field.
-        app.session().save_pending_ui_settings().unwrap();
+        save_app_settings(&app).unwrap();
         let on_disk = Settings::load_from(&path);
         assert_eq!(on_disk.ui_scale, None);
         assert_eq!(on_disk.engines.tools.adb, None);
@@ -1370,7 +1384,7 @@ mod tests {
         app.session().record_ui_edits(&base2, &edited2);
         let newer = "version = 99\nlanguage = \"ja\"\nfuture_flag = true\n";
         std::fs::write(&path, newer).unwrap();
-        let err = app.session().save_pending_ui_settings().unwrap_err();
+        let err = save_app_settings(&app).unwrap_err();
         assert_eq!(err.code, ErrorCode::BadSettings);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
     }
@@ -1451,7 +1465,7 @@ mod tests {
         // Once the app saves and clears its pending edits, following the app clears the run's
         // copied overlay too so later external changes to Chromium are no longer overridden.
         // Use a different-length path so `(mtime, len)` changes even within the same tick.
-        app.session().save_pending_ui_settings().unwrap();
+        save_app_settings(&app).unwrap();
         run.reload_settings_if_changed();
         let mut mcp_session = Session::isolated(dir.path());
         mcp_session.settings = Settings::load_from(&path);
@@ -1495,7 +1509,7 @@ mod tests {
         assert_eq!(run.session().settings.engines.tools.chromium, Some(PathBuf::from("/nowhere/chromium-b")));
 
         // App saves and clears its own pending edit, while the child run still holds the stale copy.
-        app.session().save_pending_ui_settings().unwrap();
+        save_app_settings(&app).unwrap();
 
         // An external writer changes `engines.tools.chromium` on disk.
         let mut mcp_session = Session::isolated(dir.path());
@@ -1518,7 +1532,7 @@ mod tests {
         assert_eq!(on_disk.engines.tools.chromium, Some(PathBuf::from("/nowhere/chromium-external")));
         assert_eq!(on_disk.theme, "studio");
 
-        // In memory, `publish_saved_settings` kept the pending overlay and runtime-only flags.
+        // In memory, the child run keeps its pending overlay and runtime-only flags.
         {
             let run_s = run.session();
             assert_eq!(run_s.settings.theme, "studio");
@@ -1526,14 +1540,13 @@ mod tests {
             assert!(run_s.settings.engines.only_configured);
         }
 
-        // Malformed or newer-version `config.toml` on disk is refused without mutating disk or session.
-        let before = run.session().settings.clone();
+        // A newer-version `config.toml` on disk is refused without writing to disk or applying the edit.
         let newer = "version = 99\ntheme = \"studio-light\"\nfuture_flag = true\n";
         std::fs::write(&path, newer).unwrap();
         let err = run.call("settings_set", serde_json::json!({"key": "language", "value": "fr"}), CallOptions::new(Caller::Agent)).unwrap_err();
         assert_eq!(err.code, ErrorCode::BadSettings);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
-        assert_eq!(run.session().settings, before);
+        assert_ne!(run.session().settings.language, "fr");
         drop(busy_app);
     }
 
