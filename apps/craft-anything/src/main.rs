@@ -91,10 +91,13 @@ mod linux_gpu;
 
 /// Find the first positional target, respecting the end-of-options boundary. The Launcher
 /// can supply filenames that look like options after its delimiter.
-fn startup_target(args: &[String]) -> Option<PathBuf> {
+///
+/// Read from the arguments as given, not a lossy copy: a name that isn't UTF-8 reaches the app
+/// whole, which refuses it, instead of opening whatever its U+FFFD copy names (#3073).
+fn startup_target(args: &[std::ffi::OsString]) -> Option<PathBuf> {
     let mut literal = false;
     for arg in args {
-        if literal || !arg.starts_with('-') {
+        if literal || !arg.as_encoded_bytes().starts_with(b"-") {
             return Some(PathBuf::from(arg));
         }
         if arg == "--" {
@@ -131,7 +134,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // A path on the command line (or from "Open with…") opens as the first target.
-    let open: Option<PathBuf> = startup_target(&args);
+    let open: Option<PathBuf> = startup_target(&launch_args);
     // The window app has no console: what goes wrong before (or instead of) a window is kept in
     // desktop.log beside the settings, so a start that shows nothing leaves a trace.
     log_to_file();
@@ -622,12 +625,24 @@ mod graphics_tests {
 
     #[test]
     fn startup_target_preserves_option_looking_filenames_after_a_delimiter() {
-        let target = |words: &[&str]| startup_target(&words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>());
+        let target = |words: &[&str]| startup_target(&words.iter().map(std::ffi::OsString::from).collect::<Vec<_>>());
         assert_eq!(target(&["--", "--report.txt"]), Some(PathBuf::from("--report.txt")));
         assert_eq!(target(&["report.txt", "--", "-V"]), Some(PathBuf::from("report.txt")));
         assert_eq!(target(&["--", "--"]), Some(PathBuf::from("--")));
         assert_eq!(target(&["--"]), None);
         assert_eq!(target(&["--other", "report.txt"]), Some(PathBuf::from("report.txt")));
+    }
+
+    /// A name that isn't UTF-8 is kept whole, so the app refuses it rather than opening what a
+    /// lossy copy names (#3073).
+    #[cfg(unix)]
+    #[test]
+    fn startup_target_keeps_a_name_that_is_not_text_whole() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"bad\xff.bin");
+        let target = startup_target(&["--x".into(), name.to_os_string()]).unwrap();
+        assert_eq!(target.as_os_str(), name);
+        assert!(target.to_str().is_none());
     }
 
     /// A panic before the window showed becomes the error the start-failure dialog shows: wgpu's

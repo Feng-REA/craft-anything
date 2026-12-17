@@ -1564,6 +1564,11 @@ impl CraftApp {
     /// workspace's `investigation.cany` before opening the target (#2341).
     pub(crate) fn open_path_with(&mut self, path: PathBuf, detach_workspace: bool) {
         let path = if path.is_absolute() { path } else { std::env::current_dir().map(|d| d.join(&path)).unwrap_or(path) };
+        // Refused before anything starts: a lossy copy of the name could open another file.
+        let text = match tool_path(&path, Named::FileOrFolder) {
+            Ok(text) => text.to_string(),
+            Err(why) => return self.toast(why, true),
+        };
         let engine = self.engine.clone();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         self.toast(i18n::trf("Opening {name}…", &[("name", &name)]), false);
@@ -1571,7 +1576,7 @@ impl CraftApp {
             if detach_workspace {
                 engine.session().detach_workspace_investigation();
             }
-            let params = json!({"path": path.to_string_lossy()});
+            let params = json!({"path": text});
             let result = engine.call("core_target_open", params, CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone())).map(|o| match o {
                 ToolOutput::Value(v) => v,
                 ToolOutput::Evidence(e) => serde_json::to_value(*e).unwrap_or(Value::Null),
@@ -2036,8 +2041,9 @@ impl CraftApp {
             );
             let Some(h) = picked else { return Ok(Done::Wrote { what: "report".into(), path: None }) };
             let path = h.path().to_path_buf();
-            // Written by the core_report_save tool, as any other client would.
-            let params = json!({"path": path.display().to_string(), "text": md});
+            // Written by the core_report_save tool, as any other client would. A name that
+            // isn't text is refused: a lossy copy could write over another file.
+            let params = json!({"path": tool_path(&path, Named::File)?, "text": md});
             engine.call("core_report_save", params, CallOptions::new(Caller::Ui)).map_err(|e| e.message)?;
             Ok(Done::Wrote { what: "report".into(), path: Some(path) })
         });
@@ -2460,7 +2466,11 @@ impl CraftApp {
                         Pick::SavePicture => game_files::save_to(self, path),
                         Pick::AgentProgram => {
                             if let Some(name) = self.picking_program_for.take() {
-                                self.set_agent_program(&name, Some(path.display().to_string()));
+                                // A lossy copy of the name could start another program.
+                                match tool_path(&path, Named::File) {
+                                    Ok(program) => self.set_agent_program(&name, Some(program.to_string())),
+                                    Err(why) => self.toast(why, true),
+                                }
                             }
                         } // Several files: these come back as Done::Pictures / Done::ToAttach.
                         Pick::Pictures | Pick::Attach => {}
@@ -3011,6 +3021,28 @@ impl eframe::App for CraftApp {
             }
         }
     }
+}
+
+/// What a picked or dropped path names, for the words of its refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Named {
+    File,
+    Folder,
+    FileOrFolder,
+}
+
+/// A path as the text a tool takes, or what to tell the person when it isn't text (#3073).
+///
+/// Tools take paths as JSON strings. On Linux a name from a file dialog or a drop can hold bytes
+/// that aren't UTF-8, and a lossy copy swaps them for U+FFFD, which can name another file: one
+/// that would be opened, or overwritten. Such a path is refused instead. Paths only shown to the
+/// person may stay lossy.
+pub(crate) fn tool_path(path: &Path, named: Named) -> Result<&str, String> {
+    path.to_str().ok_or_else(|| match named {
+        Named::File => tr("That file's name has characters Craft Anything can't read. Pick another file."),
+        Named::Folder => tr("That folder's name has characters Craft Anything can't read. Pick another folder."),
+        Named::FileOrFolder => tr("That name has characters Craft Anything can't read. Pick another file or folder."),
+    })
 }
 
 /// Short display of a path for recents.
@@ -3851,5 +3883,90 @@ mod backend_snapshot_tests {
             app2.state.chat.iter().any(|item| matches!(item, ChatItem::User(t) if t == "First workbench")),
             "switching conversation mode must not clear existing chat history"
         );
+    }
+}
+
+/// A path whose name isn't UTF-8 never reaches a tool as a lossy copy (#3073).
+#[cfg(all(test, unix))]
+mod non_utf8_path_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn bad(dir: &Path) -> PathBuf {
+        dir.join(OsStr::from_bytes(b"bad\xff.bin"))
+    }
+
+    fn running(app: &CraftApp) -> usize {
+        app.jobs.running().count()
+    }
+
+    fn last_error(app: &CraftApp) -> Option<&str> {
+        app.state.toasts.iter().rev().find(|(_, error)| *error).map(|(text, _)| text.as_str())
+    }
+
+    #[test]
+    fn the_helper_refuses_a_name_that_is_not_text_and_passes_one_that_is() {
+        let d = tempfile::tempdir().unwrap();
+        let why = tool_path(&bad(d.path()), Named::File).unwrap_err();
+        assert!(why.contains("can't read"), "{why}");
+        assert!(tool_path(&bad(d.path()), Named::Folder).unwrap_err().contains("folder"));
+        let good = d.path().join("good.bin");
+        assert_eq!(tool_path(&good, Named::FileOrFolder), Ok(good.to_str().unwrap()));
+    }
+
+    #[test]
+    fn opening_a_name_that_is_not_text_says_so_and_starts_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        let before = running(&app);
+        app.open_path(bad(d.path()));
+        assert_eq!(running(&app), before, "no open job may start");
+        assert_eq!(last_error(&app), Some("That name has characters Craft Anything can't read. Pick another file or folder."));
+        // A dropped file takes the same way in.
+        app.state.toasts.clear();
+        app.open_path_with(bad(d.path()), false);
+        assert_eq!(running(&app), before);
+        assert!(last_error(&app).is_some());
+    }
+
+    #[test]
+    fn opening_a_name_that_is_text_starts_the_open() {
+        let d = tempfile::tempdir().unwrap();
+        let good = d.path().join("good.bin");
+        std::fs::write(&good, b"hello").unwrap();
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        let before = running(&app);
+        app.open_path(good);
+        assert_eq!(running(&app), before + 1);
+        assert_eq!(last_error(&app), None);
+    }
+
+    #[test]
+    fn saving_a_picture_under_a_name_that_is_not_text_writes_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.state.game.pending = Some(crate::state::PendingPicture {
+            archive: d.path().join("a.pak").display().to_string(),
+            kind: "unreal_pak".into(),
+            item: json!({"path": "T.uasset"}),
+            name: "T.png".into(),
+        });
+        let before = running(&app);
+        game_files::save_to(&mut app, bad(d.path()));
+        assert_eq!(running(&app), before, "no export may start");
+        assert_eq!(last_error(&app), Some("That file's name has characters Craft Anything can't read. Pick another file."));
+        assert!(std::fs::read_dir(d.path()).unwrap().next().is_none(), "nothing written");
+    }
+
+    #[test]
+    fn a_game_folder_whose_name_is_not_text_is_not_looked_through() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        let before = running(&app);
+        game_files::folder_picked(&mut app, bad(d.path()));
+        assert_eq!(running(&app), before);
+        assert!(app.state.game.folder.is_none());
+        assert_eq!(last_error(&app), Some("That folder's name has characters Craft Anything can't read. Pick another folder."));
     }
 }
