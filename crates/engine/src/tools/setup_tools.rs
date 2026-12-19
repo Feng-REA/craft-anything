@@ -217,7 +217,7 @@ pub struct RemovePluginParams {
     pub id: String,
 }
 
-fn save_settings(ctx: &mut Ctx<'_>, next: Settings) -> Result<String, ToolError> {
+fn save_settings(ctx: &mut Ctx<'_>, mut next: Settings) -> Result<String, ToolError> {
     let path = ctx.session.config_dir().join("config.toml");
     next.save_to(&path)?;
     ctx.session.settings = next;
@@ -636,12 +636,13 @@ pub fn with_setting(settings: &Settings, key: &str, value: Value) -> Result<Sett
     // Not part of the saved settings, so the round trip above drops them: keep this session's.
     next.engines.only_configured = settings.engines.only_configured;
     next.not_loaded.clone_from(&settings.not_loaded);
+    next.saved.clone_from(&settings.saved);
     Ok(next)
 }
 
 fn settings_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SetParams = parse_params(params)?;
-    let next = with_setting(&ctx.session.settings, &p.key, p.value)?;
+    let mut next = with_setting(&ctx.session.settings, &p.key, p.value)?;
     let path = ctx.session.config_dir().join("config.toml");
     next.save_to(&path)?;
     ctx.session.settings = next;
@@ -665,6 +666,23 @@ mod tests {
         assert!(with_setting(&s, "version", json!(9)).is_err());
         assert!(with_setting(&s, "auto_mode.inner", json!(1)).is_err());
         assert!(with_setting(&s, "", json!(1)).is_err());
+    }
+
+    /// R5.2: the renderer is chosen without the app, by the word the app's start reads; a word the
+    /// app doesn't know is refused, and a config from before the choice draws as it always did.
+    #[test]
+    fn the_renderer_is_chosen_by_its_word_and_older_configs_draw_automatically() {
+        use crate::settings::RendererChoice;
+        let old = crate::settings::read_settings("version = 3\ntheme = \"studio\"\n").unwrap();
+        assert_eq!(old.renderer, RendererChoice::Automatic);
+        for choice in RendererChoice::ALL {
+            let set = with_setting(&old, "renderer", json!(choice.name())).unwrap();
+            assert_eq!(set.renderer, choice);
+            assert_eq!(serde_json::to_value(&set).unwrap()["renderer"], json!(choice.name()), "settings_show shows the same word");
+            let saved = crate::settings::read_settings(&toml::to_string(&set).unwrap()).unwrap();
+            assert_eq!(saved.renderer, choice, "config.toml keeps it");
+        }
+        assert!(with_setting(&old, "renderer", json!("metal")).is_err());
     }
 
     /// Changing a setting rebuilds the settings from their saved form, which has no room for why

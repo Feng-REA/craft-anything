@@ -259,6 +259,11 @@ pub trait AgentAdapter: Send + Sync {
     fn sign_in_fix(&self) -> Option<String> {
         None
     }
+    /// The arguments that stop one run once it has spent `usd` (R5.3), for an agent that takes such
+    /// a cap. `None`: it takes none, and is only checked between turns.
+    fn budget_args(&self, _usd: f64) -> Option<Vec<String>> {
+        None
+    }
     /// Whether what a build needs from this computer is there, for an agent that's handed our tool
     /// server, checked before a build starts. An agent that isn't handed it has nothing to check.
     /// `stop` ends the check when the person stops the build.
@@ -469,6 +474,61 @@ fn session_full(v: &Value) -> bool {
     v.get("result").and_then(Value::as_str).is_some_and(|r| r.trim().starts_with(SESSION_FULL))
 }
 
+/// The limit windows in a Claude Code `rate_limit_info`. Its shape was read from Claude Code
+/// 2.1.332's own message schema: `status` (`allowed`, `allowed_warning`, `rejected`), and optional
+/// `rateLimitType`, `utilization` (fraction used) and `resetsAt` (Unix seconds) for the window it
+/// names; `unifiedWindows` (marked internal there) may add the other windows as
+/// `{utilization, resetsAt, status?}`. Every field is optional here and one of the wrong type is
+/// left out, so a newer or older Claude Code gives what it can and never fails the turn. A window
+/// needs a name (an empty one is left out in both places), and at most
+/// [`MAX_LIMIT_WINDOWS`](craft_anything_engine::workspace::MAX_LIMIT_WINDOWS) are returned, the
+/// top-level one first, since the event is about it.
+pub(crate) fn claude_limit_windows(info: &Value) -> Vec<craft_anything_engine::workspace::LimitWindow> {
+    use craft_anything_engine::workspace::{LimitStatus, LimitWindow, MAX_LIMIT_WINDOWS};
+    // Window names are Claude Code's identifiers; anything longer isn't one.
+    const MAX_NAME: usize = 64;
+    let named = |name: &str| !name.is_empty() && name.len() <= MAX_NAME;
+    let status = |v: &Value| match v.get("status").and_then(Value::as_str) {
+        Some("allowed") => LimitStatus::Allowed,
+        Some("allowed_warning") => LimitStatus::Warning,
+        Some("rejected") => LimitStatus::Rejected,
+        _ => LimitStatus::Unknown,
+    };
+    let window = |name: &str, v: &Value| LimitWindow {
+        window: name.to_string(),
+        status: status(v),
+        used: v.get("utilization").and_then(Value::as_f64).filter(|u| u.is_finite() && *u >= 0.0),
+        resets_at: v.get("resetsAt").and_then(Value::as_u64),
+    };
+    let mut out: Vec<LimitWindow> = Vec::new();
+    if let Some(windows) = info.get("unifiedWindows").and_then(Value::as_object) {
+        for (name, v) in windows.iter().filter(|(name, v)| named(name) && v.is_object()).take(MAX_LIMIT_WINDOWS) {
+            out.push(window(name, v));
+        }
+    }
+    // The top level is the window the event is about, with the status the server sent for it.
+    // Like its figures, a status it doesn't give (missing, of the wrong type or unknown here)
+    // leaves the one `unifiedWindows` gave.
+    if let Some(name) = info.get("rateLimitType").and_then(Value::as_str).filter(|n| named(n)) {
+        let top = window(name, info);
+        match out.iter_mut().find(|w| w.window == name) {
+            Some(known) => {
+                if top.status != LimitStatus::Unknown {
+                    known.status = top.status;
+                }
+                known.used = top.used.or(known.used);
+                known.resets_at = top.resets_at.or(known.resets_at);
+            }
+            None => {
+                // It goes first and is always kept: the last unified window gives way for it.
+                out.insert(0, top);
+                out.truncate(MAX_LIMIT_WINDOWS);
+            }
+        }
+    }
+    out
+}
+
 /// Claude Code in headless mode (flags checked against `claude --help`).
 #[derive(Default)]
 pub struct ClaudeCode {
@@ -611,6 +671,10 @@ impl AgentAdapter for ClaudeCode {
                 if info.and_then(|i| i.get("status")).and_then(Value::as_str) == Some("rejected") {
                     let kind = info.and_then(|i| i.get("rateLimitType")).and_then(Value::as_str).unwrap_or_default().to_string();
                     p.plan_limit = Some((kind, info.and_then(|i| i.get("resetsAt")).and_then(Value::as_u64)));
+                }
+                let windows = info.map(claude_limit_windows).unwrap_or_default();
+                if !windows.is_empty() {
+                    out.push(AgentEvent::PlanUsage { windows });
                 }
             }
             "assistant" => {
@@ -771,6 +835,11 @@ impl AgentAdapter for ClaudeCode {
 
     fn sign_in_fix(&self) -> Option<String> {
         sign_in_hint_in("login", in_flatpak(), self.folder.as_deref())
+    }
+
+    /// `--max-budget-usd`, which its `--help` lists for print mode (`-p`, as every run here is).
+    fn budget_args(&self, usd: f64) -> Option<Vec<String>> {
+        Some(vec!["--max-budget-usd".into(), format!("{usd:.2}")])
     }
 
     /// The session under Claude Code's own folder (see [`claude_session_file`]).
@@ -1059,6 +1128,14 @@ impl AgentAdapter for Codex {
         for tool in craft_anything_engine::AGENT_APP_PREAPPROVED_TOOLS {
             v.extend(["-c".into(), format!("mcp_servers.{MCP_NAME}.tools.{tool}.approval_mode=\"approve\"")]);
         }
+        // Builders: build_checklist only reports plan progress (some Codex versions have no plan
+        // tool). build_command_run goes through our own approval (Clean room, the policy, Auto
+        // mode) as for any builder; unapproved, `codex exec` refuses it and can't build (#1867).
+        if cx.builder {
+            for tool in ["build_checklist", "build_command_run"] {
+                v.extend(["-c".into(), format!("mcp_servers.{MCP_NAME}.tools.{tool}.approval_mode=\"approve\"")]);
+            }
+        }
         if let Some(m) = &cx.options.cli_model {
             v.extend(["-m".into(), m.clone()]);
         }
@@ -1093,6 +1170,11 @@ impl AgentAdapter for Codex {
         let it = item.get("type").and_then(Value::as_str).unwrap_or_default();
         let id = item.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
         match (t, it) {
+            ("item.started" | "item.updated" | "item.completed", "todo_list") => {
+                if let Some(steps) = codex_plan(&item) {
+                    out.push(AgentEvent::PlanUpdated { steps });
+                }
+            }
             ("item.completed", "agent_message") => {
                 out.push(AgentEvent::TextDelta { text: format!("{}\n", item.get("text").and_then(Value::as_str).unwrap_or_default()) })
             }
@@ -1143,6 +1225,23 @@ impl AgentAdapter for Codex {
         }
         out
     }
+}
+
+/// Exec checklist snapshots carry only text and a completion flag, not an active step.
+/// Even `item.completed` must preserve each flag: ending the item need not finish its steps.
+/// Reject a malformed snapshot as a whole so it cannot erase part of the previous checklist.
+/// Wire format: <https://takopi.dev/reference/runners/codex/exec-json-cheatsheet/#todo_list-itemstarted-itemupdated-and-itemcompleted>.
+fn codex_plan(item: &Value) -> Option<Vec<craft_anything_engine::feed::PlanStep>> {
+    use craft_anything_engine::feed::{PlanStatus, PlanStep};
+    item.get("items")?
+        .as_array()?
+        .iter()
+        .map(|step| {
+            let text = step.get("text")?.as_str()?.to_string();
+            let completed = step.get("completed")?.as_bool()?;
+            Some(PlanStep { doing: text.clone(), text, status: if completed { PlanStatus::Done } else { PlanStatus::Todo } })
+        })
+        .collect()
 }
 
 /// The models `codex debug models` lists for people to pick (`visibility: "list"`), in its own

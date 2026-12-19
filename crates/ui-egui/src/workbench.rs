@@ -119,6 +119,9 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin { left: 8, right: 10, top: 4, bottom: 8 }))
         .show_collapsible(ui, &mut open, |ui| crate::guard_ui(ui, "bottom", |ui| bottom(app, ui)));
     app.state.bottom_open = open;
+    widgets::name_resize_handle(ui, "wb-rail", &tr("Resize the list"));
+    widgets::name_resize_handle(ui, "wb-right", &tr("Resize the side panel"));
+    widgets::name_resize_handle(ui, "wb-console", &tr("Resize the console"));
     if !app.state.bottom_open {
         egui::Panel::bottom("wb-bottom-closed").exact_size(30.0).frame(egui::Frame::new().fill(t.chrome).inner_margin(theme::pad::CHIP)).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -362,7 +365,7 @@ fn saved_row(ui: &mut Ui, r: &Value, selected: bool) -> bool {
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, t.radius_sm, t.hover);
     }
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &summary));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &summary));
     widgets::focus_ring(ui, &resp, rect);
     let clip = rect.shrink2(Vec2::new(6.0, 0.0));
     let x = rect.left() + 8.0;
@@ -406,7 +409,7 @@ fn list_row(ui: &mut Ui, r: &Value, selected: bool, h: f32) -> bool {
     }
     let name = row_name(r).unwrap_or_else(|| truncate(&r.to_string(), 80));
     let addr = row_address(r);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &name));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name));
     let x = rect.left() + 8.0;
     if let Some(a) = &addr {
         let g = ui.painter().layout_no_wrap(a.clone(), theme::mono(theme::TINY), if selected { t.accent_ink } else { t.text_faint });
@@ -501,7 +504,7 @@ fn tab_strip(ui: &mut Ui, tabs: &[(&str, &str)], selected: usize) -> Option<usiz
                 let g = widgets::label_galley(ui, &tr(title), theme::CAPTION, t.text);
                 let w = if icons_only { 34.0 } else { width(ui, title, icon) };
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), egui::Sense::click());
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, tr(title)));
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tr(title)));
                 let resp = if icons_only {
                     // The title on hover, and while the tab has keyboard focus (its ring is showing), so
                     // a keyboard user can read which tab it is.
@@ -788,7 +791,7 @@ fn hex_view(app: &mut CraftApp, ui: &mut Ui) {
         widgets::empty_state(ui, "folder", "A folder has no bytes of its own", "Open one of the files inside it to see its bytes.");
         return;
     }
-    let goto_id = ui.id().with("hex-goto");
+    let goto_id = ui.scope_id().with("hex-goto");
     let mut goto: String = ui.data_mut(|d| d.get_temp::<String>(goto_id).unwrap_or_default());
     let mut scroll_to: Option<usize> = None;
     ui.horizontal(|ui| {
