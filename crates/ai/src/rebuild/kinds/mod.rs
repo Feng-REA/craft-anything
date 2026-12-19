@@ -69,6 +69,46 @@ fn is_complement_case(w: &str) -> bool {
     ENDINGS.iter().any(|e| w.ends_with(e))
 }
 
+/// What a Polish request asks for, when it names a game, a website or an app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolishThing {
+    Game,
+    Website,
+    App,
+}
+
+/// The thing a Polish request asks to build. Polish marks it by case: the thing itself is in the
+/// nominative or accusative (*gra*, *grę*, *stronę internetową*), a source or topic in another
+/// case (*z tej gry*, *o grach*). The first thing named in those two cases wins, so *Zrób z tej
+/// gry stronę internetową* is a website and *Stwórz grę o nazwie Strona internetowa* a game. With
+/// none, any form of a game or website word decides.
+fn polish_thing(cx: &DetectCx) -> Option<PolishThing> {
+    let words: Vec<&str> = cx.words.split_whitespace().collect();
+    let web_after = |i: usize| words.get(i + 1).is_some_and(|n| n.starts_with("internetow") || *n == "www");
+    let head = words.iter().enumerate().find_map(|(i, w)| match *w {
+        // *gra* is also "plays": *odtwarzacz, który gra muzykę* is no game.
+        "gra" => {
+            let verb = i.checked_sub(1).and_then(|p| words.get(p)).is_some_and(|p| matches!(*p, "który" | "która" | "które" | "co" | "nie"))
+                || words.get(i + 1) == Some(&"się");
+            (!verb).then_some(PolishThing::Game)
+        }
+        "grę" => Some(PolishThing::Game),
+        // *strona* alone is also a side or a page of a book.
+        "strona" | "stronę" if web_after(i) || words.get(i + 1) == Some(&"dla") => Some(PolishThing::Website),
+        "witryna" | "witrynę" => Some(PolishThing::Website),
+        "aplikacja" | "aplikację" | "apka" | "apkę" => Some(PolishThing::App),
+        _ => None,
+    });
+    head.or_else(|| {
+        words.iter().enumerate().find_map(|(i, w)| match *w {
+            "strony" | "stronie" | "stroną" | "stron" if web_after(i) => Some(PolishThing::Website),
+            "witryny" | "witrynie" | "witryną" => Some(PolishThing::Website),
+            "gry" | "grze" | "grą" | "gier" => Some(PolishThing::Game),
+            _ => None,
+        })
+    })
+}
+
 /// What the brief is written from.
 pub struct BriefCx<'a> {
     pub ws: &'a Workspace,

@@ -199,6 +199,35 @@ fn thai_requests_keep_their_project_kind() {
 }
 
 #[test]
+fn polish_requests_keep_their_project_kind() {
+    for request in ["Prosta gra w węża", "Na przykład: ta sama gra z tabelą wyników", "Stwórz grę, w którą gra się tak samo", "Stwórz prostszą wersję tej gry"]
+    {
+        assert_eq!(choose(request, &TargetRef::None), ("game", "Unity"), "{request}");
+    }
+    for request in [
+        "Strona internetowa mojej piekarni",
+        "Na przykład: odtwórz tę stronę internetową",
+        "Zrób stronę dla mojej piekarni",
+        "Kopia tej strony internetowej",
+        "Witryna o grach",
+    ] {
+        assert_eq!(choose(request, &TargetRef::None), ("website", stacks::BUILDERS_CHOICE), "{request}");
+    }
+    // The thing to build decides, not its source, topic or name.
+    assert_eq!(choose("Zrób z tej gry stronę internetową", &TargetRef::None).0, "website");
+    assert_eq!(choose("Stwórz grę o nazwie Strona internetowa", &TargetRef::None).0, "game");
+    // "gra" is also the verb "plays", and "strona" a page or a side.
+    for request in [
+        "Ta sama aplikacja, ale prostsza",
+        "Odtwarzacz, który gra muzykę",
+        "Aplikacja do blokowania stron internetowych",
+        "Program pokazujący, która strona książki jest otwarta",
+    ] {
+        assert_eq!(choose(request, &TargetRef::None).0, "app", "{request}");
+    }
+}
+
+#[test]
 fn estonian_requests_keep_their_project_kind() {
     for request in ["Lihtne usumäng", "Sama mäng, aga edetabeliga", "Loo mäng, mis mängib nii", "Loo mänge lastele"] {
         assert_eq!(choose(request, &TargetRef::None), ("game", "Unity"), "{request}");
