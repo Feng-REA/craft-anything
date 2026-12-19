@@ -760,9 +760,10 @@ pub struct CraftApp {
     chat_failed: bool,
     /// The person stopped the answer being worked on.
     chat_stopped: bool,
-    /// A message was sent and the end of its answer hasn't arrived. An AI can stop counting as
-    /// busy a moment before or after it says so.
-    chat_waiting: bool,
+    /// Messages sent whose answers haven't reported their end. An AI can stop counting as busy a
+    /// moment before or after it says so, and one answer's end can arrive after the next message
+    /// is sent, so this counts instead of being a flag.
+    chat_pending: u32,
     /// Jobs whose result goes into the conversation (a first look, an answer without an AI):
     /// what the Ask screen waits on and its Stop cancels.
     chat_jobs: Vec<u64>,
@@ -912,7 +913,7 @@ impl CraftApp {
             system_notices: false,
             chat_failed: false,
             chat_stopped: false,
-            chat_waiting: false,
+            chat_pending: 0,
             view_dirty: true,
             last_view: None,
             applied_theme: None,
@@ -1936,7 +1937,10 @@ impl CraftApp {
                 None => sent,
             };
             self.raw.record_sent(&raw_view::console_agent(self.state.backend.as_deref()), &sent);
-            self.chat_waiting = true;
+            // One that is refused while an answer is still being worked on never ends of its own.
+            if !c.is_busy() {
+                self.chat_pending = self.chat_pending.saturating_add(1);
+            }
             c.send(&sent);
             return;
         }
@@ -1956,7 +1960,7 @@ impl CraftApp {
     pub fn stop(&mut self) {
         if let Some(c) = self.conversation.as_mut() {
             // Not one whose end has arrived: there is nothing left to keep quiet about.
-            self.chat_stopped |= self.chat_waiting && c.is_busy();
+            self.chat_stopped |= self.chat_pending > 0 && c.is_busy();
             c.stop();
         }
         for id in &self.chat_jobs {
@@ -1980,6 +1984,10 @@ impl CraftApp {
             return;
         }
         self.raw.record(&raw_view::console_agent(self.state.backend.as_deref()), &events);
+        // A send the AI refused (its worker is gone) reports an error and then nothing: no end
+        // will come for it, and the error isn't part of the next answer.
+        let refused =
+            !c.is_busy() && events.iter().any(|e| matches!(e, AgentEvent::Error { .. })) && !events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. }));
         for e in events {
             chat::apply_event(&mut self.state.chat, e.clone());
             match e {
@@ -1993,7 +2001,7 @@ impl CraftApp {
                     // Here, not from "busy" between two frames: a short answer can begin and end in one.
                     // A turn ends this way whatever happened, so an error in it is told apart.
                     let failed = std::mem::take(&mut self.chat_failed);
-                    self.chat_waiting = false;
+                    self.chat_pending = self.chat_pending.saturating_sub(1);
                     // Nothing to say about one the person stopped: they're here.
                     if !std::mem::take(&mut self.chat_stopped) {
                         self.notices.push(if failed { i18n::tr("The answer ended with an error.") } else { i18n::tr("The answer is ready.") });
@@ -2010,6 +2018,10 @@ impl CraftApp {
                 }
                 _ => {}
             }
+        }
+        if refused {
+            self.chat_pending = self.chat_pending.saturating_sub(1);
+            self.chat_failed = false;
         }
     }
 
@@ -2651,7 +2663,7 @@ impl CraftApp {
         // (`RunOptions::wake`), so only a slow check covers them.
         if self.view_dirty || self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() || !self.ending.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if self.runs.any_busy() || (self.chat_waiting && self.conversation.is_some()) {
+        } else if self.runs.any_busy() || (self.chat_pending > 0 && self.conversation.is_some()) {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         // Dropped pictures go to the prompt box on Make or a project (videos too, on a project);
@@ -3915,6 +3927,32 @@ mod notice_tests {
         }
     }
 
+    /// Idle until a message is sent, then busy until each batch has been handed out, as an AI is.
+    struct AnswerAfterSend {
+        batches: Vec<Vec<AgentEvent>>,
+        sent: bool,
+    }
+
+    impl AnswerAfterSend {
+        fn new(batches: Vec<Vec<AgentEvent>>) -> Box<Self> {
+            Box::new(Self { batches, sent: false })
+        }
+    }
+
+    impl Conversation for AnswerAfterSend {
+        fn send(&mut self, _text: &str) {
+            self.sent = true;
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            if self.batches.is_empty() { Vec::new() } else { self.batches.remove(0) }
+        }
+        fn answer_consent(&mut self, _call_id: &str, _allow: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            self.sent && !self.batches.is_empty()
+        }
+    }
+
     #[test]
     fn a_turn_with_an_error_is_not_announced_as_ready() {
         let done =
@@ -3938,7 +3976,7 @@ mod notice_tests {
         let done =
             AgentEvent::TurnDone { backend: "x".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false, cost_usd: None, cost_is_estimate: false };
         let mut app = demo::app(demo::engine(Mode::Beginner, true));
-        app.conversation = Some(Box::new(Answer(vec![vec![done]])));
+        app.conversation = Some(AnswerAfterSend::new(vec![vec![done]]));
         app.send("go", false);
         app.stop();
         app.poll_conversation();
@@ -3973,6 +4011,52 @@ mod notice_tests {
         fn is_busy(&self) -> bool {
             false
         }
+    }
+
+    /// An AI that is idle and refuses every message after saying so, as a gone worker does.
+    struct Refusing(Vec<AgentEvent>);
+
+    impl Conversation for Refusing {
+        fn send(&mut self, _text: &str) {
+            self.0.push(AgentEvent::Error { message: "The worker is gone.".into(), remediation: None, log: None });
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            std::mem::take(&mut self.0)
+        }
+        fn answer_consent(&mut self, _call_id: &str, _allow: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_refused_message_does_not_keep_the_window_waiting_or_fail_the_next_answer() {
+        let done =
+            AgentEvent::TurnDone { backend: "x".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false, cost_usd: None, cost_is_estimate: false };
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        app.conversation = Some(Box::new(Refusing(Vec::new())));
+        app.send("go", false);
+        app.poll_conversation();
+        assert_eq!(app.chat_pending, 0, "nothing is coming for a refused message");
+        // The worker comes back: its answer is not told as a failure.
+        app.conversation = Some(Box::new(Answer(vec![vec![done]])));
+        app.send("again", false);
+        app.poll_conversation();
+        assert_eq!(app.notices, vec![i18n::tr("The answer is ready.")]);
+    }
+
+    #[test]
+    fn the_end_of_an_earlier_answer_does_not_clear_the_one_sent_after_it() {
+        let done =
+            AgentEvent::TurnDone { backend: "x".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: false, cost_usd: None, cost_is_estimate: false };
+        let mut app = demo::app(demo::engine(Mode::Beginner, true));
+        // The first answer's end is in the queue when the person sends the next message.
+        app.conversation = Some(AnswerAfterSend::new(vec![vec![done]]));
+        app.chat_pending = 1;
+        app.send("next", false);
+        app.poll_conversation();
+        assert_eq!(app.chat_pending, 1, "the next answer is still being waited for");
     }
 
     #[test]
