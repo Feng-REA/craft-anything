@@ -71,21 +71,38 @@ fn is_complement_case(w: &str) -> bool {
 
 /// The words of a Polish request, each with the number of its clause (a comma, a full stop or a
 /// new line ends one). A project's name is left out, from the word that introduces it to the end
-/// of that clause: *Build a website named Gra* names no game.
+/// of that clause, or of the quotes around it: *Build a website named "Hej, Gra"* names no game.
 fn polish_words(request: &str) -> Vec<(String, usize)> {
     let names = |w: &str| matches!(w, "named" | "called" | "titled" | "nazwie") || w.starts_with("nazwan") || w.starts_with("zatytułowan");
+    const QUOTES: &[char] = &['"', '\'', '„', '“', '”', '«', '»'];
+    const STOPS: &[char] = &[',', '.', ';', ':', '!', '?'];
     let (mut out, mut clause, mut name_in) = (Vec::new(), 0, None);
     for line in request.lines() {
+        let mut quoted = false;
         for token in line.split_whitespace() {
+            let mut introduces = false;
             for word in stacks::words(token).split_whitespace() {
                 if names(word) {
-                    name_in = Some(clause);
+                    (name_in, introduces) = (Some(clause), true);
                 }
                 if name_in != Some(clause) {
                     out.push((word.to_string(), clause));
                 }
             }
-            if token.trim_end_matches(['"', '\'', '”', '»', ')']).ends_with([',', '.', ';', ':', '!', '?']) {
+            if introduces {
+                continue; // *o nazwie: Gra*
+            }
+            if name_in == Some(clause) {
+                quoted |= token.starts_with(QUOTES);
+                if quoted {
+                    if token.trim_end_matches(STOPS).ends_with(QUOTES) {
+                        quoted = false;
+                        clause += 1;
+                    }
+                    continue;
+                }
+            }
+            if token.trim_end_matches(QUOTES).trim_end_matches(')').ends_with(STOPS) {
                 clause += 1;
             }
         }
@@ -96,12 +113,47 @@ fn polish_words(request: &str) -> Vec<(String, usize)> {
 
 /// Whether the *gra* after these words of its clause is the verb "plays" rather than "a game":
 /// after *nie*, or after a relative word or *niech* (*który czasem gra muzykę*, *niech gra
-/// muzykę*), unless a word between them makes it a noun (*co wygląda jak gra*, *niech to będzie
+/// muzykę*), unless a word between them makes it a noun (*co wygląda jak gra*, *niech powstanie
 /// gra*).
 fn gra_is_a_verb(before: &[&str]) -> bool {
-    const NOUN_FOLLOWS: &[&str] = &["jak", "jako", "niż", "to", "ta", "jest", "będzie", "była", "jaka"];
-    let opens = |w: &&str| w.starts_with("któr") || matches!(*w, "co" | "niech");
+    const NOUN_FOLLOWS: &[&str] = &["jak", "jako", "niż", "to", "ta", "jest", "będzie", "bedzie", "była", "jaka", "powstanie", "powstała"];
+    let opens = |w: &&str| w.starts_with("któr") || w.starts_with("ktor") || matches!(*w, "co" | "niech");
     before.last() == Some(&"nie") || before.iter().rposition(opens).is_some_and(|i| !before[i..].iter().any(|w| NOUN_FOLLOWS.contains(w)))
+}
+
+/// Where a Polish request says what something is to become: *przerób grę na [prostą] stronę*
+/// or *gra ma być [prostą] stroną*. Gives the positions a thing in that role can be at.
+fn becomes_at(words: &[&str]) -> Vec<usize> {
+    const TURN: &[&str] = &[
+        "przerób",
+        "przerobić",
+        "przeróbcie",
+        "zamień",
+        "zamienić",
+        "zmień",
+        "zmienić",
+        "przekształć",
+        "przekształcić",
+        "przekonwertuj",
+        "przerob",
+        "przerobic",
+        "zamien",
+        "zamienic",
+        "zmien",
+        "zmienic",
+        "przeksztalc",
+        "przeksztalcic",
+    ];
+    let turn = words.iter().position(|w| TURN.contains(w));
+    let mut at = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        if matches!(*w, "być" | "będzie" | "byc" | "bedzie") || (matches!(*w, "na" | "w") && turn.is_some_and(|t| t < i)) {
+            // Adjectives in between end in -ą in both cases (-a when typed without Polish letters).
+            let adjectives = words[i + 1..].iter().take_while(|w| w.ends_with(['ą', 'a'])).count();
+            at.extend(i + 1..=i + 1 + adjectives);
+        }
+    }
+    at
 }
 
 /// What a Polish request asks for, when it names a game, a website or an app.
@@ -116,12 +168,27 @@ enum PolishThing {
 /// nominative or accusative (*gra*, *grę*, *stronę internetową*), a source or topic in another
 /// case (*z tej gry*, *o grach*). The first thing named in those two cases wins, so *Zrób z tej
 /// gry stronę internetową* is a website and *Stwórz grę o nazwie Strona internetowa* a game. With
-/// none, any form of a game, website or app word decides. A project's name decides nothing, in
+/// none, any form of a game, website or app word decides. What something is to become beats both:
+/// *Przerób grę na stronę internetową* is a website. People also type without Polish letters
+/// (*przerob gre*); *gre* counts only beside a Polish verb, as GRE is also an exam. A project's name decides nothing, in
 /// Polish or in English: *Build a website named Gra* is a website.
 fn polish_thing(cx: &DetectCx) -> Option<PolishThing> {
     let clauses = polish_words(&cx.request);
     let words: Vec<&str> = clauses.iter().map(|(w, _)| w.as_str()).collect();
     let web_after = |i: usize| words.get(i + 1).is_some_and(|n| n.starts_with("internetow") || *n == "www");
+    const ASCII_VERBS: &[&str] = &["przerob", "zrob", "stworz", "zbuduj", "napisz", "zamien", "zmien", "odtworz", "chce", "potrzebuje"];
+    let gre = words.iter().any(|w| ASCII_VERBS.contains(w));
+    let becomes = becomes_at(&words).into_iter().find_map(|i| match *words.get(i)? {
+        "stronę" | "stroną" | "strone" if web_after(i) => Some(PolishThing::Website),
+        "witrynę" | "witryną" | "witryne" => Some(PolishThing::Website),
+        "aplikację" | "aplikacją" | "aplikacje" | "apkę" | "apką" | "apke" => Some(PolishThing::App),
+        "grę" | "grą" => Some(PolishThing::Game),
+        "gre" if gre => Some(PolishThing::Game),
+        _ => None,
+    });
+    if becomes.is_some() {
+        return becomes;
+    }
     let head = words.iter().enumerate().find_map(|(i, w)| match *w {
         // *gra* is also "plays": *odtwarzacz, który gra muzykę* is no game.
         "gra" => {
@@ -130,10 +197,11 @@ fn polish_thing(cx: &DetectCx) -> Option<PolishThing> {
             (!verb).then_some(PolishThing::Game)
         }
         "grę" => Some(PolishThing::Game),
+        "gre" if gre => Some(PolishThing::Game),
         // *strona* alone is also a side or a page of a book.
-        "strona" | "stronę" if web_after(i) || words.get(i + 1) == Some(&"dla") => Some(PolishThing::Website),
-        "witryna" | "witrynę" => Some(PolishThing::Website),
-        "aplikacja" | "aplikację" | "apka" | "apkę" => Some(PolishThing::App),
+        "strona" | "stronę" | "strone" if web_after(i) || words.get(i + 1) == Some(&"dla") => Some(PolishThing::Website),
+        "witryna" | "witrynę" | "witryne" => Some(PolishThing::Website),
+        "aplikacja" | "aplikację" | "aplikacje" | "apka" | "apkę" | "apke" => Some(PolishThing::App),
         _ => None,
     });
     head.or_else(|| {
