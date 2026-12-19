@@ -659,6 +659,15 @@ impl CraftApp {
                     self.view_dirty = true;
                 }
             }
+            // The run saved this stage's status as it said it. The project is read again from disk
+            // only when the run ends, so until then it would show the status the run before left,
+            // a Ready while the builder works (#3096).
+            if let RunEvent::Step { step, .. } = e {
+                let status = status_at(*step);
+                for w in self.workspace.iter_mut().chain(self.projects.iter_mut()).filter(|w| &w.root == root) {
+                    w.manifest.status = status;
+                }
+            }
             // The run saves its usage at each agent turn and when it ends; read it again then.
             if matches!(e, RunEvent::Ask(_)) {
                 self.asking.insert(root.clone());
@@ -1030,6 +1039,12 @@ pub enum Thumb {
     Missing,
 }
 
+/// How a step of the plan is shown. A step a run left open is "Stopped here" between runs (#504);
+/// while a run works it is still to do, not where that run stopped (#3096).
+fn plan_status_shown(status: PlanStatus, working: bool) -> PlanStatus {
+    if working && status == PlanStatus::Stopped { PlanStatus::Todo } else { status }
+}
+
 /// The open project's checklist, if the builder made one and the person hasn't folded it (#504).
 fn plan(feed: &[FeedItem]) -> Option<&[PlanStep]> {
     craft_anything_engine::feed::visible_plan(feed)
@@ -1102,9 +1117,10 @@ fn checklist(ui: &mut Ui, steps: &[PlanStep], t: &Tokens, began: Option<std::tim
         let list =
             egui::ScrollArea::vertical().id_salt("plan-steps").max_height(height).min_scrolled_height(height).auto_shrink([false, true]).show(ui, |ui| {
                 for s in steps {
+                    let status = plan_status_shown(s.status, began.is_some());
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
-                        match s.status {
+                        match status {
                             PlanStatus::Done => {
                                 ui.painter().circle_filled(r.center(), 7.0, t.success);
                                 icons::paint(ui, r.shrink(4.0), "check", theme::icon::XS, t.canvas);
@@ -1123,14 +1139,14 @@ fn checklist(ui: &mut Ui, steps: &[PlanStep], t: &Tokens, began: Option<std::tim
                             }
                         }
                         let text = RichText::new(&s.text).size(theme::BODY);
-                        let text = match s.status {
+                        let text = match status {
                             PlanStatus::Done => text.color(t.text_faint).strikethrough(),
                             PlanStatus::Doing => text.color(t.text).strong(),
                             PlanStatus::Todo => text.color(t.text_dim),
                             PlanStatus::Stopped => text.color(t.text_dim),
                         };
                         let resp = ui.add(egui::Label::new(text).wrap());
-                        if s.status == PlanStatus::Stopped {
+                        if status == PlanStatus::Stopped {
                             // Sighted users get the warning marker above; screen readers
                             // get the status through the accessible label and the text.
                             let name = format!("{}: {}", s.text, tr("Stopped here"));
@@ -1497,11 +1513,27 @@ fn asset_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
 /// Which step is current, from the feed and the project's status, and whether it's being worked
 /// on now (a paused or interrupted build shows where it stopped, not nothing).
 fn current_step(app: &CraftApp, ws: &Workspace) -> Option<(Step, bool)> {
-    if ws.manifest.status == Status::Ready {
+    let running = app.running();
+    // A run that is going isn't done, whatever the one before it saved (#3096).
+    if ws.manifest.status == Status::Ready && !running {
         return Some((Step::Done, false));
     }
     let last = app.state.feed.iter().rev().find_map(|i| if let FeedItem::Step { step, .. } = i { Some(*step) } else { None })?;
-    Some((last, app.running()))
+    // Before its first step, the last one in the feed is where the run before it ended.
+    if running && last == Step::Done {
+        return None;
+    }
+    Some((last, running))
+}
+
+/// The status a run saves as it says it is at `step` (`Worker::step`; Ready before Done).
+fn status_at(step: Step) -> Status {
+    match step {
+        Step::Study => Status::Inspecting,
+        Step::Build => Status::Building,
+        Step::Check => Status::Checking,
+        Step::Done => Status::Ready,
+    }
 }
 
 // ---- screen -----------------------------------------------------------------------------------
@@ -3146,6 +3178,66 @@ mod tests {
         app.settings.build.parallel = 1;
         app.runs = rebuild::RunSet::new(1).with_starter(runs.starter());
         app
+    }
+
+    /// Let workers finish and the runs report, without waiting on a deadline.
+    fn settle(app: &mut CraftApp) {
+        for _ in 0..50 {
+            app.take_finished_jobs();
+            app.poll_run();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// #3096: a follow-up to a project whose last build was Ready shows the run that is going: its
+    /// status, its stage and its plan, not the Ready, all-done stages and "Stopped here" the last
+    /// run left.
+    #[test]
+    fn a_follow_up_to_a_ready_project_shows_the_run_that_is_going() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Alpha", "A notes app", TargetRef::None).unwrap();
+        let root = ws.root.clone();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.open_workspace(ws.clone());
+        settle_conversation(&mut app);
+        // The last build: a plan it left open, then Ready, as a real run saves and says it.
+        app.resume(Some("Make notes".into()), Some("Make notes".into()), Vec::new());
+        let todos = serde_json::json!({"todos": [
+            {"content": "Write the list", "activeForm": "Writing the list", "status": "in_progress"},
+            {"content": "Add search", "activeForm": "Adding search", "status": "pending"},
+        ]});
+        let todo_write = RunEvent::Agent(AgentEvent::ToolStarted { call_id: "p".into(), tool: "TodoWrite".into(), input: todos });
+        assert!(runs.send(&root, todo_write));
+        Workspace::open(&root).unwrap().set_status(Status::Ready, "Ready.").unwrap();
+        assert!(runs.send(&root, RunEvent::Step { step: Step::Done, text: "Ready.".into() }));
+        assert!(runs.send(&root, RunEvent::Finished { ok: true, message: "Ready.".into(), paused: false }));
+        settle(&mut app);
+        let shown = app.workspace.clone().unwrap();
+        assert_eq!(shown.manifest.status, Status::Ready);
+        assert_eq!(current_step(&app, &shown), Some((Step::Done, false)), "a finished build is Ready");
+
+        // A follow-up: its builder works while the saved status is still the last run's Ready.
+        app.resume(Some("Make it blue".into()), Some("Make it blue".into()), Vec::new());
+        assert!(app.running());
+        let shown = app.workspace.clone().unwrap();
+        assert_ne!(current_step(&app, &shown).map(|(s, _)| s), Some(Step::Done), "before its first step, the run isn't Ready");
+        Workspace::open(&root).unwrap().set_status(Status::Building, "Getting the builder ready…").unwrap();
+        assert!(runs.send(&root, RunEvent::Step { step: Step::Build, text: "Getting the builder ready…".into() }));
+        settle(&mut app);
+        assert!(app.running(), "the builder is still working");
+        let shown = app.workspace.clone().unwrap();
+        let t = Tokens::get(&egui::Context::default());
+        assert_eq!(make::status_shown(&app, &shown, &t).0, "Building", "the status follows the run, not the last one's Ready");
+        assert_eq!(current_step(&app, &shown), Some((Step::Build, true)), "Build is the stage now, and Ready isn't done");
+        let listed = app.projects.iter().find(|w| w.root == root).cloned().unwrap();
+        assert_eq!(make::status_shown(&app, &listed, &t).0, "Building", "the project list says so too");
+        let steps = plan(&app.state.feed).unwrap();
+        assert!(steps.iter().any(|s| s.status == PlanStatus::Stopped), "the last run's plan is still the one in the feed");
+        assert!(steps.iter().all(|s| plan_status_shown(s.status, true) != PlanStatus::Stopped), "while a run works, no step of the plan says it stopped there");
+        assert_eq!(plan_status_shown(PlanStatus::Stopped, false), PlanStatus::Stopped, "between runs it still does (#504)");
+        runs.send(&root, RunEvent::Finished { ok: true, message: "Stopped".into(), paused: true });
+        app.runs.stop_all();
     }
 
     /// The side panel keeps to its width: a command time limit taken from Settings is long, and
