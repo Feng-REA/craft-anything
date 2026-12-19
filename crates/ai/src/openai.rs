@@ -66,7 +66,7 @@ pub const LOCAL_SERVERS: &[(&str, &str)] = &[
     ("Lemonade", "http://127.0.0.1:13305/api/v1"),
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenAi {
     /// For messages ("OpenAI", "OpenRouter", "Ollama"…).
     pub label: String,
@@ -176,6 +176,26 @@ impl ListedModel {
         let tools = m.get("supported_parameters").and_then(Value::as_array).map(|p| p.iter().any(|v| v.as_str() == Some("tools")));
         let context_length = m.get("context_length").and_then(Value::as_u64).filter(|n| *n > 0);
         Self { id: id.to_string(), free, tools, context_length }
+    }
+}
+
+impl std::fmt::Debug for OpenAi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAi")
+            .field("label", &self.label)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("model", &self.model)
+            .field("extra_headers", &self.extra_headers.iter().map(|(name, _)| *name).collect::<Vec<_>>())
+            .field("react", &self.react)
+            .field("auto_react", &self.auto_react)
+            .field("openrouter", &self.openrouter)
+            .field("stream_limit", &self.stream_limit)
+            .field("asks_window", &self.asks_window)
+            .field("answer_cap", &self.answer_cap)
+            .field("sends_effort", &self.sends_effort)
+            .field("on_this_network", &self.on_this_network)
+            .finish()
     }
 }
 
@@ -445,6 +465,8 @@ impl OpenAi {
         on_delta: &mut dyn FnMut(Delta),
         stop: &Stop,
     ) -> Result<TurnResult, ToolError> {
+        // Every compatibility retry enters here too, after the previous request may have stopped.
+        stop.check().map_err(|e| e.with_details(json!({ http::UNSENT_KEY: true })))?;
         let agent = http::stream_agent(self.stream_limit);
         let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
         let (body, call) = http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body_with(req, bound), count)
@@ -625,13 +647,22 @@ impl OpenAi {
 impl ChatModel for OpenAi {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
         let (mut unbounded, mut afforded) = (false, false);
+        let mut prior_unknown = false;
         let mut attempt = req.clone();
         loop {
             let bound = if unbounded { None } else { self.bound(req) };
-            let e = match self.stream_once(&attempt, bound, on_delta, stop) {
+            let mut e = match self.stream_once(&attempt, bound, on_delta, stop) {
                 Err(e) => e,
                 done => return done,
             };
+            // An unsent retry cannot erase the possible cost of an earlier attempt.
+            if prior_unknown
+                && e.code == ErrorCode::Cancelled
+                && let Some(Value::Object(details)) = e.details.as_mut()
+            {
+                details.remove(http::UNSENT_KEY);
+            }
+            prior_unknown |= !http::never_answered(&e);
             if !self.recover(&e, req, bound, &mut unbounded, &mut afforded) {
                 return Err(e);
             }
