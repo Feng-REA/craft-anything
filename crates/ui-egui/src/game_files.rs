@@ -309,11 +309,10 @@ pub fn permission_modal(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
 pub fn folder_picked(app: &mut CraftApp, folder: PathBuf) {
     // The tools take paths as text, so a name that isn't text can't be looked through; say so
     // instead of sending a lossy path that names something else.
-    let Some(path) = folder.to_str() else {
-        app.toast(tr("That folder's name has characters Craft Anything can't read. Pick another folder."), true);
-        return;
+    let path = match crate::tool_path(&folder, crate::Named::Folder) {
+        Ok(path) => path.to_string(),
+        Err(why) => return app.toast(why, true),
     };
-    let path = path.to_string();
     // A job from the folder shown before stays known (so its failure is logged, not said), but
     // the screen no longer waits for it.
     let mut jobs = std::mem::take(&mut app.state.game.jobs);
@@ -333,7 +332,11 @@ pub fn save_to(app: &mut CraftApp, mut output: PathBuf) {
     if output.extension().is_none() {
         output.set_extension("png");
     }
-    let output = output.display().to_string();
+    // A lossy copy of the name could write over another file: refuse it.
+    let output = match crate::tool_path(&output, crate::Named::File) {
+        Ok(output) => output.to_string(),
+        Err(why) => return app.toast(why, true),
+    };
     match p.kind.as_str() {
         "unreal_pak" => {
             let params = json!({"path": p.archive, "file": p.item["path"], "output": output, "permission": true});
