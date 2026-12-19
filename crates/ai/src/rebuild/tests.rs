@@ -227,6 +227,8 @@ fn polish_requests_keep_their_project_kind() {
         "Stwórz projekt o nazwie:\"Wąż\". Ma to być gra w węża",
         "zrob mi gre w weza",
         "przerob gre",
+        "zrob ciekawa gre w weza",
+        "zrob mi bardzo ciekawa i ladna gre",
         "Przerób stronę internetową na prostą grę",
         "Przerób tę grę w węża",
         // A version for the browser is still a game, also typed without Polish letters.
@@ -246,13 +248,26 @@ fn polish_requests_keep_their_project_kind() {
         "Przerób grę na stronę internetową",
         "Przerób grę, którą lubię, na stronę internetową",
         "Przerób stronę internetową, na której będzie można zagrać w grę",
+        "Przerób którąś grę na stronę internetową",
+        "przerob ktoras gre na strone internetowa",
+        "Przerób grę na prostą, nowoczesną, lekką, responsywną stronę internetową",
+        "Przerób grę na prostą nową szybką responsywną stronę internetową",
+        "Przerób grę tak, żeby mogła być stroną internetową",
+        "Przerób stronę internetową na taką, która ma grę",
+        "Zrób stronę internetową o studiu, które będzie grą",
         "Zamień tę grę w ładną stronę internetową",
         "Ta gra ma być stroną internetową",
         "przerob gre na prosta strone internetowa",
     ] {
         assert_eq!(choose(request, &TargetRef::None).0, "website", "{request}");
     }
-    for request in ["Przerób grę na aplikację", "przerob gre na aplikacje", "An app to practise GRE words", "Napisz program do nauki słówek GRE"] {
+    for request in [
+        "Przerób grę na aplikację",
+        "przerob gre na aplikacje",
+        "An app to practise GRE words",
+        "Napisz program do nauki słówek GRE",
+        "napisz program do nauki slownictwa gre",
+    ] {
         assert_eq!(choose(request, &TargetRef::None).0, "app", "{request}");
     }
     // "gra" is also the verb "plays", and "strona" a page or a side.
