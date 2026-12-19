@@ -216,10 +216,19 @@ fn polish_requests_keep_their_project_kind() {
     // The thing to build decides, not its source, topic or name.
     assert_eq!(choose("Zrób z tej gry stronę internetową", &TargetRef::None).0, "website");
     assert_eq!(choose("Stwórz grę o nazwie Strona internetowa", &TargetRef::None).0, "game");
+    assert_eq!(choose("Build a website named Gra", &TargetRef::None).0, "website");
+    assert_eq!(choose("Create an app named Witryna", &TargetRef::None).0, "app");
+    assert_eq!(choose("Coś, co wygląda jak gra planszowa", &TargetRef::None).0, "game");
     // "gra" is also the verb "plays", and "strona" a page or a side.
     for request in [
         "Ta sama aplikacja, ale prostsza",
         "Odtwarzacz, który gra muzykę",
+        "Odtwarzacz, który teraz gra muzykę",
+        "Odtwarzacz, który automatycznie gra muzykę",
+        "Program, który nie gra muzyki",
+        "Potrzebuję aplikacji do gier",
+        "Kopia aplikacji do blokowania stron internetowych",
+        "Program o nazwie Gra",
         "Aplikacja do blokowania stron internetowych",
         "Program pokazujący, która strona książki jest otwarta",
     ] {

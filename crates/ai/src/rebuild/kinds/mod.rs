@@ -69,6 +69,37 @@ fn is_complement_case(w: &str) -> bool {
     ENDINGS.iter().any(|e| w.ends_with(e))
 }
 
+/// Whether the *gra* after these words is the verb "plays" (*który teraz gra muzykę*, *nie gra*)
+/// rather than "a game": it follows *nie*, or a relative word with only adverbs between.
+fn gra_is_a_verb(before: &[&str]) -> bool {
+    const ADVERBS: &[&str] = &[
+        "teraz",
+        "już",
+        "też",
+        "także",
+        "również",
+        "tylko",
+        "zawsze",
+        "często",
+        "ciągle",
+        "wciąż",
+        "nadal",
+        "stale",
+        "sam",
+        "sama",
+        "samo",
+        "dobrze",
+        "głośno",
+        "cicho",
+    ];
+    if before.last() == Some(&"nie") {
+        return true;
+    }
+    // Many adverbs end in -nie: *automatycznie*, *ładnie*.
+    let relative = before.iter().rev().find(|w| !ADVERBS.contains(w) && !w.ends_with("nie"));
+    relative.is_some_and(|w| w.starts_with("któr") || *w == "co")
+}
+
 /// What a Polish request asks for, when it names a game, a website or an app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PolishThing {
@@ -81,15 +112,16 @@ enum PolishThing {
 /// nominative or accusative (*gra*, *grę*, *stronę internetową*), a source or topic in another
 /// case (*z tej gry*, *o grach*). The first thing named in those two cases wins, so *Zrób z tej
 /// gry stronę internetową* is a website and *Stwórz grę o nazwie Strona internetowa* a game. With
-/// none, any form of a game or website word decides.
+/// none, any form of a game, website or app word decides. A project's name decides nothing, in
+/// Polish or in English: *Build a website named Gra* is a website.
 fn polish_thing(cx: &DetectCx) -> Option<PolishThing> {
-    let words: Vec<&str> = cx.words.split_whitespace().collect();
+    let names = |w: &str| matches!(w, "named" | "called" | "titled" | "nazwie") || w.starts_with("nazwan") || w.starts_with("zatytułowan");
+    let words: Vec<&str> = cx.words.split_whitespace().take_while(|w| !names(w)).collect();
     let web_after = |i: usize| words.get(i + 1).is_some_and(|n| n.starts_with("internetow") || *n == "www");
     let head = words.iter().enumerate().find_map(|(i, w)| match *w {
         // *gra* is also "plays": *odtwarzacz, który gra muzykę* is no game.
         "gra" => {
-            let verb = i.checked_sub(1).and_then(|p| words.get(p)).is_some_and(|p| matches!(*p, "który" | "która" | "które" | "co" | "nie"))
-                || words.get(i + 1) == Some(&"się");
+            let verb = gra_is_a_verb(&words[..i]) || words.get(i + 1) == Some(&"się");
             (!verb).then_some(PolishThing::Game)
         }
         "grę" => Some(PolishThing::Game),
@@ -104,6 +136,7 @@ fn polish_thing(cx: &DetectCx) -> Option<PolishThing> {
             "strony" | "stronie" | "stroną" | "stron" if web_after(i) => Some(PolishThing::Website),
             "witryny" | "witrynie" | "witryną" => Some(PolishThing::Website),
             "gry" | "grze" | "grą" | "gier" => Some(PolishThing::Game),
+            "aplikacji" | "aplikacją" | "aplikacje" | "apki" | "apce" | "apką" => Some(PolishThing::App),
             _ => None,
         })
     })
