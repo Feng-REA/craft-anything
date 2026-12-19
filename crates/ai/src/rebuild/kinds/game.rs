@@ -102,6 +102,7 @@ impl TargetKind for GameKind {
             ])
             || says_game_in_spanish(cx)
             || says_game_in_estonian(cx)
+            || says_game_in_swedish(cx)
         {
             Some(60)
         } else {
@@ -211,6 +212,43 @@ impl Check for CreditsCheck {
 fn says_game_in_spanish(cx: &DetectCx) -> bool {
     let tool_set = cx.says(&["juego de herramienta"]);
     (cx.says(&[" juego", " juegos"]) && !tool_set) || cx.says(&["jugabilidad", "videojuego"])
+}
+
+/// Swedish for "game" is *spel* (definite *spelet*, *spelen*), which also appears in hyphenated
+/// compounds like *Snake-spel* (split into separate words by `DetectCx::words`) and game compounds
+/// like *datorspel*. Matching whole words avoids false positives on English *spell*/*spelling*,
+/// *gospel*, and Swedish *spelare* (media player) or the verb *spelar*.
+fn says_game_in_swedish(cx: &DetectCx) -> bool {
+    cx.words.split_whitespace().any(|w| {
+        matches!(
+            w,
+            "spel"
+                | "spelet"
+                | "spelen"
+                | "spels"
+                | "spelets"
+                | "dataspel"
+                | "dataspelet"
+                | "datorspel"
+                | "datorspelet"
+                | "videospel"
+                | "videospelet"
+                | "brädspel"
+                | "brädspelet"
+                | "kortspel"
+                | "kortspelet"
+                | "pusselspel"
+                | "pusselspelet"
+                | "plattformsspel"
+                | "plattformsspelet"
+                | "arkadspel"
+                | "arkadspelet"
+                | "mobilspel"
+                | "mobilspelet"
+                | "rollspel"
+                | "rollspelet"
+        )
+    })
 }
 
 /// Estonian for "game" is *mäng*: its noun forms end in *mäng* or one of its case endings

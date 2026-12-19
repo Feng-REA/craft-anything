@@ -231,6 +231,22 @@ fn estonian_requests_keep_their_project_kind() {
 }
 
 #[test]
+fn swedish_requests_keep_their_project_kind() {
+    for request in ["Ett enkelt Snake-spel", "Till exempel: samma spel, med en poänglista", "Gör en enklare version av det här spelet", "Ett brädspel"] {
+        assert_eq!(choose(request, &TargetRef::None), ("game", "Unity"), "{request}");
+    }
+    for request in
+        ["En webbplats för mitt bageri", "Till exempel: återskapa den här webbplatsen", "En hemsida för mitt bageri", "Skapa:\nwebbplats för bageriet"]
+    {
+        assert_eq!(choose(request, &TargetRef::None), ("website", stacks::BUILDERS_CHOICE), "{request}");
+    }
+    // Boundary-aware matching keeps media players, verbs, spellcheckers, web apps and browsers as apps.
+    for request in ["Samma app, men enklare", "En musikspelare", "En app som spelar musik", "A spell checker", "En webbapp i Rust", "En enkel webbläsare"] {
+        assert_eq!(choose(request, &TargetRef::None).0, "app", "{request}");
+    }
+}
+
+#[test]
 fn chinese_requests_keep_their_project_kind() {
     for request in ["一个简单的贪吃蛇游戏", "簡單的貪食蛇遊戲", "复刻它的玩法"] {
         assert_eq!(choose(request, &TargetRef::None), ("game", "Unity"), "{request}");
