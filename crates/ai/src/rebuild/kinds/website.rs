@@ -601,28 +601,9 @@ fn says_site_in_estonian(cx: &DetectCx) -> bool {
 }
 
 /// Whether the request names a website in Swedish (*webbplats*, *webbsida*, *hemsida*,
-/// *landningssida* and their inflected forms). Matching whole words avoids matching *webbapp*
-/// or *webbläsare* (browser).
+/// *landningssida* and their inflected/genitive forms).
 fn says_site_in_swedish(cx: &DetectCx) -> bool {
-    cx.words.split_whitespace().any(|w| {
-        matches!(
-            w,
-            "webbplats"
-                | "webbplatsen"
-                | "webbplatser"
-                | "webbplatserna"
-                | "webbsida"
-                | "webbsidan"
-                | "webbsidor"
-                | "webbsidorna"
-                | "hemsida"
-                | "hemsidan"
-                | "hemsidor"
-                | "hemsidorna"
-                | "landningssida"
-                | "landningssidan"
-        )
-    })
+    cx.words.split_whitespace().any(is_swedish_site_word)
 }
 
 /// The same colour to the eye: each channel within 3 (rounding in the browser), or the same text.
