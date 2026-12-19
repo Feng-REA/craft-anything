@@ -69,35 +69,39 @@ fn is_complement_case(w: &str) -> bool {
     ENDINGS.iter().any(|e| w.ends_with(e))
 }
 
-/// Whether the *gra* after these words is the verb "plays" (*który teraz gra muzykę*, *nie gra*)
-/// rather than "a game": it follows *nie*, or a relative word with only adverbs between.
-fn gra_is_a_verb(before: &[&str]) -> bool {
-    const ADVERBS: &[&str] = &[
-        "teraz",
-        "już",
-        "też",
-        "także",
-        "również",
-        "tylko",
-        "zawsze",
-        "często",
-        "ciągle",
-        "wciąż",
-        "nadal",
-        "stale",
-        "sam",
-        "sama",
-        "samo",
-        "dobrze",
-        "głośno",
-        "cicho",
-    ];
-    if before.last() == Some(&"nie") {
-        return true;
+/// The words of a Polish request, each with the number of its clause (a comma, a full stop or a
+/// new line ends one). A project's name is left out, from the word that introduces it to the end
+/// of that clause: *Build a website named Gra* names no game.
+fn polish_words(request: &str) -> Vec<(String, usize)> {
+    let names = |w: &str| matches!(w, "named" | "called" | "titled" | "nazwie") || w.starts_with("nazwan") || w.starts_with("zatytułowan");
+    let (mut out, mut clause, mut name_in) = (Vec::new(), 0, None);
+    for line in request.lines() {
+        for token in line.split_whitespace() {
+            for word in stacks::words(token).split_whitespace() {
+                if names(word) {
+                    name_in = Some(clause);
+                }
+                if name_in != Some(clause) {
+                    out.push((word.to_string(), clause));
+                }
+            }
+            if token.trim_end_matches(['"', '\'', '”', '»', ')']).ends_with([',', '.', ';', ':', '!', '?']) {
+                clause += 1;
+            }
+        }
+        clause += 1;
     }
-    // Many adverbs end in -nie: *automatycznie*, *ładnie*.
-    let relative = before.iter().rev().find(|w| !ADVERBS.contains(w) && !w.ends_with("nie"));
-    relative.is_some_and(|w| w.starts_with("któr") || *w == "co")
+    out
+}
+
+/// Whether the *gra* after these words of its clause is the verb "plays" rather than "a game":
+/// after *nie*, or after a relative word or *niech* (*który czasem gra muzykę*, *niech gra
+/// muzykę*), unless a word between them makes it a noun (*co wygląda jak gra*, *niech to będzie
+/// gra*).
+fn gra_is_a_verb(before: &[&str]) -> bool {
+    const NOUN_FOLLOWS: &[&str] = &["jak", "jako", "niż", "to", "ta", "jest", "będzie", "była", "jaka"];
+    let opens = |w: &&str| w.starts_with("któr") || matches!(*w, "co" | "niech");
+    before.last() == Some(&"nie") || before.iter().rposition(opens).is_some_and(|i| !before[i..].iter().any(|w| NOUN_FOLLOWS.contains(w)))
 }
 
 /// What a Polish request asks for, when it names a game, a website or an app.
@@ -115,13 +119,14 @@ enum PolishThing {
 /// none, any form of a game, website or app word decides. A project's name decides nothing, in
 /// Polish or in English: *Build a website named Gra* is a website.
 fn polish_thing(cx: &DetectCx) -> Option<PolishThing> {
-    let names = |w: &str| matches!(w, "named" | "called" | "titled" | "nazwie") || w.starts_with("nazwan") || w.starts_with("zatytułowan");
-    let words: Vec<&str> = cx.words.split_whitespace().take_while(|w| !names(w)).collect();
+    let clauses = polish_words(&cx.request);
+    let words: Vec<&str> = clauses.iter().map(|(w, _)| w.as_str()).collect();
     let web_after = |i: usize| words.get(i + 1).is_some_and(|n| n.starts_with("internetow") || *n == "www");
     let head = words.iter().enumerate().find_map(|(i, w)| match *w {
         // *gra* is also "plays": *odtwarzacz, który gra muzykę* is no game.
         "gra" => {
-            let verb = gra_is_a_verb(&words[..i]) || words.get(i + 1) == Some(&"się");
+            let start = clauses.partition_point(|(_, c)| *c < clauses[i].1);
+            let verb = gra_is_a_verb(&words[start..i]) || words.get(i + 1) == Some(&"się");
             (!verb).then_some(PolishThing::Game)
         }
         "grę" => Some(PolishThing::Game),
@@ -136,7 +141,8 @@ fn polish_thing(cx: &DetectCx) -> Option<PolishThing> {
             "strony" | "stronie" | "stroną" | "stron" if web_after(i) => Some(PolishThing::Website),
             "witryny" | "witrynie" | "witryną" => Some(PolishThing::Website),
             "gry" | "grze" | "grą" | "gier" => Some(PolishThing::Game),
-            "aplikacji" | "aplikacją" | "aplikacje" | "apki" | "apce" | "apką" => Some(PolishThing::App),
+            "apki" | "apce" | "apką" | "apek" | "apkom" | "apkami" | "apkach" => Some(PolishThing::App),
+            w if w.starts_with("aplikacj") => Some(PolishThing::App),
             _ => None,
         })
     })
