@@ -1613,6 +1613,13 @@ fn a_question_the_builder_cannot_answer_is_refused_before_it_is_sent() {
     };
     h.state_mut().backends.push(local);
     h.state_mut().state.backend = Some("Local".into());
+    // Not while its key is missing: the question stays in the box.
+    h.state_mut().missing_key.insert("Local".into());
+    h.run_steps(1);
+    h.get_by_label("Send (Enter)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().state.project_input, "/btw where are the latest files", "it stays in the box");
+    h.state_mut().missing_key.clear();
     h.run_steps(1);
     h.get_by_label("Send (Enter)").click();
     h.run_steps(2);

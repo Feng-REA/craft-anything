@@ -2767,11 +2767,11 @@ fn builder_refuses(app: &CraftApp) -> Option<&craft_anything_ai::BackendConfig> 
 }
 
 /// The AI picked for chat, when it answers questions about the open project because the builder
-/// can't (#3102).
+/// can't (#3102). One whose key isn't saved can't.
 pub(crate) fn chat_ai_answers(app: &CraftApp) -> Option<String> {
     builder_refuses(app)?;
     let chat = app.state.backend.as_deref()?;
-    app.backends.iter().find(|b| b.enabled && b.name == chat && rebuild::question::answers(b)).map(|b| b.name.clone())
+    app.backends.iter().find(|b| b.enabled && b.name == chat && !app.missing_key.contains(&b.name) && rebuild::question::answers(b)).map(|b| b.name.clone())
 }
 
 /// Why a question about the open project won't be answered: its builder is an agent that can't be

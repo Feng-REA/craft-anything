@@ -70,6 +70,13 @@ fn answered_from(session: Option<&str>, resumes: bool) -> AnsweredFrom {
     if session.is_some() && resumes { AnsweredFrom::BuildersSession } else { AnsweredFrom::TheFiles }
 }
 
+/// The builder's saved session, when `asked` is the builder. Another AI of the same kind (another
+/// account, another computer) doesn't have it, and not finding it must not make the project forget it.
+fn builders_session(cfg: &crate::AiConfig, ws: &Workspace, asked: &crate::BackendConfig, deep: bool) -> Option<String> {
+    let builder = builder_backend(cfg, project_builder(cfg, ws)).ok()?;
+    (builder.config.name == asked.name).then(|| ws.manifest.agent_session_for_mode(&asked.model, deep).map(str::to_string)).flatten()
+}
+
 /// The AI that would answer a question about a project whose saved builder is `saved` (`chosen`
 /// is Settings → AI's builder), when it's an agent that [`ask`] refuses: so the ask box can say
 /// so before the question is sent. The choice is [`builder_backend`]'s, from the UI's list.
@@ -121,7 +128,7 @@ pub fn ask(
     };
     let (mut conv, mut from, builder_session): (Box<dyn Conversation>, AnsweredFrom, Option<String>) = match entry.config.kind {
         BackendKind::AgentCli => {
-            let session = ws.manifest.agent_session_for_mode(&entry.config.model, deep).map(str::to_string);
+            let session = builders_session(&cfg, ws, &entry.config, deep);
             if let Some(id) = session.as_deref() {
                 bring_back_session(ws, &entry, id);
             }
@@ -413,6 +420,32 @@ mod tests {
         let clean = ws.manifest.agent_session_for_mode("claude-code", false);
         assert_eq!(answered_from(clean, true), AnsweredFrom::TheFiles, "a Deep session isn't used in Clean room");
         assert_eq!(answered_from(deep, false), AnsweredFrom::TheFiles, "an adapter that can't resume answers from the files");
+    }
+
+    /// Another Claude Code than the project's builder isn't sent the builder's session.
+    #[test]
+    fn only_the_builder_is_asked_from_its_session() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        ws.manifest.builder = Some("Here".into());
+        ws.manifest.agent_session = Some("s1".into());
+        ws.manifest.agent_session_by = Some("claude-code".into());
+        ws.manifest.agent_session_deep = Some(false);
+        let mut cfg = crate::AiConfig::default();
+        for name in ["Here", "Elsewhere"] {
+            let config = crate::BackendConfig {
+                name: name.into(),
+                kind: BackendKind::AgentCli,
+                model: "claude-code".into(),
+                base_url: None,
+                ssh_host: None,
+                enabled: true,
+            };
+            cfg.upsert(crate::BackendEntry { config, options: Default::default() });
+        }
+        let session = |name| builders_session(&cfg, &ws, &cfg.get(name).unwrap().config, false);
+        assert_eq!(session("Here").as_deref(), Some("s1"));
+        assert_eq!(session("Elsewhere"), None);
     }
 
     /// R2.9 through `ask`: a Clean room question passes no resume to the agent and reports the
