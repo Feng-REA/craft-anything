@@ -4719,6 +4719,9 @@ fn a_check_the_builder_stopped_waiting_for_does_not_end_the_build() {
             for r in asks.pending() {
                 assert!(asks.wait(&r.id, Duration::ZERO, &|| true).is_none());
             }
+            // The builder carries on, and changes the build the check is still looking at.
+            std::fs::create_dir_all(cx.ws.app_dir()).unwrap();
+            std::fs::write(cx.ws.app_dir().join("main.rs"), "fn main() {}").unwrap();
             Ok(CheckResult::new("gives-up", cx.round, true, ""))
         }
     }
@@ -4752,6 +4755,14 @@ fn a_check_the_builder_stopped_waiting_for_does_not_end_the_build() {
     asks.post(craft_anything_engine::inbox::RequestKind::Question, "Check the build", "", Vec::new(), false, None).unwrap();
     w.answer_self_checks(&mut ws).expect("the build goes on");
     assert!(asks.pending().is_empty(), "the check ran, and the request was withdrawn during it");
+    // The build isn't the one that was checked any more, so the result isn't kept for the next check.
+    let mut ran = false;
+    w.checks_unless_unchanged(&ws, &Kind, 1, |_| {
+        ran = true;
+        Ok(Vec::new())
+    })
+    .unwrap();
+    assert!(ran, "it is checked again");
 }
 
 /// #1734 review: a tool finished while another held the session, so the investigation view waited

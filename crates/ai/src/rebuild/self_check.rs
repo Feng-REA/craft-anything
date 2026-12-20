@@ -208,7 +208,11 @@ impl Worker {
             match asks.answer(&r.id, &Answer { text: Some(text), ..Default::default() }) {
                 // The builder stopped waiting (its wait ran out, or its call was cancelled). The
                 // build goes on, and is checked after the turn (#3108).
-                Err(e) if e.code == ErrorCode::NotFound => log::info!("the builder stopped waiting for its check: {}", e.message),
+                Err(e) if e.code == ErrorCode::NotFound => {
+                    log::info!("the builder stopped waiting for its check: {}", e.message);
+                    // It may have changed the build while the check ran: its results don't stand.
+                    self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner).forget();
+                }
                 answered => answered?,
             }
             self.step(ws, Step::Build, Status::Building, &line)?;
