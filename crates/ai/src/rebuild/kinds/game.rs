@@ -275,14 +275,20 @@ fn is_game_word(w: &str) -> bool {
 }
 
 /// Finnish for "game" is *peli*; compounds end the same way (*matopeli*, *lautapeli*). Only the
-/// forms that can name the thing to build count (*peli*, *pelin*, *peliä*, *pelit*, *pelejä*): in
-/// other cases a game is a source, place or topic (*pelistä*, *pelille*, *pelien*), and the verb
-/// *pelata* (to play) never ends this way. As in Estonian, when both a game and a website are named
+/// forms that can name the thing to build count (*peli*, *pelin*, *peliä*, *pelit*, *pelejä*, and
+/// *peliksi*, what something is made into): in other cases a game is a source, place or topic
+/// (*pelistä*, *pelille*, *pelien*), and the verb *pelata* (to play) never ends this way. *pelin*
+/// is also the genitive, which names a topic before its noun (*Sovellus pelin hallintaan*), so it
+/// counts only at the end of the main clause or before a word in a place or manner case
+/// (*Haluan lautapelin lapsille*). As in Estonian, when both a game and a website are named
 /// the later head of the main clause wins: *Tee tästä pelistä verkkosivusto* is a website, while
 /// *Matopeli verkkosivulleni* is a game.
 fn says_game_in_finnish(cx: &DetectCx) -> bool {
     let words = main_clause_words(cx);
-    let game = words.iter().rposition(|w| is_finnish_game_head(w));
+    let game = (0..words.len()).rev().find(|&i| {
+        let w = words[i];
+        is_finnish_game_head(w) && (!w.ends_with("pelin") || words.get(i + 1).is_none_or(|next| is_finnish_adverbial(next)))
+    });
     let site = words.iter().rposition(|w| is_finnish_site_head(w));
     match (game, site) {
         (Some(g), Some(s)) => g > s,
@@ -291,10 +297,19 @@ fn says_game_in_finnish(cx: &DetectCx) -> bool {
     }
 }
 
-/// *kappeli* (a chapel) ends like *peli* but is not one.
+/// *kappeli* (a chapel), *kaapeli* (a cable), *temppeli* (a temple) and *zeppeliini* end like
+/// *peli* but are not one.
 fn is_finnish_game_head(w: &str) -> bool {
-    const FORMS: &[&str] = &["peli", "pelin", "peliä", "pelit", "pelejä"];
-    FORMS.iter().any(|f| w.ends_with(f)) && !w.contains("kappel")
+    const FORMS: &[&str] = &["peli", "pelin", "peliä", "pelit", "pelejä", "peliksi"];
+    const NOT: &[&str] = &["kappel", "kaapel", "temppel", "zeppel"];
+    FORMS.iter().any(|f| w.ends_with(f)) && !NOT.iter().any(|n| w.contains(n))
+}
+
+/// A Finnish word in a place or manner case (adessive, allative, ablative, inessive, elative,
+/// translative, essive), which follows an object rather than a genitive's noun.
+fn is_finnish_adverbial(w: &str) -> bool {
+    const ENDINGS: &[&str] = &["lla", "llä", "lle", "lta", "ltä", "ssa", "ssä", "sta", "stä", "ksi", "na", "nä"];
+    ENDINGS.iter().any(|e| w.ends_with(e))
 }
 
 fn credits(app: &Path) -> (bool, String) {

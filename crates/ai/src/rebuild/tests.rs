@@ -235,14 +235,24 @@ fn finnish_requests_keep_their_project_kind() {
     // The translated start-fresh suggestions.
     assert_eq!(choose("Yksinkertainen matopeli", &TargetRef::None), ("game", "Unity"));
     assert_eq!(choose("Verkkosivusto leipomolleni", &TargetRef::None), ("website", stacks::BUILDERS_CHOICE));
-    for request in ["Tee peli", "Sama peli, mutta tulostaululla", "Haluan lautapelin", "Tee pelejä lapsille"] {
+    for request in ["Tee peli", "Sama peli, mutta tulostaululla", "Haluan lautapelin", "Haluan lautapelin lapsille", "Tee pelejä lapsille", "Tee tästä peliksi"]
+    {
         assert_eq!(choose(request, &TargetRef::None).0, "game", "{request}");
     }
     for request in ["Tee kotisivut", "Luo tämä sivusto uudelleen", "Nettisivu kahvilalle", "Luo:\nverkkosivu leipomolle"] {
         assert_eq!(choose(request, &TargetRef::None).0, "website", "{request}");
     }
     // A game as a source, place or topic, or the verb "pelata", is not the build.
-    for request in ["Sovellus pelien hallintaan", "Sovellus, jolla pelataan musiikkia", "Kappelin varauskalenteri"] {
+    for request in [
+        "Sovellus pelien hallintaan",
+        "Sovellus, jolla pelataan musiikkia",
+        "Kappelin varauskalenteri",
+        "Sovellus pelin hallintaan",
+        "Sovellus pelin tilastoihin",
+        "Sovellus kaapelin pituuden laskemiseen",
+        "Temppelin varauskalenteri",
+        "Sovellus nimeltä Verkkosivu",
+    ] {
         assert_eq!(choose(request, &TargetRef::None).0, "app", "{request}");
     }
     for request in ["Tee tästä pelistä verkkosivusto", "Pelien verkkosivusto", "Verkkosivusto, jossa myydään pelejä"] {
