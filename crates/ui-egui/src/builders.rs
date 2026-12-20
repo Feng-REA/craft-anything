@@ -110,7 +110,7 @@ impl CraftApp {
     /// Agent apps found on this computer that aren't set up yet (they need no key). A host from
     /// `~/.ssh/config` is added in Settings → AI first, where it's checked; it isn't set up from
     /// this picker.
-    fn found_agents(&self) -> impl Iterator<Item = &BackendConfig> {
+    pub(crate) fn found_agents(&self) -> impl Iterator<Item = &BackendConfig> {
         self.detected
             .iter()
             .flatten()

@@ -692,6 +692,9 @@ pub struct Manifest {
     /// Recipient approved by the person, independent of automated builder preferences.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_recipient: Option<String>,
+    /// Stable identity for this repository import across deferred launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_instance: Option<String>,
     /// The AI the person chose to build this project (a backend's name); none: the default
     /// builder. The person's, like the budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -773,6 +776,7 @@ impl Manifest {
             start_files: Vec::new(),
             pending_import: None,
             repository_recipient: None,
+            repository_instance: None,
             builder: None,
             questions: None,
             approvals: Default::default(),
@@ -806,6 +810,7 @@ impl Manifest {
         if other.start_files == [REPOSITORY_REFERENCE] || other.start_files == [PENDING_REPOSITORY] {
             self.start_files.clone_from(&other.start_files);
             self.pending_import.clone_from(&other.pending_import);
+            self.repository_instance.clone_from(&other.repository_instance);
             self.repository_recipient.clone_from(&other.repository_recipient);
         }
         self.asset_budget_usd = other.asset_budget_usd;
@@ -1478,7 +1483,25 @@ pub fn suggest_name(request: &str, target: &TargetRef) -> String {
     }
 }
 
+fn new_repository_instance() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    format!("{:016x}", std::collections::hash_map::RandomState::new().build_hasher().finish())
+}
+
 impl Workspace {
+    /// Never transfer a launch to a different project that now occupies the same folder.
+    pub fn reopen_for_run(&self) -> Result<Self, ToolError> {
+        let current = Self::open(&self.root)?;
+        let before = &self.manifest;
+        let after = &current.manifest;
+        if (before.start_files == [REPOSITORY_REFERENCE] || after.start_files == [REPOSITORY_REFERENCE])
+            && (before.start_files != after.start_files || before.repository_instance.is_none() || before.repository_instance != after.repository_instance)
+        {
+            return Err(ToolError::invalid("The repository project changed. Reopen it and approve the repository AI before continuing."));
+        }
+        Ok(current)
+    }
+
     /// Create a new workspace folder under `projects_dir` (a fresh, unique folder).
     pub fn create(projects_dir: &Path, name: &str, request: &str, target: TargetRef) -> Result<Workspace, ToolError> {
         Workspace::create_with(projects_dir, name, request, target, |_| {})
@@ -1505,6 +1528,7 @@ impl Workspace {
         let mut ws = Self::reserve_new(projects_dir, name, request, TargetRef::None)?;
         ws.manifest.start_files = vec![REPOSITORY_REFERENCE.into()];
         init(&mut ws.manifest);
+        ws.manifest.repository_instance = Some(new_repository_instance());
         ws.manifest.repository_recipient.clone_from(&ws.manifest.builder);
         ws.publish_repository(snapshot)
     }
@@ -1512,12 +1536,11 @@ impl Workspace {
     /// Publish metadata only. Unconfirmed source stays in the reviewer's memory.
     pub fn pending_repository(parent: &Path, name: &str, request: &str, init: impl FnOnce(&mut Manifest), snapshot: &[u8]) -> Result<Self, ToolError> {
         use sha2::{Digest, Sha256};
-        use std::hash::{BuildHasher, Hasher};
         let mut ws = Self::reserve_new(parent, name, request, TargetRef::None)?;
         init(&mut ws.manifest);
         ws.manifest.start_files = vec![PENDING_REPOSITORY.into()];
-        let instance = std::collections::hash_map::RandomState::new().build_hasher().finish();
-        ws.manifest.pending_import = Some(format!("{instance:016x}-{:x}", Sha256::digest(snapshot)));
+        let instance = new_repository_instance();
+        ws.manifest.pending_import = Some(format!("{instance}-{:x}", Sha256::digest(snapshot)));
         ws.save()?;
         Ok(ws)
     }
@@ -1549,7 +1572,7 @@ impl Workspace {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&path).map_err(|e| ToolError::io(path.display(), e))?;
         disk.manifest.repository_recipient.clone_from(&disk.manifest.builder);
-        disk.manifest.pending_import = None;
+        disk.manifest.repository_instance = disk.manifest.pending_import.take();
         disk.manifest.start_files = vec![REPOSITORY_REFERENCE.into()];
         let result = std::io::Write::write_all(&mut file, snapshot)
             .map_err(|e| ToolError::io(path.display(), e))
@@ -1612,7 +1635,8 @@ impl Workspace {
         self.require_reviewed()?;
         if self.manifest.start_files == [REPOSITORY_REFERENCE] {
             let approved = self.manifest.repository_recipient.as_deref();
-            if approved.is_none_or(|name| name.trim().is_empty())
+            if self.manifest.repository_instance.is_none()
+                || approved.is_none_or(|name| name.trim().is_empty())
                 || approved != self.manifest.builder.as_deref()
                 || requested.is_some_and(|name| Some(name) != approved)
             {
@@ -1630,6 +1654,7 @@ impl Workspace {
         if name.trim().is_empty() || disk.manifest.start_files != [REPOSITORY_REFERENCE] || disk.manifest != self.manifest {
             return Err(ToolError::invalid("The project changed. Open it again before sharing."));
         }
+        disk.manifest.repository_instance.get_or_insert_with(new_repository_instance);
         disk.manifest.repository_recipient = Some(name.clone());
         disk.manifest.builder = Some(name);
         disk.write_manifest_locked(&disk.manifest)?;
@@ -1665,10 +1690,13 @@ impl Workspace {
         }
         // Publish the copy only once, including all execution limits and permissions.
         let disk = Workspace::open(&self.root)?.manifest;
-        if disk.start_files != m.start_files || disk.repository_recipient != m.repository_recipient {
+        if disk.repository_instance != m.repository_instance || disk.start_files != m.start_files || disk.repository_recipient != m.repository_recipient {
             return Err(ToolError::invalid("The source project changed. Open it again before copying."));
         }
         copy.manifest.take_person_fields(&disk);
+        if disk.repository_instance.is_some() {
+            copy.manifest.repository_instance = Some(new_repository_instance());
+        }
         copy.manifest.name = name.to_owned();
         copy.manifest.limits_to_tell = Default::default();
         copy.manifest.stack.clone_from(&m.stack);
@@ -3505,6 +3533,7 @@ mod tests {
         let copy = approved.duplicate("Copy").unwrap();
         assert_eq!(copy.manifest.command_limit_minutes, Some(3));
         assert!(copy.require_recipient(None).is_ok());
+        assert_ne!(copy.manifest.repository_instance, approved.manifest.repository_instance);
         approved.set_person(|m| m.builder = Some("B".into())).unwrap();
         assert!(approved.require_recipient(None).is_err());
         assert!(next.confirm_repository(b"approved").is_err());

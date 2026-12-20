@@ -93,7 +93,7 @@ pub fn ask(
     if question.is_empty() || question.len() > MAX_QUESTION {
         return Err(ToolError::invalid(format!("A question is 1 to {MAX_QUESTION} characters.")));
     }
-    let current = Workspace::open(&ws.root)?;
+    let current = ws.reopen_for_run()?;
     let ws = &current;
     ws.require_reviewed()?;
     if !settings.deep_mode && ws.manifest.start_files == [super::repository::FILE] {

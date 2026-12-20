@@ -298,6 +298,9 @@ impl CraftApp {
 
     /// Start a run, or queue it when as many as Settings allows are already building.
     fn launch(&mut self, ws: Workspace, mut opts: RunOptions) -> Result<Started, craft_anything_engine::evidence::ToolError> {
+        if self.repository_approvals.contains_key(&ws.root) {
+            return Err(craft_anything_engine::evidence::ToolError::invalid("Wait for repository AI approval and try again."));
+        }
         // Keep the reviewed recipient across reload and queueing. A later change must stop this run.
         if ws.manifest.start_files == [rebuild::repository::FILE] {
             ws.require_recipient(opts.backend.as_deref())?;
@@ -456,11 +459,14 @@ impl CraftApp {
     /// Carry on where the open project's last run stopped (paused, or the app or the computer
     /// closed): the builder picks up its own session instead of starting over.
     pub fn continue_build(&mut self) {
+        if self.waiting_for_repository_ai() {
+            return;
+        }
         if self.running() {
             return;
         }
         let Some(ws) = self.workspace.clone() else { return };
-        let ws = match Workspace::open(&ws.root) {
+        let ws = match ws.reopen_for_run() {
             Ok(current) => current,
             Err(e) => return self.toast(e.for_people(), true),
         };
@@ -1683,21 +1689,33 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
                 app.need_builder(false);
             }
         } else {
-            let busy = app.running() || app.runs.position(&ws.root).is_some() || app.limit_jobs.contains_key("repository_ai");
+            let busy = app.running() || app.runs.position(&ws.root).is_some() || app.repository_approvals.contains_key(&ws.root);
             ui.add_enabled_ui(!busy, |ui| {
                 let shown = if approved.is_empty() { tr("Choose an AI") } else { approved.to_owned() };
                 let response = widgets::dropdown("repository-ai").selected_text(shown).width(180.).show_ui(ui, |ui| {
                     for choice in choices {
                         let label = trf("Approve sharing with {name}", &[("name", &choice.name)]);
-                        if widgets::menu_item(ui, choice.name == approved, label).clicked()
-                            && let Some(name) = app.builder_backend(Some(&choice.name)).filter(|n| n == &choice.name)
-                        {
+                        if widgets::menu_item(ui, choice.name == approved, label).clicked() {
+                            let name = choice.name;
+                            let found = app.found_agents().find(|b| b.name == name).cloned();
+                            let saved = app.backends.iter().any(|b| b.name == name);
+                            let hub = app.hub.clone();
                             let project = ws.clone();
                             let job = app.jobs.spawn(tr("Approve repository AI"), false, move |_| {
-                                let saved = project.approve_repository_builder(name).map_err(|e| e.for_people())?;
-                                Ok(Done::RepositoryBuilder(Box::new(saved)))
+                                let snapshot = if let Some(agent) = found {
+                                    if saved {
+                                        hub.set_enabled(&name, true).map_err(|e| e.message)?;
+                                    } else {
+                                        hub.add_backend(agent, None).map_err(|e| e.message)?;
+                                    }
+                                    Some(Box::new(crate::read_backends(&hub)))
+                                } else {
+                                    None
+                                };
+                                let result = project.approve_repository_builder(name).map(Box::new).map_err(|e| e.for_people());
+                                Ok(Done::RepositoryBuilder(result, snapshot))
                             });
-                            app.limit_jobs.insert("repository_ai", job);
+                            app.repository_approvals.insert(ws.root.clone(), job);
                         }
                     }
                 });
@@ -2419,7 +2437,7 @@ pub fn interrupted(app: &CraftApp, ws: &Workspace) -> bool {
 
 /// The build can carry on where it stopped: it was paused, or interrupted.
 pub fn can_continue(app: &CraftApp, ws: &Workspace) -> bool {
-    interrupted(app, ws) || (!app.runs.is_busy(&ws.root) && ws.manifest.status == Status::Stopped)
+    !app.repository_approvals.contains_key(&ws.root) && (interrupted(app, ws) || (!app.runs.is_busy(&ws.root) && ws.manifest.status == Status::Stopped))
 }
 
 /// "Paused" or "This build stopped part-way", with one Continue button: like a question card,
@@ -2837,6 +2855,9 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
 
 /// Send what's in the prompt box: a question (the switch, or /btw) is answered without building.
 fn send_or_ask(app: &mut CraftApp) {
+    if app.waiting_for_repository_ai() {
+        return;
+    }
     match crate::just_ask::question_in(&app.state.project_input, app.state.just_ask) {
         Ok(Some(q)) => {
             // It stays in the box: the project's builder can't answer it (#1695).
@@ -3084,6 +3105,9 @@ impl CraftApp {
 
     /// Send what's in the project's prompt box: a follow-up, or a note while it's working.
     pub fn send_message(&mut self) {
+        if self.waiting_for_repository_ai() {
+            return;
+        }
         let Some(ws) = self.workspace.clone() else { return };
         let text = self.state.project_input.trim().to_string();
         if text.is_empty() {
@@ -3123,6 +3147,11 @@ impl CraftApp {
         let Some(ws) = self.workspace.clone().filter(|w| w.root == root) else {
             return self.toast(tr("Your message wasn't sent: another project was opened while its pictures were copied."), true);
         };
+        if self.waiting_for_repository_ai() {
+            self.state.project_input = text;
+            self.state.project_attachments = attachments;
+            return;
+        }
         let files = match files {
             Ok(f) => f,
             Err(e) => {
@@ -3164,9 +3193,23 @@ impl CraftApp {
         self.resume_with_notes(message, shown, pictures, Vec::new());
     }
 
+    fn waiting_for_repository_ai(&mut self) -> bool {
+        let waiting = self.workspace.as_ref().is_some_and(|ws| self.repository_approvals.contains_key(&ws.root));
+        if waiting {
+            self.toast(tr("Wait for repository AI approval and try again."), true);
+        }
+        waiting
+    }
+
     fn resume_with_notes(&mut self, message: Option<String>, shown: Option<String>, pictures: Vec<PathBuf>, carried_notes: Vec<rebuild::notes::Carried>) {
         let Some(ws) = self.workspace.clone() else { return };
-        let ws = Workspace::open(&ws.root).unwrap_or(ws);
+        if self.waiting_for_repository_ai() {
+            return;
+        }
+        let ws = match ws.reopen_for_run() {
+            Ok(current) => current,
+            Err(e) => return self.toast(e.for_people(), true),
+        };
         let Some(backend) = project_backend(self, &ws) else { return self.need_builder(false) };
         let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), message, shown, pictures) };
         self.start_run_with(ws, opts);
@@ -4654,6 +4697,24 @@ mod tests {
         assert!(!old.same_review(&current));
         old.repository = Some(crate::state::RepositoryDraft { url: "https://github.com/a/old".into(), accepted: true, ..Default::default() });
         assert!(!old.same_review(&current));
+    }
+
+    #[test]
+    fn repository_pending_approval_blocks_continue_send_and_carried_notes() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let name = app.default_builder().unwrap();
+        let ws = Workspace::create_repository(d.path(), "Repo", "Test", |m| m.builder = Some(name), b"{}").unwrap();
+        app.workspace = Some(ws.clone());
+        app.repository_approvals.insert(ws.root.clone(), 42);
+        app.state.project_input = "Keep this".into();
+        app.continue_build();
+        app.send_message();
+        app.resume_with_notes(Some("Note".into()), None, vec![], vec![]);
+        assert_eq!(app.state.project_input, "Keep this");
+        assert!(!app.start_refused.contains(&ws.root));
+        assert!(!app.runs.is_busy(&ws.root));
+        assert!(app.launch(ws, RunOptions::default()).is_err());
     }
 
     #[test]

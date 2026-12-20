@@ -348,11 +348,12 @@ impl RebuildRun {
     pub fn start(hub: &AiHub, ws: Workspace, mut opts: RunOptions) -> Result<RebuildRun, ToolError> {
         // The CLI and one-off callers come straight here, without a RunSet. Clear before any
         // refusal, so a start that can't begin doesn't show the last run's line.
+        let ws = ws.reopen_for_run()?;
         clear_last_run(&ws.root)?;
         // The project as it is now. A run that waited in the queue, or one started as the project's
         // last run was ending, holds a copy from before that run's last saves (its session), and
         // everything below, the worker's saves included, works from this copy.
-        let ws = Workspace::open(&ws.root).unwrap_or(ws);
+        let ws = ws.reopen_for_run()?;
         let queued = queued_request::restore(&ws, &mut opts)?;
         let run = Self::start_prepared(hub, ws.clone(), opts)?;
         queued_request::finished(&ws, queued.as_ref());

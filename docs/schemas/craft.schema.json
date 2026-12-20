@@ -177,6 +177,13 @@
         }
       ]
     },
+    "repository_instance": {
+      "description": "Stable identity for this repository import across deferred launches.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "repository_recipient": {
       "description": "Recipient approved by the person, independent of automated builder preferences.",
       "type": [

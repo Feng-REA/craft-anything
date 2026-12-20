@@ -164,7 +164,7 @@ pub struct BackendSnapshot {
 
 /// What a worker hands back to the UI thread.
 pub enum Done {
-    RepositoryBuilder(Box<craft_anything_engine::workspace::Workspace>),
+    RepositoryBuilder(Result<Box<craft_anything_engine::workspace::Workspace>, String>, Option<Box<BackendSnapshot>>),
     Repository(std::sync::Arc<craft_anything_ai::rebuild::repository::Snapshot>),
     Tool {
         tool: String,
@@ -737,6 +737,8 @@ pub struct CraftApp {
     roles_floor: u64,
     /// A website sign-in window open from Make (one at a time; Start waits for it).
     pub signing_in: Option<u64>,
+    /// Pending recipient changes block launches only for the affected projects.
+    pub(crate) repository_approvals: std::collections::HashMap<PathBuf, u64>,
     /// A change to the open project's build limits still being saved, by its tool: its control
     /// waits for it, so the last choice is the one saved (two jobs could finish in either order).
     pub(crate) limit_jobs: std::collections::HashMap<&'static str, u64>,
@@ -888,6 +890,7 @@ impl CraftApp {
             saving: None,
             creating: None,
             signing_in: None,
+            repository_approvals: Default::default(),
             limit_jobs: std::collections::HashMap::new(),
             sign_in_known: None,
             chat_jobs: Vec::new(),
@@ -2135,6 +2138,7 @@ impl CraftApp {
         if self.creating == Some(job) {
             self.creating = None;
         }
+        self.repository_approvals.retain(|_, id| *id != job);
         self.limit_jobs.retain(|_, id| *id != job);
         if self.signing_in == Some(job) {
             self.signing_in = None;
@@ -2259,7 +2263,14 @@ impl CraftApp {
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
             Done::Created { ws, draft, backend, pictures, attached, feed } => self.created(*ws, &draft, backend, pictures, attached, feed),
-            Done::RepositoryBuilder(ws) => {
+            Done::RepositoryBuilder(result, snapshot) => {
+                if let Some(snapshot) = snapshot {
+                    self.apply_backends(*snapshot, job, false);
+                }
+                let ws = match result {
+                    Ok(ws) => ws,
+                    Err(message) => return self.toast(message, true),
+                };
                 if self.workspace.as_ref().is_some_and(|open| open.root == ws.root) {
                     self.workspace = Some(*ws);
                 }
