@@ -2761,11 +2761,26 @@ fn send_or_ask(app: &mut CraftApp) {
     }
 }
 
+/// The open project's builder, when it's an agent that can't be held to reading.
+fn builder_refuses(app: &CraftApp) -> Option<&craft_anything_ai::BackendConfig> {
+    rebuild::question::cannot_answer(&app.backends, app.workspace.as_ref()?.manifest.builder.as_deref(), app.builder.as_deref())
+}
+
+/// The AI picked for chat, when it answers questions about the open project because the builder
+/// can't (#3102).
+pub(crate) fn chat_ai_answers(app: &CraftApp) -> Option<String> {
+    builder_refuses(app)?;
+    let chat = app.state.backend.as_deref()?;
+    app.backends.iter().find(|b| b.enabled && b.name == chat && rebuild::question::answers(b)).map(|b| b.name.clone())
+}
+
 /// Why a question about the open project won't be answered: its builder is an agent that can't be
-/// held to reading. Said before it's sent, not after (#1695).
+/// held to reading, and nor can the AI picked for chat. Said before it's sent, not after (#1695).
 fn cannot_answer(app: &CraftApp) -> Option<String> {
-    let ws = app.workspace.as_ref()?;
-    let b = rebuild::question::cannot_answer(&app.backends, ws.manifest.builder.as_deref(), app.builder.as_deref())?;
+    let b = builder_refuses(app)?;
+    if chat_ai_answers(app).is_some() {
+        return None;
+    }
     Some(trf(
         "{name} can't be kept to only reading, so it isn't asked questions. Ask with Claude Code, or with an AI that has an API key.",
         &[("name", &b.name)],

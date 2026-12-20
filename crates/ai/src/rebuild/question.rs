@@ -8,7 +8,8 @@
 //!   mode, no tools in Clean room. It answers from the project context, not the builder's chat;
 //! - an AI with an API key answers with our agent loop on a [`ReadOnlyHost`]: the engine's tools
 //!   that change nothing, pointed at this project in an engine of its own;
-//! - any other agent is refused, since it can't be held to reading.
+//! - any other agent is refused, since it can't be held to reading. The app then asks the AI
+//!   picked for chat, when that one can answer.
 //!
 //! Every question carries what the project is and its most recently changed files, so a plain
 //! "where is…" is answered even without tools.
@@ -74,10 +75,16 @@ fn answered_from(session: Option<&str>, resumes: bool) -> AnsweredFrom {
 /// so before the question is sent. The choice is [`builder_backend`]'s, from the UI's list.
 pub fn cannot_answer<'a>(backends: &'a [crate::BackendConfig], saved: Option<&str>, chosen: Option<&str>) -> Option<&'a crate::BackendConfig> {
     let b = saved.and_then(|n| backends.iter().find(|b| b.enabled && b.name == n)).or_else(|| crate::default_builder(backends, chosen))?;
-    (b.kind == BackendKind::AgentCli && !crate::cli_agents::adapter_for(&b.model).answers_questions()).then_some(b)
+    (!answers(b)).then_some(b)
 }
 
-/// Answer `question` about `ws` (see the module docs), with the person's `settings` (taken from
+/// Whether [`ask`] can ask this AI: every one but an agent that can't be held to reading.
+pub fn answers(b: &crate::BackendConfig) -> bool {
+    b.kind != BackendKind::AgentCli || crate::cli_agents::adapter_for(&b.model).answers_questions()
+}
+
+/// Answer `question` about `ws` (see the module docs) with the AI named `backend`, else the
+/// project's builder, with the person's `settings` (taken from
 /// the caller, which may hold the session: a tool does while it runs, so locking it here would
 /// wait forever). Blocks until it's answered, `cancel` is set, or [`WAIT`] passes: call it off
 /// the UI thread.
@@ -87,6 +94,7 @@ pub fn ask(
     logs: Option<std::path::PathBuf>,
     ws: &Workspace,
     question: &str,
+    backend: Option<&str>,
     cancel: &CancelToken,
 ) -> Result<Answered, ToolError> {
     let question = question.trim();
@@ -94,9 +102,9 @@ pub fn ask(
         return Err(ToolError::invalid(format!("A question is 1 to {MAX_QUESTION} characters.")));
     }
     let cfg = crate::AiConfig::from_settings(settings);
-    let builder_replacement = super::builder_replacement(&cfg, ws, None);
+    let builder_replacement = super::builder_replacement(&cfg, ws, backend);
     let builder_notice = builder_replacement.as_ref().map(|r| super::replaced_builder_notice(&r.saved, &r.used));
-    let entry = builder_backend(&cfg, project_builder(&cfg, ws))?;
+    let entry = builder_backend(&cfg, backend.or_else(|| project_builder(&cfg, ws)))?;
     let deep = settings.deep_mode;
     super::refuse_deep_session_reuse_in_clean_room(ws, &entry.config.model, &entry.options.args, deep)?;
     let cli = |resume: Option<String>| -> Box<dyn Conversation> {
@@ -460,7 +468,7 @@ mod tests {
             ws.manifest.agent_session_by = Some("claude-code".into());
             ws.manifest.agent_session_deep = Some(true);
             ws.save().unwrap();
-            let answered = ask(&hub, &settings, Some(d.path().join("logs")), &ws, "What is it?", &CancelToken::default());
+            let answered = ask(&hub, &settings, Some(d.path().join("logs")), &ws, "What is it?", None, &CancelToken::default());
             let argv = std::fs::read_to_string(d.path().join("argv")).unwrap_or_default();
             let spawned = !argv.is_empty();
             (answered.map(|a| (a, argv)), spawned)
