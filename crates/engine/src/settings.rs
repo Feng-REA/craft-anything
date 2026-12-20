@@ -151,6 +151,8 @@ pub struct Settings {
 pub struct LimitSettings {
     /// Biggest file opened as a target, in bytes. Omitted or 0: 2 GiB. A positive value
     /// lowers or raises that cap, and every OS enforces it. There is no unlimited setting.
+    /// The most a setting can raise it to is 16 GiB: a larger value is taken as 16 GiB.
+    /// The largest integer is the exception and means the 2 GiB default.
     /// A file can also be refused when available memory is known and too small
     /// ([`crate::target::check_memory_for`]).
     #[serde(skip_serializing_if = "Option::is_none")]
