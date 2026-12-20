@@ -4704,6 +4704,56 @@ fn a_stopped_build_answers_the_check_it_took() {
     assert!(self_check::taken_mark(&ws.root, &id).unwrap().is_file(), "the mark is left for the asker to read");
 }
 
+/// #3108: a builder that stops waiting while its check runs (its wait ran out, or its call was
+/// cancelled) doesn't end the build when the result comes.
+#[test]
+fn a_check_the_builder_stopped_waiting_for_does_not_end_the_build() {
+    /// Withdraws the request while the check runs, as `rebuild_check` does when its wait ends.
+    struct GivesUp(PathBuf);
+    impl Check for GivesUp {
+        fn id(&self) -> &'static str {
+            "gives-up"
+        }
+        fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+            let asks = Inbox::new(&self.0);
+            for r in asks.pending() {
+                assert!(asks.wait(&r.id, Duration::ZERO, &|| true).is_none());
+            }
+            Ok(CheckResult::new("gives-up", cx.round, true, ""))
+        }
+    }
+    struct Kind;
+    impl TargetKind for Kind {
+        fn id(&self) -> &'static str {
+            SheetKind.id()
+        }
+        fn words(&self) -> KindWords {
+            SheetKind.words()
+        }
+        fn detect(&self, cx: &DetectCx) -> Option<u32> {
+            SheetKind.detect(cx)
+        }
+        fn default_stack(&self, cx: &DetectCx) -> &'static str {
+            SheetKind.default_stack(cx)
+        }
+        fn goal(&self) -> &'static str {
+            SheetKind.goal()
+        }
+        fn checks(&self, ws: &Workspace) -> Vec<Box<dyn Check>> {
+            vec![Box::new(GivesUp(self_check::asks_dir(&ws.root)))]
+        }
+    }
+
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let mut w = check_worker(&ws, false);
+    w.self_check = Some((Arc::new(Kind), 90.0));
+    let asks = Inbox::new(self_check::asks_dir(&ws.root));
+    asks.post(craft_anything_engine::inbox::RequestKind::Question, "Check the build", "", Vec::new(), false, None).unwrap();
+    w.answer_self_checks(&mut ws).expect("the build goes on");
+    assert!(asks.pending().is_empty(), "the check ran, and the request was withdrawn during it");
+}
+
 /// #1734 review: a tool finished while another held the session, so the investigation view waited
 /// for a free moment; a stopped check then ended the turn early. The view still gets what the
 /// finished tool wrote.
