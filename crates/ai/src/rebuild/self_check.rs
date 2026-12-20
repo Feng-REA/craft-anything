@@ -186,7 +186,7 @@ impl Worker {
                     self.run_checks_within(current, kind.as_ref(), SELF_CHECK_ROUND, Some(SELF_CHECK_LIMIT))
                 })
             });
-            let (text, line) = match checked {
+            let (text, mut line) = match checked {
                 Ok(checks) => {
                     let line = format!("The builder checked its work: {}.", summary(&checks, good_enough));
                     let kind_checks = kind.checks(ws);
@@ -212,6 +212,7 @@ impl Worker {
                     log::info!("the builder stopped waiting for its check: {}", e.message);
                     // It may have changed the build while the check ran: its results don't stand.
                     self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner).forget();
+                    line = "The builder carried on without waiting for its check, so the build is checked again after this.".to_string();
                 }
                 answered => answered?,
             }
