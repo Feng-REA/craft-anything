@@ -686,6 +686,9 @@ pub struct Manifest {
     #[serde(serialize_with = "write_start_files", deserialize_with = "read_start_files")]
     #[schemars(with = "StartFiles")]
     pub start_files: Vec<String>,
+    /// Unique instance and digest for an import awaiting desktop confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_import: Option<String>,
     /// The AI the person chose to build this project (a backend's name); none: the default
     /// builder. The person's, like the budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -765,6 +768,7 @@ impl Manifest {
             generate_assets: false,
             app_in_root: false,
             start_files: Vec::new(),
+            pending_import: None,
             builder: None,
             questions: None,
             approvals: Default::default(),
@@ -1495,6 +1499,58 @@ impl Workspace {
         ws.publish_repository(snapshot)
     }
 
+    /// Publish metadata only. Unconfirmed source stays in the reviewer's memory.
+    pub fn pending_repository(parent: &Path, name: &str, request: &str, init: impl FnOnce(&mut Manifest), snapshot: &[u8]) -> Result<Self, ToolError> {
+        use sha2::{Digest, Sha256};
+        use std::hash::{BuildHasher, Hasher};
+        let mut ws = Self::reserve_new(parent, name, request, TargetRef::None)?;
+        init(&mut ws.manifest);
+        ws.manifest.start_files = vec![PENDING_REPOSITORY.into()];
+        let instance = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        ws.manifest.pending_import = Some(format!("{instance:016x}-{:x}", Sha256::digest(snapshot)));
+        ws.save()?;
+        Ok(ws)
+    }
+
+    /// Check the reservation and the exact reviewed bytes together before publishing.
+    pub fn confirm_repository(&self, snapshot: &[u8]) -> Result<Self, ToolError> {
+        use sha2::{Digest, Sha256};
+        let _lock = lock_manifest(&self.root)?;
+        let mut disk = Self::open(&self.root)?;
+        let expected = self.manifest.pending_import.as_deref();
+        if disk.manifest.start_files != [PENDING_REPOSITORY]
+            || disk.manifest.pending_import.as_deref() != expected
+            || !expected.is_some_and(|id| id.ends_with(&format!("-{:x}", Sha256::digest(snapshot))))
+            || disk.manifest.builder != self.manifest.builder
+            || disk.manifest.request != self.manifest.request
+            || disk.manifest.stack != self.manifest.stack
+        {
+            return Err(ToolError::invalid("The pending import changed. Check the repository again."));
+        }
+        disk.refuse_read_only()?;
+        std::fs::create_dir_all(disk.reference_dir()).map_err(|e| ToolError::io("reference", e))?;
+        if !disk.reference_dir().symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(ToolError::invalid("The repository reference folder changed."));
+        }
+        let path = disk.root.join(REPOSITORY_REFERENCE);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&path).map_err(|e| ToolError::io(path.display(), e))?;
+        disk.manifest.pending_import = None;
+        disk.manifest.start_files = vec![REPOSITORY_REFERENCE.into()];
+        let result = std::io::Write::write_all(&mut file, snapshot)
+            .map_err(|e| ToolError::io(path.display(), e))
+            .and_then(|_| disk.write_manifest_locked(&disk.manifest));
+        if let Err(e) = result {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+        Ok(disk)
+    }
+
     fn publish_repository(self, snapshot: &[u8]) -> Result<Workspace, ToolError> {
         let path = self.root.join(REPOSITORY_REFERENCE);
         if let Err(error) = craft_anything_platform::write_atomic_private(&path, snapshot) {
@@ -1567,6 +1623,7 @@ impl Workspace {
         if m.start_files == [REPOSITORY_REFERENCE] && !copy.root.join(REPOSITORY_REFERENCE).is_file() {
             return Err(ToolError::invalid("The repository snapshot is missing. Import the repository again."));
         }
+        copy.manifest.build_budget_usd = m.build_budget_usd;
         copy.manifest.stack.clone_from(&m.stack);
         copy.manifest.checks.clone_from(&m.checks);
         copy.manifest.last_reply.clone_from(&m.last_reply);
@@ -3392,6 +3449,22 @@ mod tests {
         let got = ws.add_attachments(&[src.join("b.PNG"), src.join("notes.txt")]).unwrap();
         assert_eq!(got, vec![ws.attachments_dir().join("picture-1.png")]);
         assert_eq!(ws.references().len(), 2, "attachments aren't pictures of the original");
+    }
+
+    #[test]
+    fn repository_confirmation_requires_the_same_reservation_and_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let create = || Workspace::pending_repository(d.path(), "Repo", "Test", |_| {}, b"approved").unwrap();
+        let old = create();
+        std::fs::rename(&old.root, d.path().join("moved")).unwrap();
+        let next = create();
+        assert_eq!(old.root, next.root);
+        assert!(old.confirm_repository(b"approved").is_err());
+        assert!(next.confirm_repository(b"changed").is_err());
+        assert!(!next.root.join(REPOSITORY_REFERENCE).exists());
+        let confirmed = next.confirm_repository(b"approved").unwrap();
+        assert!(confirmed.require_reviewed().is_ok());
+        assert!(next.confirm_repository(b"approved").is_err());
     }
 
     #[test]

@@ -500,6 +500,7 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
 
 fn repository_panel(app: &mut CraftApp, ui: &mut Ui) {
     use craft_anything_ai::rebuild::{repository, stacks};
+    let recipient = app.state.make.ai.clone().or_else(|| app.default_builder());
     let Some(repo) = &mut app.state.make.repository else { return };
     ui.add_space(theme::space::MD);
     let label = ui.label(tr("Public GitHub repository"));
@@ -539,7 +540,14 @@ fn repository_panel(app: &mut CraftApp, ui: &mut Ui) {
         ui.label(format!("{} · {} · {} {}", snapshot.repo, &snapshot.commit[..10], tr("License reported by GitHub:"), snapshot.license));
         ui.label(format!("{} {} · {} {}", snapshot.count, tr("text files"), snapshot.skipped, tr("skipped")));
         ui.label(tr("Start shares reference text with the selected AI. The builder can run commands. Check the license and trust the source first."));
-        ui.checkbox(&mut repo.accepted, tr("I trust this repository and have permission to use its contents."));
+        if ui
+            .add_enabled(recipient.is_some(), egui::Checkbox::new(&mut repo.accepted, tr("I trust this repository and have permission to use its contents.")))
+            .changed()
+            && repo.accepted
+        {
+            // Pin even the automatic selection to the recipient visible at approval.
+            app.state.make.ai = recipient;
+        }
     }
 }
 

@@ -159,6 +159,13 @@
       "type": "string",
       "default": ""
     },
+    "pending_import": {
+      "description": "Unique instance and digest for an import awaiting desktop confirmation.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "questions": {
       "description": "What the builder's questions get in this project; none: the app's default\n(`Settings::questions`). The person's, like the budget.",
       "anyOf": [
@@ -449,7 +456,8 @@
         {
           "type": "string",
           "enum": [
-            "deep_repository"
+            "deep_repository",
+            "pending_repository_review"
           ]
         },
         {

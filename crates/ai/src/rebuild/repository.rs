@@ -164,16 +164,11 @@ fn collect(repo: String, commit: &str, license: String, bytes: &[u8]) -> Result<
 impl Snapshot {
     /// Desktop creation spans two frames. Persist a locked project until the UI confirms the review.
     pub fn create_pending(&self, parent: &Path, request: &str, fields: super::project::NewProjectFields<'_>) -> Result<Workspace, ToolError> {
-        Workspace::create_repository(
-            parent,
-            &self.repo,
-            request,
-            |m| {
-                fields.fill(m);
-                m.start_files = vec![craft_anything_engine::workspace::PENDING_REPOSITORY.into()];
-            },
-            &self.data,
-        )
+        Workspace::pending_repository(parent, &self.repo, request, |m| fields.fill(m), &self.data)
+    }
+
+    pub fn confirm(&self, workspace: &Workspace) -> Result<Workspace, ToolError> {
+        workspace.confirm_repository(&self.data)
     }
 
     pub fn create(&self, parent: &Path, request: &str, fields: super::project::NewProjectFields<'_>) -> Result<Workspace, ToolError> {

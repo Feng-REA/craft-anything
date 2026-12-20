@@ -6320,3 +6320,17 @@ fn repository_requires_deep_and_a_review_before_start() {
     assert!(h.state().state.make.repository.is_none());
     assert!(h.state().state.make.url.is_empty());
 }
+
+#[test]
+fn repository_unavailable_builder_keeps_selection_and_revokes_consent() {
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.state.make.ai = Some("Removed".into());
+        a.state.make.repository = Some(Default::default());
+        a.state.make.repository.as_mut().unwrap().accepted = true;
+        a
+    });
+    h.run_steps(3);
+    assert_eq!(h.state().state.make.ai.as_deref(), Some("Removed"));
+    assert!(!h.state().state.make.repository.as_ref().unwrap().accepted);
+}

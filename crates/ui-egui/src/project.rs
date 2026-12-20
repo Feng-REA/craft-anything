@@ -214,30 +214,27 @@ impl CraftApp {
     }
 
     /// A project from [`Self::start_make`] was made: its build starts.
-    pub(crate) fn created(
-        &mut self,
-        mut ws: Workspace,
-        draft: &MakeDraft,
-        backend: String,
-        pictures: Option<String>,
-        attached: bool,
-        saved_feed: Vec<FeedItem>,
-    ) {
+    pub(crate) fn created(&mut self, ws: Workspace, draft: &MakeDraft, backend: String, pictures: Option<String>, attached: bool, saved_feed: Vec<FeedItem>) {
         let changed = draft.repository.as_ref().is_some_and(|repo| !repo.ready(self.settings.deep_mode) || !draft.same_review(&self.state.make));
-        // Register even a revoked import, but keep its saved lock and the current conversation intact.
-        if !changed && draft.repository.is_some() {
-            ws.manifest.start_files = vec![rebuild::repository::FILE.into()];
-            if let Err(e) = ws.save() {
-                self.refresh_projects();
-                return self.toast(e.for_people(), true);
-            }
-        }
         // A project in a folder of its own stays in the list.
         self.remember_project(&ws.root);
         self.projects.retain(|p| p.root != ws.root);
         self.projects.insert(0, ws.clone());
+        // A valid live review authorizes publication. Disk I/O and lock waits belong on a worker.
+        // On return the draft is checked again before any launch or conversation change.
+        if !changed && ws.manifest.start_files == [craft_anything_engine::workspace::PENDING_REPOSITORY] {
+            let Some(snapshot) = draft.repository.as_ref().and_then(|r| r.snapshot.clone()) else {
+                return self.toast(tr("Review the repository and confirm permission first."), true);
+            };
+            let draft = Box::new(draft.clone());
+            self.creating = Some(self.jobs.spawn(tr("Confirm repository"), false, move |_| {
+                let ws = snapshot.confirm(&ws).map_err(|e| e.for_people())?;
+                Ok(Done::Created { ws: Box::new(ws), draft, backend, pictures, attached, feed: saved_feed })
+            }));
+            return;
+        }
         if changed {
-            return self.toast(tr("The repository review changed. The saved project is locked. Review and start again."), true);
+            return self.toast(tr("The repository review changed. No build started. Review and start again."), true);
         }
         let request = draft.request.trim().to_owned();
         self.conversation_jobs.reading = None;
@@ -300,7 +297,11 @@ impl CraftApp {
     }
 
     /// Start a run, or queue it when as many as Settings allows are already building.
-    fn launch(&mut self, ws: Workspace, opts: RunOptions) -> Result<Started, craft_anything_engine::evidence::ToolError> {
+    fn launch(&mut self, ws: Workspace, mut opts: RunOptions) -> Result<Started, craft_anything_engine::evidence::ToolError> {
+        // The desktop selection is saved on the project. Let RunSet resolve it after reloading.
+        if ws.manifest.start_files == [rebuild::repository::FILE] {
+            opts.backend = None;
+        }
         self.runs.set_limit(self.settings.build.parallel);
         // Cleared even when the start fails, so an error card never shows an earlier run's use,
         // but not for a second start of a project already building, which is turned down.
@@ -458,8 +459,11 @@ impl CraftApp {
             return;
         }
         let Some(ws) = self.workspace.clone() else { return };
+        let ws = match Workspace::open(&ws.root) {
+            Ok(current) => current,
+            Err(e) => return self.toast(e.for_people(), true),
+        };
         let Some(backend) = project_backend(self, &ws) else { return self.need_builder(false) };
-        let ws = Workspace::open(&ws.root).unwrap_or(ws);
         let opts = RunOptions { continuing: true, ..self.run_options(Some(backend), None, None, Vec::new()) };
         self.start_run_with(ws, opts);
     }
@@ -4651,6 +4655,7 @@ mod tests {
         assert!(app.projects.iter().any(|p| p.root == ws.root), "the saved workspace must remain discoverable");
         let saved = Workspace::open(&ws.root).unwrap();
         assert!(saved.require_reviewed().is_err());
+        assert!(!saved.root.join(rebuild::repository::FILE).exists());
         assert!(saved.duplicate("Retry").is_err());
         assert!(app.workspace.is_none(), "a revoked review must not enter the builder");
         assert!(!app.start_refused.contains(&ws.root), "no launch should even be attempted");
@@ -4658,6 +4663,10 @@ mod tests {
 
         app.state.make = draft.clone();
         app.created(approved_ws.clone(), &draft, "test-backend".into(), None, false, Vec::new());
+        let job = app.creating.unwrap();
+        assert!(app.workspace.is_none());
+        let done = wait_for_job(&mut app, job);
+        app.handle_done(done);
         assert!(Workspace::open(&approved_ws.root).unwrap().require_reviewed().is_ok());
         assert_eq!(app.workspace.as_ref().unwrap().root, approved_ws.root);
     }

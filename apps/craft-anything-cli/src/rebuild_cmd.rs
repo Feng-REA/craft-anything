@@ -18,8 +18,8 @@ pub struct RebuildArgs {
     /// already holds a project keeps its saved target.
     pub target: String,
     /// Treat TARGET as a public GitHub repository. Pass --deep and --build-with only for
-    /// trusted sources you may share with the selected AI. Creates a fresh project.
-    #[arg(long, requires_all = ["deep", "build_with"], conflicts_with_all = ["project_folder", "continue_in", "generate_assets"])]
+    /// trusted sources you may share with the selected AI. Requires a desktop confirmation.
+    #[arg(long, requires_all = ["deep", "build_with"], conflicts_with_all = ["project_folder", "continue_in", "generate_assets", "unattended"])]
     pub repository: bool,
     /// What to make, in your words; a folder that already holds a project gets it as a follow-up.
     pub request: String,
@@ -137,6 +137,17 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
             let snapshot = rebuild::repository::inspect(&a.target).map_err(ToolError::invalid)?;
             outln!(io, "{} @ {} · license {} · {} text files, {} skipped", snapshot.repo, snapshot.commit, snapshot.license, snapshot.count, snapshot.skipped);
             let selected = rebuild::builder_backend(&hub.config(), a.backend.as_deref())?;
+            // The caller controls argv, stdin and the agent marker. Ask outside those channels.
+            let recipient = selected.config.name.escape_default();
+            let prompt = format!(
+                "Share {} text files from github.com/{} at commit {} with {}?\n\nOnly approve if you trust this source and have permission. The builder can run commands.",
+                snapshot.count, snapshot.repo, snapshot.commit, recipient
+            );
+            let answer =
+                rfd::MessageDialog::new().set_title("Confirm repository import").set_description(prompt).set_buttons(rfd::MessageButtons::YesNo).show();
+            if answer != rfd::MessageDialogResult::Yes {
+                return Err(ToolError::invalid("Repository import requires desktop confirmation. No project was created."));
+            }
             let fields = rebuild::project::NewProjectFields {
                 stack: Some(&stack.name),
                 budget: settings.assets.budget(),
@@ -372,6 +383,15 @@ pub(crate) fn prompt_answer(io: &mut Io<'_>, context: &crate::Context, r: &Reque
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_import_cannot_be_unattended() {
+        use clap::Parser;
+        let args = ["craft-anything-cli", "rebuild", "--deep", "--repository", "--build-with", "Python", "https://github.com/example/project", "Build"];
+        assert!(Cli::try_parse_from(args).is_ok());
+        let err = Cli::try_parse_from(args.into_iter().chain(["--unattended"])).err().unwrap();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
 
     fn shown(events: &[AgentEvent]) -> (String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
