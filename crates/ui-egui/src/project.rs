@@ -200,6 +200,11 @@ impl CraftApp {
 
     /// A project from [`Self::start_make`] was made: its build starts.
     pub(crate) fn created(&mut self, ws: Workspace, draft: &MakeDraft, backend: String, pictures: Option<String>, attached: bool, saved_feed: Vec<FeedItem>) {
+        // A recheck can revoke the snapshot while the creation worker is writing the project.
+        // Check before either launch path and before replacing the current conversation.
+        if draft.repository.is_some() && (!self.settings.deep_mode || !draft.same_review(&self.state.make)) {
+            return self.toast(tr("The repository review changed. Start again."), true);
+        }
         let request = draft.request.trim().to_owned();
         self.conversation_jobs.reading = None;
         if let Some(e) = pictures {
@@ -4577,6 +4582,29 @@ mod tests {
         assert!(!old.same_review(&current));
         old.repository = Some(crate::state::RepositoryDraft { url: "https://github.com/a/old".into(), accepted: true, ..Default::default() });
         assert!(!old.same_review(&current));
+    }
+
+    #[test]
+    fn repository_recheck_during_creation_prevents_launch() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create_repository(d.path(), "Example", "Build this", |_| {}, b"{}").unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.settings.deep_mode = true;
+        let draft = MakeDraft {
+            request: "Build this".into(),
+            repository: Some(crate::state::RepositoryDraft { url: "https://github.com/a/example".into(), accepted: true, ..Default::default() }),
+            ..Default::default()
+        };
+        let mut current = draft.clone();
+        let review = current.repository.as_mut().unwrap();
+        review.accepted = false;
+        review.job = Some(42);
+        app.state.make = current.clone();
+        app.created(ws.clone(), &draft, "test-backend".into(), None, false, Vec::new());
+        assert_eq!(app.state.make, current);
+        assert!(app.workspace.is_none(), "a revoked review must not enter the builder");
+        assert!(!app.start_refused.contains(&ws.root), "no launch should even be attempted");
+        assert!(!app.runs.is_running(&ws.root) && app.runs.position(&ws.root).is_none());
     }
 
     #[test]
