@@ -298,9 +298,10 @@ impl CraftApp {
 
     /// Start a run, or queue it when as many as Settings allows are already building.
     fn launch(&mut self, ws: Workspace, mut opts: RunOptions) -> Result<Started, craft_anything_engine::evidence::ToolError> {
-        // The desktop selection is saved on the project. Let RunSet resolve it after reloading.
+        // Keep the reviewed recipient across reload and queueing. A later change must stop this run.
         if ws.manifest.start_files == [rebuild::repository::FILE] {
-            opts.backend = None;
+            ws.require_recipient(opts.backend.as_deref())?;
+            opts.backend.clone_from(&ws.manifest.repository_recipient);
         }
         self.runs.set_limit(self.settings.build.parallel);
         // Cleared even when the start fails, so an error card never shows an earlier run's use,
@@ -1667,6 +1668,43 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
             widgets::pill(ui, label, fg, bg);
         });
     });
+    if m.start_files == [rebuild::repository::FILE] {
+        ui.add_space(theme::space::MD);
+        widgets::caption(ui, "Repository AI");
+        let choices = app.builder_choices();
+        let approved = m.repository_recipient.as_deref().unwrap_or_default();
+        if ws.require_recipient(None).is_err() || !choices.iter().any(|c| c.name == approved) {
+            ui.label(tr("Choose an available AI to share this repository with before continuing."));
+        }
+        if !app.settings.deep_mode {
+            ui.label(tr("Enable Deep mode to approve a repository AI."));
+        } else if choices.is_empty() {
+            if widgets::link_sized(ui, "Set one up", theme::BODY).clicked() {
+                app.need_builder(false);
+            }
+        } else {
+            let busy = app.running() || app.runs.position(&ws.root).is_some() || app.limit_jobs.contains_key("repository_ai");
+            ui.add_enabled_ui(!busy, |ui| {
+                let shown = if approved.is_empty() { tr("Choose an AI") } else { approved.to_owned() };
+                let response = widgets::dropdown("repository-ai").selected_text(shown).width(180.).show_ui(ui, |ui| {
+                    for choice in choices {
+                        let label = trf("Approve sharing with {name}", &[("name", &choice.name)]);
+                        if widgets::menu_item(ui, choice.name == approved, label).clicked()
+                            && let Some(name) = app.builder_backend(Some(&choice.name)).filter(|n| n == &choice.name)
+                        {
+                            let project = ws.clone();
+                            let job = app.jobs.spawn(tr("Approve repository AI"), false, move |_| {
+                                let saved = project.approve_repository_builder(name).map_err(|e| e.for_people())?;
+                                Ok(Done::RepositoryBuilder(Box::new(saved)))
+                            });
+                            app.limit_jobs.insert("repository_ai", job);
+                        }
+                    }
+                });
+                widgets::named(response.response, "Repository AI");
+            });
+        }
+    }
     if !matches!(m.target, TargetRef::None) {
         ui.add_space(theme::space::MD);
         widgets::caption(ui, "From");

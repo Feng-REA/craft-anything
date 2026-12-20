@@ -266,6 +266,7 @@ fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: S
             app_in_root: false,
             start_files: Vec::new(),
             pending_import: None,
+            repository_recipient: None,
             builder: None,
             questions: None,
             approvals: Default::default(),

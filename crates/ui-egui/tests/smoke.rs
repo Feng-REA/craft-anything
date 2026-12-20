@@ -6334,3 +6334,26 @@ fn repository_unavailable_builder_keeps_selection_and_revokes_consent() {
     assert_eq!(h.state().state.make.ai.as_deref(), Some("Removed"));
     assert!(!h.state().state.make.repository.as_ref().unwrap().accepted);
 }
+
+#[test]
+fn repository_approval_changes_only_when_the_person_picks_a_new_ai() {
+    use craft_anything_engine::workspace::Workspace;
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create_repository(d.path(), "Repo", "Test", |m| m.builder = Some("Removed".into()), b"{}").unwrap();
+    let root = ws.root.clone();
+    let mut h = harness_sized(egui::vec2(1250., 850.), move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.settings.deep_mode = true;
+        a.state.screen = Screen::Project;
+        a.workspace = Some(ws);
+        a
+    });
+    h.run_steps(3);
+    let name = h.state().default_builder().unwrap();
+    h.get_all_by_label("Repository AI").last().unwrap().click();
+    h.run_steps(3);
+    assert_eq!(Workspace::open(&root).unwrap().manifest.builder.as_deref(), Some("Removed"));
+    h.get_by_label(&format!("Approve sharing with {name}")).click();
+    assert!(wait(&mut h, |a| a.workspace.as_ref().is_some_and(|ws| ws.manifest.builder.as_ref() == Some(&name))));
+    assert!(Workspace::open(&root).unwrap().require_recipient(Some(&name)).is_ok());
+}

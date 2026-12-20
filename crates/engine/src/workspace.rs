@@ -689,6 +689,9 @@ pub struct Manifest {
     /// Unique instance and digest for an import awaiting desktop confirmation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_import: Option<String>,
+    /// Recipient approved by the person, independent of automated builder preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_recipient: Option<String>,
     /// The AI the person chose to build this project (a backend's name); none: the default
     /// builder. The person's, like the budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -769,6 +772,7 @@ impl Manifest {
             app_in_root: false,
             start_files: Vec::new(),
             pending_import: None,
+            repository_recipient: None,
             builder: None,
             questions: None,
             approvals: Default::default(),
@@ -799,6 +803,11 @@ impl Manifest {
 
     /// Take the fields the person owns from `other` (what's on disk).
     fn take_person_fields(&mut self, other: &Manifest) {
+        if other.start_files == [REPOSITORY_REFERENCE] || other.start_files == [PENDING_REPOSITORY] {
+            self.start_files.clone_from(&other.start_files);
+            self.pending_import.clone_from(&other.pending_import);
+            self.repository_recipient.clone_from(&other.repository_recipient);
+        }
         self.asset_budget_usd = other.asset_budget_usd;
         self.build_budget_usd = other.build_budget_usd;
         self.command_limit_minutes = other.command_limit_minutes;
@@ -1496,6 +1505,7 @@ impl Workspace {
         let mut ws = Self::reserve_new(projects_dir, name, request, TargetRef::None)?;
         ws.manifest.start_files = vec![REPOSITORY_REFERENCE.into()];
         init(&mut ws.manifest);
+        ws.manifest.repository_recipient.clone_from(&ws.manifest.builder);
         ws.publish_repository(snapshot)
     }
 
@@ -1538,6 +1548,7 @@ impl Workspace {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(&path).map_err(|e| ToolError::io(path.display(), e))?;
+        disk.manifest.repository_recipient.clone_from(&disk.manifest.builder);
         disk.manifest.pending_import = None;
         disk.manifest.start_files = vec![REPOSITORY_REFERENCE.into()];
         let result = std::io::Write::write_all(&mut file, snapshot)
@@ -1596,6 +1607,35 @@ impl Workspace {
         Ok(())
     }
 
+    /// Automation may select a builder for ordinary projects, but cannot authorize sharing.
+    pub fn require_recipient(&self, requested: Option<&str>) -> Result<(), ToolError> {
+        self.require_reviewed()?;
+        if self.manifest.start_files == [REPOSITORY_REFERENCE] {
+            let approved = self.manifest.repository_recipient.as_deref();
+            if approved.is_none_or(|name| name.trim().is_empty())
+                || approved != self.manifest.builder.as_deref()
+                || requested.is_some_and(|name| Some(name) != approved)
+            {
+                return Err(ToolError::invalid("Choose and approve the repository AI in the desktop project before continuing."));
+            }
+        }
+        Ok(())
+    }
+
+    /// Called only from the desktop's explicit sharing action. Preserve concurrent project edits.
+    pub fn approve_repository_builder(&self, name: String) -> Result<Self, ToolError> {
+        let _lock = lock_manifest(&self.root)?;
+        let mut disk = Self::open(&self.root)?;
+        disk.refuse_read_only()?;
+        if name.trim().is_empty() || disk.manifest.start_files != [REPOSITORY_REFERENCE] || disk.manifest != self.manifest {
+            return Err(ToolError::invalid("The project changed. Open it again before sharing."));
+        }
+        disk.manifest.repository_recipient = Some(name.clone());
+        disk.manifest.builder = Some(name);
+        disk.write_manifest_locked(&disk.manifest)?;
+        Ok(disk)
+    }
+
     /// A copy of the project beside it, named `name`, to try something else from where this one
     /// is: what was built, the pictures of the original and the study, not the conversation,
     /// questions or usage. An app edited in place is copied into the copy's app/. What a build
@@ -1623,37 +1663,19 @@ impl Workspace {
         if m.start_files == [REPOSITORY_REFERENCE] && !copy.root.join(REPOSITORY_REFERENCE).is_file() {
             return Err(ToolError::invalid("The repository snapshot is missing. Import the repository again."));
         }
-        copy.manifest.build_budget_usd = m.build_budget_usd;
+        // Publish the copy only once, including all execution limits and permissions.
+        let disk = Workspace::open(&self.root)?.manifest;
+        if disk.start_files != m.start_files || disk.repository_recipient != m.repository_recipient {
+            return Err(ToolError::invalid("The source project changed. Open it again before copying."));
+        }
+        copy.manifest.take_person_fields(&disk);
+        copy.manifest.name = name.to_owned();
+        copy.manifest.limits_to_tell = Default::default();
         copy.manifest.stack.clone_from(&m.stack);
         copy.manifest.checks.clone_from(&m.checks);
         copy.manifest.last_reply.clone_from(&m.last_reply);
-        // Ready stays ready; anything else can carry on (with a new conversation).
         copy.manifest.status = if m.status == Status::Ready { Status::Ready } else { Status::Stopped };
         copy.save()?;
-        let (budget, build_budget, command_limit, generate, builder, allowed, questions, approvals) = (
-            m.asset_budget_usd,
-            m.build_budget_usd,
-            m.command_limit_minutes,
-            m.generate_assets,
-            m.builder.clone(),
-            m.allowed_actions.clone(),
-            m.questions,
-            m.approvals.clone(),
-        );
-        let disk = Workspace::open(&self.root)?.manifest;
-        let (language, stage) = (disk.website_language, disk.build_stage);
-        copy.set_person(|c| {
-            c.asset_budget_usd = budget;
-            c.build_budget_usd = build_budget;
-            c.command_limit_minutes = command_limit;
-            c.generate_assets = generate;
-            c.builder = builder;
-            c.allowed_actions = allowed;
-            c.questions = questions;
-            c.approvals = approvals;
-            c.website_language = language;
-            c.build_stage = stage;
-        })?;
         Ok(copy)
     }
 
@@ -3464,6 +3486,27 @@ mod tests {
         assert!(!next.root.join(REPOSITORY_REFERENCE).exists());
         let confirmed = next.confirm_repository(b"approved").unwrap();
         assert!(confirmed.require_reviewed().is_ok());
+        let mut stale = next.clone();
+        stale.rename("New name").unwrap();
+        let mut stale_again = next.clone();
+        stale_again
+            .try_set_person(|m| {
+                m.command_limit_minutes = Some(3);
+                Ok(())
+            })
+            .unwrap();
+        let saved = Workspace::open(&next.root).unwrap();
+        assert!(saved.require_reviewed().is_ok());
+        assert!(saved.manifest.pending_import.is_none());
+        assert!(saved.require_recipient(None).is_err());
+        let mut approved = saved.approve_repository_builder("A".into()).unwrap();
+        assert!(approved.require_recipient(Some("A")).is_ok());
+        assert!(approved.require_recipient(Some("B")).is_err());
+        let copy = approved.duplicate("Copy").unwrap();
+        assert_eq!(copy.manifest.command_limit_minutes, Some(3));
+        assert!(copy.require_recipient(None).is_ok());
+        approved.set_person(|m| m.builder = Some("B".into())).unwrap();
+        assert!(approved.require_recipient(None).is_err());
         assert!(next.confirm_repository(b"approved").is_err());
     }
 

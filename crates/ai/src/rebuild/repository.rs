@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
 pub use craft_anything_engine::workspace::REPOSITORY_REFERENCE as FILE;
+/// A normal exit from a desktop version that ignores the request must never authorize sharing.
+pub const APPROVED_EXIT: i32 = 42;
+
 const MIB: usize = 1024 * 1024;
 
 #[derive(Debug, PartialEq)]

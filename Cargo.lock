@@ -1443,7 +1443,6 @@ dependencies = [
  "craft-anything-setup",
  "ctrlc",
  "log",
- "rfd",
  "serde",
  "serde_json",
  "tempfile",

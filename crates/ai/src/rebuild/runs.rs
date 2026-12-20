@@ -84,6 +84,7 @@ impl RunSet {
         ws.reload()?;
         ws.require_reviewed()?;
         let saved = queued_request::restore(&ws, &mut opts)?;
+        ws.require_recipient(opts.backend.as_deref())?;
         if self.active() < self.limit && self.queue.is_empty() {
             let root = ws.root.clone();
             let run = (self.starter)(hub, ws.clone(), opts)?;

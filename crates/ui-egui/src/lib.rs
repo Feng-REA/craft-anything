@@ -164,6 +164,7 @@ pub struct BackendSnapshot {
 
 /// What a worker hands back to the UI thread.
 pub enum Done {
+    RepositoryBuilder(Box<craft_anything_engine::workspace::Workspace>),
     Repository(std::sync::Arc<craft_anything_ai::rebuild::repository::Snapshot>),
     Tool {
         tool: String,
@@ -2258,6 +2259,13 @@ impl CraftApp {
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
             Done::Created { ws, draft, backend, pictures, attached, feed } => self.created(*ws, &draft, backend, pictures, attached, feed),
+            Done::RepositoryBuilder(ws) => {
+                if self.workspace.as_ref().is_some_and(|open| open.root == ws.root) {
+                    self.workspace = Some(*ws);
+                }
+                self.refresh_projects();
+                self.toast(tr("Repository AI approved. Continue when ready."), false);
+            }
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
             Done::ProjectAnswer { root, id, shown, result, every_new_project } => self.answer_written(job, root, id, shown, result, every_new_project),
             Done::Thumb { path, image } => self.thumb_ready(path, image),
@@ -3879,4 +3887,17 @@ mod backend_snapshot_tests {
             "switching conversation mode must not clear existing chat history"
         );
     }
+}
+
+/// Native confirmation for a CLI import. The CLI cannot supply the answer through stdin.
+pub fn confirm_repository_import(repo: &str, commit: &str, count: &str, recipient: &str) -> bool {
+    let prompt = format!(
+        "Share {} text files from github.com/{} at commit {} with {}?\n\nOnly approve if you trust this source and have permission. The builder can run commands.",
+        count.escape_default(),
+        repo.escape_default(),
+        commit.escape_default(),
+        recipient.escape_default()
+    );
+    rfd::MessageDialog::new().set_title("Confirm repository import").set_description(prompt).set_buttons(rfd::MessageButtons::YesNo).show()
+        == rfd::MessageDialogResult::Yes
 }

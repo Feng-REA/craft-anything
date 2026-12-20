@@ -93,10 +93,13 @@ pub fn ask(
     if question.is_empty() || question.len() > MAX_QUESTION {
         return Err(ToolError::invalid(format!("A question is 1 to {MAX_QUESTION} characters.")));
     }
+    let current = Workspace::open(&ws.root)?;
+    let ws = &current;
     ws.require_reviewed()?;
     if !settings.deep_mode && ws.manifest.start_files == [super::repository::FILE] {
         return Err(ToolError::invalid("Repository project questions require Deep mode."));
     }
+    ws.require_recipient(None)?;
     let cfg = crate::AiConfig::from_settings(settings);
     let builder_replacement = super::builder_replacement(&cfg, ws, None);
     let builder_notice = builder_replacement.as_ref().map(|r| super::replaced_builder_notice(&r.saved, &r.used));

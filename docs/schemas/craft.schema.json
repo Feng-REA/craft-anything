@@ -177,6 +177,13 @@
         }
       ]
     },
+    "repository_recipient": {
+      "description": "Recipient approved by the person, independent of automated builder preferences.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "request": {
       "description": "What the person asked for, in their words.",
       "type": "string"
