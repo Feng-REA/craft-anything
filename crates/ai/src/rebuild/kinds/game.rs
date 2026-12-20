@@ -102,6 +102,7 @@ impl TargetKind for GameKind {
             ])
             || says_game_in_spanish(cx)
             || says_game_in_estonian(cx)
+            || says_game_in_finnish(cx)
         {
             Some(60)
         } else {
@@ -233,12 +234,13 @@ fn says_game_in_estonian(cx: &DetectCx) -> bool {
     }
 }
 
-/// The words of the request's main clause: before the first comma and before *nimega* (a name).
+/// The words of the request's main clause: before the first comma and before *nimega* or
+/// *nimeltä* (a name, in Estonian and Finnish).
 fn main_clause_words<'a>(cx: &'a DetectCx) -> Vec<&'a str> {
     let before_comma = cx.request.split(',').next().unwrap_or(&cx.request);
     let count = before_comma.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).count();
     let mut words: Vec<&str> = cx.words.split_whitespace().take(count).collect();
-    if let Some(at) = words.iter().position(|w| *w == "nimega") {
+    if let Some(at) = words.iter().position(|w| *w == "nimega" || *w == "nimeltä") {
         words.truncate(at);
     }
     words
@@ -270,6 +272,29 @@ fn is_game_word(w: &str) -> bool {
         "mänguks",
     ];
     FORMS.iter().any(|f| w.ends_with(f))
+}
+
+/// Finnish for "game" is *peli*; compounds end the same way (*matopeli*, *lautapeli*). Only the
+/// forms that can name the thing to build count (*peli*, *pelin*, *peliä*, *pelit*, *pelejä*): in
+/// other cases a game is a source, place or topic (*pelistä*, *pelille*, *pelien*), and the verb
+/// *pelata* (to play) never ends this way. As in Estonian, when both a game and a website are named
+/// the later head of the main clause wins: *Tee tästä pelistä verkkosivusto* is a website, while
+/// *Matopeli verkkosivulleni* is a game.
+fn says_game_in_finnish(cx: &DetectCx) -> bool {
+    let words = main_clause_words(cx);
+    let game = words.iter().rposition(|w| is_finnish_game_head(w));
+    let site = words.iter().rposition(|w| is_finnish_site_head(w));
+    match (game, site) {
+        (Some(g), Some(s)) => g > s,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// *kappeli* (a chapel) ends like *peli* but is not one.
+fn is_finnish_game_head(w: &str) -> bool {
+    const FORMS: &[&str] = &["peli", "pelin", "peliä", "pelit", "pelejä"];
+    FORMS.iter().any(|f| w.ends_with(f)) && !w.contains("kappel")
 }
 
 fn credits(app: &Path) -> (bool, String) {

@@ -218,6 +218,7 @@ impl TargetKind for WebsiteKind {
             "网页",
             "網頁",
         ]) || says_site_in_estonian(cx)
+            || cx.words.split_whitespace().any(is_finnish_site_word)
         {
             Some(50)
         } else if matches!(cx.target, TargetRef::None) && stacks::get(cx.stack).is_some_and(|s| s.site) {
