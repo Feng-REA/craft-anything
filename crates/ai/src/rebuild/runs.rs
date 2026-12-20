@@ -82,6 +82,7 @@ impl RunSet {
         // Queueing saves its waiting status too. Keep the last run's final session and builder
         // choices, rather than writing them back from the caller's older project snapshot.
         ws.reload()?;
+        ws.require_reviewed()?;
         let saved = queued_request::restore(&ws, &mut opts)?;
         if self.active() < self.limit && self.queue.is_empty() {
             let root = ws.root.clone();

@@ -63,6 +63,15 @@ fn delivery_notice(notice: feed::DeliveryNotice<'_>) -> String {
 
 // ---- controller -------------------------------------------------------------------------------
 
+/// Keep the saved recipient for repository projects, even if it is now unavailable.
+/// The run will report the missing backend instead of sending source to a fallback.
+fn project_backend(app: &mut CraftApp, ws: &Workspace) -> Option<String> {
+    if ws.manifest.start_files == [rebuild::repository::FILE] && ws.manifest.builder.is_some() {
+        return ws.manifest.builder.clone();
+    }
+    app.builder_backend(ws.manifest.builder.as_deref())
+}
+
 impl CraftApp {
     /// Read the project list from disk. A write this app started to the open project is waited
     /// out first, so the list can't show the file from before it.
@@ -133,6 +142,12 @@ impl CraftApp {
             self.start_after_roles = Some(draft);
             return;
         }
+        if draft.repository.is_some()
+            && let Some(wanted) = draft.ai.as_deref()
+            && self.resolve_builder(Some(wanted)).as_deref() != Some(wanted)
+        {
+            return self.toast(tr("The selected AI is unavailable. Choose another AI and review the repository again."), true);
+        }
         let Some(backend) = self.builder_backend(draft.ai.as_deref()) else { return self.need_builder(true) };
         // Make's pictures are still being checked: start once they are in.
         if self.pending_make_checks > 0 {
@@ -179,10 +194,10 @@ impl CraftApp {
                 budget,
                 build_budget,
                 generate_assets: generate,
-                builder: draft.ai.as_deref(),
+                builder: if draft.repository.is_some() { Some(backend.as_str()) } else { draft.ai.as_deref() },
             };
             let created = if let Some(repo) = &draft.repository {
-                repo.snapshot.as_ref().ok_or_else(|| tr("Check the repository first."))?.create(&projects_dir, &request, fields)
+                repo.snapshot.as_ref().ok_or_else(|| tr("Check the repository first."))?.create_pending(&projects_dir, &request, fields)
             } else {
                 let fill = |m: &mut craft_anything_engine::workspace::Manifest| fields.fill(m);
                 match &draft.folder {
@@ -199,21 +214,36 @@ impl CraftApp {
     }
 
     /// A project from [`Self::start_make`] was made: its build starts.
-    pub(crate) fn created(&mut self, ws: Workspace, draft: &MakeDraft, backend: String, pictures: Option<String>, attached: bool, saved_feed: Vec<FeedItem>) {
-        // A recheck can revoke the snapshot while the creation worker is writing the project.
-        // Check before either launch path and before replacing the current conversation.
-        if draft.repository.is_some() && (!self.settings.deep_mode || !draft.same_review(&self.state.make)) {
-            return self.toast(tr("The repository review changed. Start again."), true);
+    pub(crate) fn created(
+        &mut self,
+        mut ws: Workspace,
+        draft: &MakeDraft,
+        backend: String,
+        pictures: Option<String>,
+        attached: bool,
+        saved_feed: Vec<FeedItem>,
+    ) {
+        let changed = draft.repository.as_ref().is_some_and(|repo| !repo.ready(self.settings.deep_mode) || !draft.same_review(&self.state.make));
+        // Register even a revoked import, but keep its saved lock and the current conversation intact.
+        if !changed && draft.repository.is_some() {
+            ws.manifest.start_files = vec![rebuild::repository::FILE.into()];
+            if let Err(e) = ws.save() {
+                self.refresh_projects();
+                return self.toast(e.for_people(), true);
+            }
+        }
+        // A project in a folder of its own stays in the list.
+        self.remember_project(&ws.root);
+        self.projects.retain(|p| p.root != ws.root);
+        self.projects.insert(0, ws.clone());
+        if changed {
+            return self.toast(tr("The repository review changed. The saved project is locked. Review and start again."), true);
         }
         let request = draft.request.trim().to_owned();
         self.conversation_jobs.reading = None;
         if let Some(e) = pictures {
             self.toast(format!("{} {}", tr("Couldn't add the pictures:"), e), true);
         }
-        // A project in a folder of its own stays in the list.
-        self.remember_project(&ws.root);
-        self.projects.retain(|p| p.root != ws.root);
-        self.projects.insert(0, ws.clone());
         let root = ws.root.clone();
         let message = rebuild::project::attached_request(attached, &request);
         // A project already building keeps its live conversation; the request stays in Make for
@@ -225,7 +255,7 @@ impl CraftApp {
         }
         // An attached project uses the builder it saved; a new one uses the one Make was started with.
         let backend = if attached {
-            let Some(saved) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
+            let Some(saved) = project_backend(self, &ws) else { return self.need_builder(false) };
             saved
         } else {
             backend
@@ -428,7 +458,7 @@ impl CraftApp {
             return;
         }
         let Some(ws) = self.workspace.clone() else { return };
-        let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
+        let Some(backend) = project_backend(self, &ws) else { return self.need_builder(false) };
         let ws = Workspace::open(&ws.root).unwrap_or(ws);
         let opts = RunOptions { continuing: true, ..self.run_options(Some(backend), None, None, Vec::new()) };
         self.start_run_with(ws, opts);
@@ -765,7 +795,7 @@ impl CraftApp {
             } else if !left.is_empty() {
                 // Another project's notes start its next run in the background.
                 let Ok(ws) = Workspace::open(&root) else { continue };
-                let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { continue };
+                let Some(backend) = project_backend(self, &ws) else { continue };
                 let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), Some(message), Some(shown), pictures) };
                 if let Err(e) = self.launch(ws, opts) {
                     self.toast(e.message, true);
@@ -3095,7 +3125,7 @@ impl CraftApp {
     fn resume_with_notes(&mut self, message: Option<String>, shown: Option<String>, pictures: Vec<PathBuf>, carried_notes: Vec<rebuild::notes::Carried>) {
         let Some(ws) = self.workspace.clone() else { return };
         let ws = Workspace::open(&ws.root).unwrap_or(ws);
-        let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
+        let Some(backend) = project_backend(self, &ws) else { return self.need_builder(false) };
         let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), message, shown, pictures) };
         self.start_run_with(ws, opts);
     }
@@ -4587,24 +4617,49 @@ mod tests {
     #[test]
     fn repository_recheck_during_creation_prevents_launch() {
         let d = tempfile::tempdir().unwrap();
-        let ws = Workspace::create_repository(d.path(), "Example", "Build this", |_| {}, b"{}").unwrap();
+        let archive = craft_anything_testkit::electron::zip_stored(&[("example/README.md", b"Example project")]);
+        let snapshot = std::sync::Arc::new(rebuild::repository::snapshot_for_test(&archive).unwrap());
+        let fields = || rebuild::project::NewProjectFields {
+            stack: Some("Python"),
+            budget: 0.,
+            build_budget: None,
+            generate_assets: false,
+            builder: Some("test-backend"),
+        };
+        let ws = snapshot.create_pending(d.path(), "Build this", fields()).unwrap();
+        let approved_ws = snapshot.create_pending(d.path(), "Build this", fields()).unwrap();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.settings.deep_mode = true;
-        let draft = MakeDraft {
-            request: "Build this".into(),
-            repository: Some(crate::state::RepositoryDraft { url: "https://github.com/a/example".into(), accepted: true, ..Default::default() }),
-            ..Default::default()
+        let approved = crate::state::RepositoryDraft {
+            url: format!("https://github.com/{}", snapshot.repo),
+            stack: "Python".into(),
+            snapshot: Some(snapshot),
+            accepted: true,
+            job: None,
         };
+        assert!(approved.ready(app.settings.deep_mode));
+        let draft = MakeDraft { request: "Build this".into(), repository: Some(approved), ..Default::default() };
         let mut current = draft.clone();
+        assert!(draft.same_review(&current));
         let review = current.repository.as_mut().unwrap();
         review.accepted = false;
-        review.job = Some(42);
+        assert!(!draft.same_review(&current), "revoking consent alone invalidates the same snapshot");
+        current.repository.as_mut().unwrap().job = Some(42);
         app.state.make = current.clone();
         app.created(ws.clone(), &draft, "test-backend".into(), None, false, Vec::new());
         assert_eq!(app.state.make, current);
+        assert!(app.projects.iter().any(|p| p.root == ws.root), "the saved workspace must remain discoverable");
+        let saved = Workspace::open(&ws.root).unwrap();
+        assert!(saved.require_reviewed().is_err());
+        assert!(saved.duplicate("Retry").is_err());
         assert!(app.workspace.is_none(), "a revoked review must not enter the builder");
         assert!(!app.start_refused.contains(&ws.root), "no launch should even be attempted");
         assert!(!app.runs.is_running(&ws.root) && app.runs.position(&ws.root).is_none());
+
+        app.state.make = draft.clone();
+        app.created(approved_ws.clone(), &draft, "test-backend".into(), None, false, Vec::new());
+        assert!(Workspace::open(&approved_ws.root).unwrap().require_reviewed().is_ok());
+        assert_eq!(app.workspace.as_ref().unwrap().root, approved_ws.root);
     }
 
     #[test]

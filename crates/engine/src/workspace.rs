@@ -34,6 +34,8 @@ pub mod progress;
 pub const MANIFEST: &str = "craft.json";
 /// A nested path distinguishes repository imports from top-level start-from file names.
 pub const REPOSITORY_REFERENCE: &str = "reference/repository.json";
+/// Not a file path. Older clients must reject the pending wire variant.
+pub const PENDING_REPOSITORY: &str = "reference/pending-review";
 
 /// The lock every writer of [`MANIFEST`] holds from its read to its write, so a save from another
 /// process can't land between them and be lost. It lives inside the project's reserved inbox, not
@@ -573,18 +575,24 @@ fn known_stage<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BuildSta
 enum StartFiles {
     #[serde(rename = "deep_repository")]
     Repository,
+    #[serde(rename = "pending_repository_review")]
+    PendingRepository,
     #[serde(untagged)]
     Names(Vec<String>),
 }
 
 fn read_start_files<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     Ok(match StartFiles::deserialize(d)? {
+        StartFiles::PendingRepository => vec![PENDING_REPOSITORY.into()],
         StartFiles::Repository => vec![REPOSITORY_REFERENCE.into()],
         StartFiles::Names(names) => names,
     })
 }
 
 fn write_start_files<S: serde::Serializer>(files: &[String], serializer: S) -> Result<S::Ok, S::Error> {
+    if files == [PENDING_REPOSITORY] {
+        return serializer.serialize_str("pending_repository_review");
+    }
     if files == [REPOSITORY_REFERENCE] { serializer.serialize_str("deep_repository") } else { files.serialize(serializer) }
 }
 
@@ -1482,8 +1490,8 @@ impl Workspace {
         snapshot: &[u8],
     ) -> Result<Workspace, ToolError> {
         let mut ws = Self::reserve_new(projects_dir, name, request, TargetRef::None)?;
-        init(&mut ws.manifest);
         ws.manifest.start_files = vec![REPOSITORY_REFERENCE.into()];
+        init(&mut ws.manifest);
         ws.publish_repository(snapshot)
     }
 
@@ -1524,16 +1532,26 @@ impl Workspace {
         self.set_person(|m| m.name = name)
     }
 
+    /// A desktop import is visible but cannot be used until its live review is confirmed.
+    pub fn require_reviewed(&self) -> Result<(), ToolError> {
+        if self.manifest.start_files == [PENDING_REPOSITORY] {
+            return Err(ToolError::invalid("This repository import was not confirmed. Review the repository and start a new import."));
+        }
+        Ok(())
+    }
+
     /// A copy of the project beside it, named `name`, to try something else from where this one
     /// is: what was built, the pictures of the original and the study, not the conversation,
     /// questions or usage. An app edited in place is copied into the copy's app/. What a build
     /// makes again (dependencies, compiler output) is left out.
     pub fn duplicate(&self, name: &str) -> Result<Workspace, ToolError> {
+        self.require_reviewed()?;
         let parent = self.root.parent().ok_or_else(|| ToolError::invalid(format!("{} has no parent folder to copy it into.", self.root.display())))?;
         let m = &self.manifest;
         let mut copy = Workspace::reserve_new(parent, name, &m.request, m.target.clone())?;
         if m.start_files == [REPOSITORY_REFERENCE] {
             copy.manifest.start_files.clone_from(&m.start_files);
+            copy.manifest.builder.clone_from(&m.builder);
         }
         let in_place = m.app_in_root;
         let app = self.app_dir();

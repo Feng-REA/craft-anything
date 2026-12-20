@@ -362,6 +362,7 @@ impl RebuildRun {
     /// Start the snapshot already prepared by `RunSet`, which owns its queued-request cleanup.
     /// Reading the saved request again here could retire a newer request than the one starting.
     fn start_prepared(hub: &AiHub, mut ws: Workspace, opts: RunOptions) -> Result<RebuildRun, ToolError> {
+        ws.require_reviewed()?;
         let cfg = hub.config();
         let entry = builder_backend(&cfg, opts.backend.as_deref().or_else(|| project_builder(&cfg, &ws)))?;
         // The person's choice of mode is a session setting. A run that waited its turn uses the mode
@@ -2508,6 +2509,10 @@ const CHECK_BEFORE_REPLYING: &str = " Before you reply, check your build again w
 /// The backend the person chose for this project, while it's still set up and on (else the
 /// default builds it).
 pub fn project_builder<'a>(cfg: &crate::AiConfig, ws: &'a Workspace) -> Option<&'a str> {
+    // Returning the saved name makes builder_backend refuse a disabled or removed recipient.
+    if ws.manifest.start_files == [repository::FILE] {
+        return ws.manifest.builder.as_deref();
+    }
     ws.manifest.builder.as_deref().filter(|n| cfg.get(n).is_some_and(|b| b.config.enabled))
 }
 

@@ -162,9 +162,29 @@ fn collect(repo: String, commit: &str, license: String, bytes: &[u8]) -> Result<
 }
 
 impl Snapshot {
+    /// Desktop creation spans two frames. Persist a locked project until the UI confirms the review.
+    pub fn create_pending(&self, parent: &Path, request: &str, fields: super::project::NewProjectFields<'_>) -> Result<Workspace, ToolError> {
+        Workspace::create_repository(
+            parent,
+            &self.repo,
+            request,
+            |m| {
+                fields.fill(m);
+                m.start_files = vec![craft_anything_engine::workspace::PENDING_REPOSITORY.into()];
+            },
+            &self.data,
+        )
+    }
+
     pub fn create(&self, parent: &Path, request: &str, fields: super::project::NewProjectFields<'_>) -> Result<Workspace, ToolError> {
         Workspace::create_repository(parent, &self.repo, request, |m| fields.fill(m), &self.data)
     }
+}
+
+/// Exercise the real snapshot parser in downstream tests without a network request.
+#[cfg(feature = "test-support")]
+pub fn snapshot_for_test(bytes: &[u8]) -> Result<Snapshot, String> {
+    collect("a/example".into(), "0123456789abcdef0123456789abcdef01234567", "MIT".into(), bytes)
 }
 
 #[cfg(test)]

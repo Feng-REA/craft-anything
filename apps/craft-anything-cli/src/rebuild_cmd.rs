@@ -136,12 +136,13 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
             let parent = a.projects_dir.clone().unwrap_or_else(|| settings.projects_dir());
             let snapshot = rebuild::repository::inspect(&a.target).map_err(ToolError::invalid)?;
             outln!(io, "{} @ {} · license {} · {} text files, {} skipped", snapshot.repo, snapshot.commit, snapshot.license, snapshot.count, snapshot.skipped);
+            let selected = rebuild::builder_backend(&hub.config(), a.backend.as_deref())?;
             let fields = rebuild::project::NewProjectFields {
                 stack: Some(&stack.name),
                 budget: settings.assets.budget(),
                 build_budget: settings.build.spending_limit(),
                 generate_assets: false,
-                builder: a.backend.as_deref(),
+                builder: Some(&selected.config.name),
             };
             (snapshot.create(&parent, &a.request, fields)?, None)
         }

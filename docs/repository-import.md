@@ -4,6 +4,8 @@ Open **Make my own version → Repository**. Choose **Deep** only when you trust
 
 Paste a public project root URL such as `https://github.com/sindresorhus/decamelize`. Select **Build with**, then **Check repository**. This downloads the default branch at a specific commit. Check the reported license and file coverage. The license is repository metadata, which may omit file-specific terms. Confirm permission, describe the changes you want, and choose **Start**. A new workspace holds the reference in `reference/repository.json` and the result in `app/`. Changing the URL or leaving Deep mode discards the review.
 
+If the review changes during creation, the saved project stays visible but locked. Craft Anything refuses builds, questions and duplication for that import. Check the repository again and start a fresh import. New imports save the selected builder, including when you use the default. If that builder becomes unavailable, explicitly select another one before continuing.
+
 The same import is available to a person running the CLI. This command immediately shares the filtered reference with the configured builder.
 
 ```sh
