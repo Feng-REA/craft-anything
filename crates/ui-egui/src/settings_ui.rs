@@ -2422,6 +2422,33 @@ mod tests {
         assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&false), "the current check applies");
     }
 
+    /// #3102: an AI whose key was just saved can be asked at once, so which keys are missing is read
+    /// again after a save.
+    #[test]
+    fn saving_a_key_reads_again_which_keys_are_missing() {
+        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
+        app.missing_key.insert("OpenAI".into());
+        app.handle_done(Finished {
+            job: 1,
+            result: Ok(Done::BackendKeyResult {
+                request: 0,
+                name: "OpenAI".into(),
+                keys: Default::default(),
+                error: None,
+                saved_key: Some("sk-test".into()),
+                forgot: false,
+            }),
+        });
+        for _ in 0..1000 {
+            app.take_finished_jobs();
+            if app.missing_key.is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("still {:?}", app.missing_key);
+    }
+
     /// A failed key save keeps what was typed; a success clears it only when it is still the same
     /// text, so an edit made while the save was running is not lost.
     #[test]
