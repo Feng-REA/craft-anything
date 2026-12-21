@@ -308,9 +308,12 @@ fn is_finnish_game_head(w: &str) -> bool {
     FORMS.iter().any(|f| w.strip_suffix(f).is_some_and(|before| !NOT.iter().any(|n| before.ends_with(n))))
 }
 
-/// A Finnish word for an app or program (*sovellus*, *konsolisovellus*, *ohjelma*, *työkalu*).
+/// A Finnish noun for an app or program in the nominative, naming the build (*sovellus*,
+/// *konsolisovellus*, *ohjelma*, *työkalu*): not another case (*sovelluksen sijaan*, instead of
+/// an app) and not the verb *ohjelmoida* (to program).
 fn is_finnish_app_word(w: &str) -> bool {
-    w.contains("sovellu") || w.contains("ohjelm") || w.contains("työkalu")
+    const FORMS: &[&str] = &["sovellus", "sovellukset", "ohjelma", "ohjelmat", "työkalu", "työkalut"];
+    FORMS.iter().any(|f| w.ends_with(f))
 }
 
 fn credits(app: &Path) -> (bool, String) {

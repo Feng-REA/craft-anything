@@ -241,6 +241,8 @@ fn finnish_requests_keep_their_project_kind() {
         "Haluan lautapelin",
         "Haluan lautapelin lapsille",
         "Haluan lautapelin ilman mainoksia",
+        "Haluan sovelluksen sijaan lautapelin",
+        "Haluan ohjelmoida lautapelin",
         "Tee temppelipeli",
         "Tee pelejä lapsille",
         "Tee tästä peliksi",
