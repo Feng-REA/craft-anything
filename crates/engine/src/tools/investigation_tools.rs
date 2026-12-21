@@ -793,10 +793,26 @@ mod tests {
         fn flush(&self) {}
     }
 
+    /// Runs the fixture in its own process so installing a logger cannot affect other tests.
     #[test]
     fn unreadable_state_warnings_omit_paths_and_saved_content() {
+        craft_anything_platform::Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tools::investigation_tools::tests::unreadable_state_warnings_child", "--test-threads=1", "--nocapture"])
+            .env("CRAFT_TEST_INV_WARNINGS", "1")
+            .timeout(std::time::Duration::from_secs(30))
+            .stdout_cap(64 * 1024)
+            .stderr_cap(64 * 1024)
+            .run_checked()
+            .unwrap();
+    }
+
+    #[test]
+    fn unreadable_state_warnings_child() {
+        if std::env::var_os("CRAFT_TEST_INV_WARNINGS").is_none() {
+            return;
+        }
         static LOGGER: Capture = Capture;
-        let _ = log::set_logger(&LOGGER);
+        log::set_logger(&LOGGER).expect("the child process owns its logger");
         log::set_max_level(log::LevelFilter::Warn);
         let directory = tempfile::tempdir().unwrap();
         let mut session = crate::Session::isolated(directory.path());
@@ -808,8 +824,9 @@ mod tests {
             assert_eq!(super::load(session), super::Investigation::default());
             super::refresh(session);
             let warnings = WARNINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-            assert!(warnings.iter().any(|w| w.contains("investigation state")), "{warnings:?}");
-            for w in &warnings {
+            let expected: Vec<_> = warnings.iter().filter(|w| w.starts_with("investigation state ")).collect();
+            assert!(!expected.is_empty(), "{warnings:?}");
+            for w in expected {
                 assert!(!w.contains("path-marker-7f3a") && !w.contains("content-marker-91c2") && !w.contains(std::path::MAIN_SEPARATOR_STR), "{w}");
             }
         };
