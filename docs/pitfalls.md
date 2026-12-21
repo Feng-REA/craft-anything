@@ -889,6 +889,12 @@ can hold shutdown behind a tool for hours. Try it once; if busy, durably defer o
 and recover them at startup against the latest committed AI table, rather than racing a live writer.
 After a successful full exit save, discard an older deferred snapshot so startup cannot replay it
 over the newer app settings.
+Across processes no session guard helps: the app, the CLI and runs each saved their whole copy of
+config.toml, so two saves at once lost one, and an older build could replace a newer version
+(#2812). Every save now holds `config.toml.lock` from reading to replacing, reads the file again
+inside it and writes only what its copy changed since it was read or saved (`Settings::saved`), so
+the app's worker can let the session go before waiting on it. A file other programs write is
+merged under an OS lock, never replaced from a copy read earlier.
 
 **Preflight checked a different transport.** An explicit OpenCode selection bypassed ACP, but
 builder preflight still checked ACP's helper and the native adapter never supplied the MCP server.
@@ -944,7 +950,10 @@ or a target triple). Read the tables the host selects as well as `[dependencies]
 ones for another target out so their libraries aren't taken for installed. `target_env` can be
 the empty string (macOS, for one), and `target_abi` names the ABI (`""` on most targets, `eabihf`
 or `eabi` on embedded ones, `macabi` for Mac Catalyst); read both as known keys so an ABI-gated
-library counts.
+library counts. A literal target triple is the one Cargo builds for, not one rebuilt from the
+host's parts: on `x86_64-unknown-linux-gnu`, `gnueabi` is another target. Keep Cargo's `TARGET`
+from a build script and compare it exactly; a near miss would count another target's library as
+installed.
 
 **A Cargo binary layout the program picker didn't read.** The picker knew `[[bin]]` and
 `src/main.rs` but not Cargo's `src/bin/*.rs` or `src/bin/*/main.rs` discovery. With a shared
@@ -968,6 +977,13 @@ a note, a log line), and test the success path end to end, not just the picking.
 The fix then made the check create `checks/round-N/routes/` first, which made `round-N` exist, and
 `web_site_capture` (which refuses an existing folder) stopped the run. Create a tool's output parent
 right before that tool runs, never a folder that another tool must create itself.
+
+**A column as wide as its longest translation.** A Settings row's title sat in a left-to-right
+layout, where an egui label doesn't wrap, so a long title widened its 280-point column and the
+controls beside it moved with the language: 128 points further right in Georgian (#2857). The
+drop-downs also grew with their selected text. A label in a column of fixed width gets `.wrap()`
+(or `.truncate()`), a drop-down goes through `widgets::combo`, and a layout test compares rects
+across every catalog, not only English and one other.
 
 **A size measured after drawing, used a frame late.** The prompt box's height was measured each
 frame and used to size the feed on the next, so every time it grew or shrank one frame showed it
@@ -1066,6 +1082,12 @@ the reference pictures and checked screenshot files on every repaint, and read t
 files on every frame a build event arrived; on a slow or network drive the window would freeze.
 Drawing reads only memory: anything from disk is read on a worker when something changes, and
 the screen shows the last result.
+
+**A saved status shown as the live one.** The Project screen reads the project from disk when a
+run starts and again when it ends. A follow-up to a Ready project kept that Ready in memory for
+the whole run, so the chip said Ready, all four stages said Done and the last run's plan said
+"Stopped here" while the builder worked (#3096). What a screen shows about a run that is going
+follows the run's own events; a saved status speaks only for a run that has ended.
 
 **A non-blocking read that falls back to defaults.** The app read the person's settings with
 `try_session().unwrap_or_default()` at startup, so a busy engine meant Clean room and no AI, and
