@@ -1671,6 +1671,21 @@ impl Workspace {
         Ok(disk)
     }
 
+    /// Withdraw the AI approval of this confirmed import, when the review that authorized it was
+    /// withdrawn while confirmation ran. The person approves an AI again in the project first.
+    pub fn revoke_repository_approval(&self) -> Result<Self, ToolError> {
+        let _lock = lock_manifest(&self.root)?;
+        let mut disk = Self::open(&self.root)?;
+        disk.refuse_read_only()?;
+        if disk.manifest.start_files != [REPOSITORY_REFERENCE] || disk.manifest.repository_instance != self.manifest.repository_instance {
+            return Err(ToolError::invalid("The project changed. Open it again."));
+        }
+        disk.manifest.repository_recipient = None;
+        disk.manifest.repository_destination = None;
+        disk.write_manifest_locked(&disk.manifest)?;
+        Ok(disk)
+    }
+
     /// A copy of the project beside it, named `name`, to try something else from where this one
     /// is: what was built, the pictures of the original and the study, not the conversation,
     /// questions or usage. An app edited in place is copied into the copy's app/. What a build
@@ -3564,6 +3579,11 @@ mod tests {
         approved.set_person(|m| m.builder = Some("B".into())).unwrap();
         assert!(approved.require_recipient(None).is_err());
         assert!(next.confirm_repository(b"approved").is_err());
+        let revoked = approved.revoke_repository_approval().unwrap();
+        assert!(revoked.require_recipient(None).is_err());
+        assert!(Workspace::open(&next.root).unwrap().manifest.repository_destination.is_none());
+        assert!(copy.revoke_repository_approval().unwrap().require_recipient(None).is_err());
+        assert!(old.revoke_repository_approval().is_err());
     }
 
     #[test]

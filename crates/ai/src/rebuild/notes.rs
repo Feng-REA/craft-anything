@@ -118,6 +118,22 @@ fn take_left_with(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
     }
 }
 
+/// Remove the waiting files of discarded notes, each only while it still holds that exact note:
+/// a note a replacement project saved in the same folder stays.
+pub fn retire(dir: &Path, discarded: &[Carried]) {
+    for c in discarded {
+        let path = pending(dir, c.id);
+        let same = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|file| serde_json::from_value::<Left>(file.get("left")?.clone()).ok())
+            .is_some_and(|left| left == c.note);
+        if same {
+            crate::fsio::present(std::fs::remove_file(&path), "Removing a discarded note");
+        }
+    }
+}
+
 /// Take a note back before the builder read it: true when it was still waiting.
 pub fn take_back(dir: &Path, id: u64) -> bool {
     std::fs::remove_file(pending(dir, id)).is_ok()
@@ -261,6 +277,18 @@ mod tests {
         let changed = Left { pictures: vec![PathBuf::from("another-blue.png")], ..note };
         hand_over(&dir, 7, &changed.text, Some(&changed)).unwrap();
         assert_eq!(take_uncarried(&dir, &[carried]), [changed], "reusing an id must not discard different content");
+    }
+
+    #[test]
+    fn retired_notes_are_not_recovered_but_a_replacement_note_is() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = notes_dir(d.path());
+        let note = |text: &str| Left { text: text.into(), shown: text.into(), pictures: Vec::new(), added: Some(std::time::UNIX_EPOCH) };
+        hand_over(&dir, 1, "old", Some(&note("old"))).unwrap();
+        hand_over(&dir, 2, "new", Some(&note("new"))).unwrap();
+        let discarded = [Carried { id: 1, note: note("old") }, Carried { id: 2, note: note("other") }];
+        retire(&dir, &discarded);
+        assert_eq!(take_uncarried(&dir, &[]), [note("new")], "only the exact discarded note goes");
     }
 
     #[test]

@@ -165,6 +165,8 @@ pub struct BackendSnapshot {
 /// What a worker hands back to the UI thread.
 pub enum Done {
     RepositoryBuilder(Result<Box<craft_anything_engine::workspace::Workspace>, String>, Option<Box<BackendSnapshot>>),
+    /// A confirmed import lost its AI approval because its review was withdrawn meanwhile.
+    RepositoryRevoked(Result<Box<craft_anything_engine::workspace::Workspace>, String>),
     Repository(std::sync::Arc<craft_anything_ai::rebuild::repository::Snapshot>),
     Tool {
         tool: String,
@@ -2323,6 +2325,16 @@ impl CraftApp {
                 }
                 self.refresh_projects();
                 self.toast(tr("Repository AI approved. Continue when ready."), false);
+            }
+            Done::RepositoryRevoked(result) => {
+                let ws = match result {
+                    Ok(ws) => ws,
+                    Err(message) => return self.toast(message, true),
+                };
+                if self.workspace.as_ref().is_some_and(|open| open.root == ws.root) {
+                    self.workspace = Some(*ws);
+                }
+                self.refresh_projects();
             }
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
             Done::ProjectAnswer { root, id, shown, result, every_new_project } => self.answer_written(job, root, id, shown, result, every_new_project),

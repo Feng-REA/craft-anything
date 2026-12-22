@@ -249,6 +249,13 @@ impl CraftApp {
             return;
         }
         if changed {
+            // Confirmation finished after the review was withdrawn: its approval goes too.
+            if ws.manifest.start_files == [rebuild::repository::FILE] {
+                let project = ws.clone();
+                self.jobs.spawn(tr("Withdraw repository approval"), false, move |_| {
+                    Ok(Done::RepositoryRevoked(project.revoke_repository_approval().map(Box::new).map_err(|e| e.for_people())))
+                });
+            }
             return self.toast(tr("The repository review changed. No build started. Review and start again."), true);
         }
         let request = draft.request.trim().to_owned();
@@ -835,6 +842,9 @@ impl CraftApp {
             let left = self.runs.get(&root).map(RebuildRun::take_notes).unwrap_or_default();
             let current = Workspace::open(&root).ok();
             if !left.is_empty() && !self.runs.get(&root).zip(current.as_ref()).is_some_and(|(run, ws)| run.accepts_carried_notes(ws)) {
+                if let Some(run) = self.runs.get(&root) {
+                    run.discard_notes(&left);
+                }
                 self.toast(tr("The project or its AI changed. Unsent notes were discarded to prevent sharing them with another project."), true);
                 continue;
             }

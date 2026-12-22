@@ -559,6 +559,12 @@ impl RebuildRun {
         Some(notes.remove(i))
     }
 
+    /// Drop notes taken with [`Self::take_notes`] for good, so a later run can't recover them.
+    pub fn discard_notes(&self, discarded: &[Note]) {
+        let carried: Vec<notes::Carried> = discarded.iter().map(notes::Carried::from).collect();
+        notes::retire(&notes::notes_dir(self.inbox.dir()), &carried);
+    }
+
     /// How many notes are still waiting for the agent.
     pub fn queued(&self) -> usize {
         self.notes.lock().unwrap_or_else(PoisonError::into_inner).len()
