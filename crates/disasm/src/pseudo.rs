@@ -194,6 +194,20 @@ fn reg_width(o: Option<&Op>) -> u8 {
     }
 }
 
+/// Size of an x86 register, or of what is read from memory, in bytes.
+fn x86_width(o: &Op) -> u8 {
+    match o {
+        Op::Mem(m) => m.size,
+        Op::Reg(r) if canonical_reg(r) == *r => 8,
+        Op::Reg(r) => match r.as_bytes() {
+            [b'e', ..] | [.., b'd'] => 4,
+            [.., b'l' | b'h' | b'b'] => 1,
+            _ => 2,
+        },
+        _ => 0,
+    }
+}
+
 /// Memory width and sign extension of a scalar A64 load.
 fn scalar_load(i: &Insn) -> (u8, bool) {
     match i.mnemonic.as_str() {
@@ -1208,7 +1222,15 @@ impl Lifter<'_> {
             Some(rest) if signed => format!("*(int{rest}"),
             _ => text,
         };
-        let (a, b) = (typed(a), typed(b));
+        // And the number it is compared with: the byte 0x80 is -0x80 then.
+        let negative = match src.ops.as_slice() {
+            [read, Op::Imm(v), ..] if signed && self.mode.is_x86() => {
+                let spare = 64 - 8 * u32::from(x86_width(read).clamp(1, 8));
+                Some(v << spare >> spare).filter(|n| n != v)
+            }
+            _ => None,
+        };
+        let (a, b) = (typed(a), negative.map_or_else(|| typed(b), imm));
         match src.kind {
             Kind::Cmp => {
                 if matches!(c, Cond::Sign | Cond::NotSign) {
@@ -1987,6 +2009,15 @@ mod tests {
             (&[0xc4, 0xe2, 0x71, 0xe6, 0x02, 0xc3], &["__asm(\"cmpbexadd "]),
             // cmp dword [rdi], 3; setl al; ret
             (&[0x83, 0x3f, 3, 0x0f, 0x9c, 0xc0, 0xc3], &["al = *(int32_t*)(rdi) < 3;"]),
+            // cmp byte [rdi], 0x80; setl al; ret
+            (&[0x80, 0x3f, 0x80, 0x0f, 0x9c, 0xc0, 0xc3], &["al = *(int8_t*)(rdi) < -0x80;"]),
+            // cmp edi, -1000; setg al, or seta al; ret
+            (&[0x81, 0xff, 0x18, 0xfc, 0xff, 0xff, 0x0f, 0x9f, 0xc0, 0xc3], &["al = edi > -0x3e8;"]),
+            (&[0x81, 0xff, 0x18, 0xfc, 0xff, 0xff, 0x0f, 0x97, 0xc0, 0xc3], &["al = edi > 0xfffffc18 /* unsigned */;"]),
+            // cmp r9w, 0x8000; setl al; ret
+            (&[0x66, 0x41, 0x81, 0xf9, 0x00, 0x80, 0x0f, 0x9c, 0xc0, 0xc3], &["al = r9w < -0x8000;"]),
+            // test dil, 0x80; sets al; ret
+            (&[0x40, 0xf6, 0xc7, 0x80, 0x0f, 0x98, 0xc0, 0xc3], &["al = (dil & -0x80) < 0;"]),
             // cmp edi, esi; lock adc [rcx], eax; ret
             (&[0x39, 0xf7, 0xf0, 0x11, 0x01, 0xc3], &["*(uint32_t*)(rcx) += eax + (edi < esi /* unsigned */);"]),
             // cmp edi, esi; inc ecx; sbb eax, eax; ret: INC leaves the carry as it was
