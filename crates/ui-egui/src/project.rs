@@ -228,9 +228,24 @@ impl CraftApp {
         }));
     }
 
+    /// Whether the repository review that authorized `draft` was withdrawn or replaced since.
+    fn review_changed(&self, draft: &MakeDraft) -> bool {
+        draft.repository.as_ref().is_some_and(|repo| !repo.ready(self.settings.deep_mode) || !draft.same_review(&self.state.make))
+    }
+
+    /// Each frame, before finished jobs: a running confirmation learns that its review is gone.
+    pub(crate) fn watch_confirmation(&mut self) {
+        if let Some((live, draft)) = &self.confirming
+            && self.review_changed(draft)
+        {
+            live.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// A project from [`Self::start_make`] was made: its build starts.
     pub(crate) fn created(&mut self, ws: Workspace, draft: &MakeDraft, backend: String, pictures: Option<String>, attached: bool, saved_feed: Vec<FeedItem>) {
-        let changed = draft.repository.as_ref().is_some_and(|repo| !repo.ready(self.settings.deep_mode) || !draft.same_review(&self.state.make));
+        let changed = self.review_changed(draft);
+        self.confirming = None;
         // A project in a folder of its own stays in the list.
         self.remember_project(&ws.root);
         self.projects.retain(|p| p.root != ws.root);
@@ -242,20 +257,15 @@ impl CraftApp {
                 return self.toast(tr("Review the repository and confirm permission first."), true);
             };
             let draft = Box::new(draft.clone());
+            let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            self.confirming = Some((live.clone(), draft.clone()));
             self.creating = Some(self.jobs.spawn(tr("Confirm repository"), false, move |_| {
-                let ws = snapshot.confirm(&ws).map_err(|e| e.for_people())?;
+                let ws = snapshot.confirm(&ws, || live.load(std::sync::atomic::Ordering::SeqCst)).map_err(|e| e.for_people())?;
                 Ok(Done::Created { ws: Box::new(ws), draft, backend, pictures, attached, feed: saved_feed })
             }));
             return;
         }
         if changed {
-            // Confirmation finished after the review was withdrawn: its approval goes too.
-            if ws.manifest.start_files == [rebuild::repository::FILE] {
-                let project = ws.clone();
-                self.jobs.spawn(tr("Withdraw repository approval"), false, move |_| {
-                    Ok(Done::RepositoryRevoked(project.revoke_repository_approval().map(Box::new).map_err(|e| e.for_people())))
-                });
-            }
             return self.toast(tr("The repository review changed. No build started. Review and start again."), true);
         }
         let request = draft.request.trim().to_owned();
@@ -842,6 +852,12 @@ impl CraftApp {
             let left = self.runs.get(&root).map(RebuildRun::take_notes).unwrap_or_default();
             let current = Workspace::open(&root).ok();
             if !left.is_empty() && !self.runs.get(&root).zip(current.as_ref()).is_some_and(|(run, ws)| run.accepts_carried_notes(ws)) {
+                // Only a project known to be another one loses them; one that can't be read just now
+                // keeps their files for a later run.
+                if current.is_none() {
+                    self.toast(tr("The project couldn't be read. Unsent notes wait for its next run."), true);
+                    continue;
+                }
                 if let Some(run) = self.runs.get(&root) {
                     run.discard_notes(&left);
                 }
@@ -5073,6 +5089,14 @@ mod tests {
         app.handle_done(done);
         assert!(Workspace::open(&approved_ws.root).unwrap().require_reviewed().is_ok());
         assert_eq!(app.workspace.as_ref().unwrap().root, approved_ws.root);
+
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        app.confirming = Some((live.clone(), Box::new(draft)));
+        app.watch_confirmation();
+        assert!(live.load(std::sync::atomic::Ordering::SeqCst), "an unchanged review keeps confirming");
+        app.state.make = current;
+        app.watch_confirmation();
+        assert!(!live.load(std::sync::atomic::Ordering::SeqCst), "withdrawn consent reaches the running confirmation");
     }
 
     #[test]

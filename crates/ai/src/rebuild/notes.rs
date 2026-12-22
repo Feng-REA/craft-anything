@@ -81,7 +81,7 @@ fn left(dir: &Path, carried: &[Carried]) -> std::io::Result<Vec<Left>> {
     let mut notes = Vec::new();
     for id in ids {
         let bytes = std::fs::read(pending(dir, id))?;
-        let note = serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|file| serde_json::from_value::<Left>(file.get("left")?.clone()).ok());
+        let note = saved_left(&bytes);
         notes.extend(note.filter(|l| !l.text.trim().is_empty() && !carried.iter().any(|c| c.id == id && c.note == *l)));
     }
     Ok(notes)
@@ -107,29 +107,46 @@ fn take_left_with(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
             if wanted { notes } else { Vec::new() }
         }
         Err(e) => {
-            let aside = dir
-                .with_file_name(format!("notes-unread-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()));
-            match std::fs::rename(dir, &aside) {
-                Ok(()) => log::warn!("Couldn't read the notes waiting in {} ({e}); they're kept in {}", dir.display(), aside.display()),
-                Err(moved) => log::warn!("Couldn't read the notes waiting in {} ({e}), or move them aside ({moved})", dir.display()),
-            }
+            set_aside(dir, &e);
             Vec::new()
         }
     }
 }
 
-/// Remove the waiting files of discarded notes, each only while it still holds that exact note:
-/// a note a replacement project saved in the same folder stays.
+/// The person's words a note file keeps, if it is a note.
+fn saved_left(bytes: &[u8]) -> Option<Left> {
+    serde_json::from_slice::<serde_json::Value>(bytes).ok().and_then(|file| serde_json::from_value::<Left>(file.get("left")?.clone()).ok())
+}
+
+/// Move the notes folder where no run recovers it from, keeping its files for the person.
+fn set_aside(dir: &Path, e: &std::io::Error) {
+    let aside =
+        dir.with_file_name(format!("notes-unread-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()));
+    match std::fs::rename(dir, &aside) {
+        Ok(()) => log::warn!("Couldn't handle the notes waiting in {} ({e}); they're kept in {}", dir.display(), aside.display()),
+        Err(moved) => log::warn!("Couldn't handle the notes waiting in {} ({e}), or move them aside ({moved})", dir.display()),
+    }
+}
+
+/// Make discarded notes unrecoverable. Each file first leaves its waiting name by a rename, the
+/// one step that also claims a note for the builder, so nothing can swap it in between; the
+/// taken file is then checked, and a different note (a replacement project's) goes back. A file
+/// that can't be taken sets the whole folder aside, so no run recovers what should be gone.
 pub fn retire(dir: &Path, discarded: &[Carried]) {
     for c in discarded {
         let path = pending(dir, c.id);
-        let same = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|file| serde_json::from_value::<Left>(file.get("left")?.clone()).ok())
-            .is_some_and(|left| left == c.note);
-        if same {
-            crate::fsio::present(std::fs::remove_file(&path), "Removing a discarded note");
+        let taken = dir.join(format!("{}.discarded", c.id));
+        match std::fs::rename(&path, &taken) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return set_aside(dir, &e),
+        }
+        // Read under its new name only: a run recovers `<id>.json` files, so this one stays out
+        // of any run even when it can't be removed.
+        if std::fs::read(&taken).ok().and_then(|bytes| saved_left(&bytes)).is_some_and(|left| left == c.note) {
+            crate::fsio::present(std::fs::remove_file(&taken), "Removing a discarded note");
+        } else if let Err(e) = std::fs::rename(&taken, &path) {
+            log::warn!("Couldn't put back the note {} in {} ({e})", c.id, dir.display());
         }
     }
 }
@@ -289,6 +306,23 @@ mod tests {
         let discarded = [Carried { id: 1, note: note("old") }, Carried { id: 2, note: note("other") }];
         retire(&dir, &discarded);
         assert_eq!(take_uncarried(&dir, &[]), [note("new")], "only the exact discarded note goes");
+    }
+
+    /// A note that can't be taken from its folder must not come back with a later run.
+    #[cfg(unix)]
+    #[test]
+    fn a_note_that_cannot_be_retired_is_set_aside_with_its_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = notes_dir(d.path());
+        let note = Left { text: "old".into(), shown: "old".into(), pictures: Vec::new(), added: Some(std::time::UNIX_EPOCH) };
+        hand_over(&dir, 1, "old", Some(&note)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        retire(&dir, &[Carried { id: 1, note }]);
+        assert!(take_uncarried(&dir, &[]).is_empty(), "the folder went aside, so nothing is recovered");
+        let aside = std::fs::read_dir(d.path()).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("notes-unread-")).unwrap();
+        std::fs::set_permissions(aside.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(aside.path().join("1.json").is_file(), "the person's words are kept aside");
     }
 
     #[test]

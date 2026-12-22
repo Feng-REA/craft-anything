@@ -1553,8 +1553,10 @@ impl Workspace {
         Ok(ws)
     }
 
-    /// Check the reservation and the exact reviewed bytes together before publishing.
-    pub fn confirm_repository(&self, snapshot: &[u8]) -> Result<Self, ToolError> {
+    /// Check the reservation and the exact reviewed bytes together before publishing. `live` says
+    /// whether the review that authorized this is still in place; it is asked under the lock, so a
+    /// review withdrawn while this waited publishes nothing and approves no one.
+    pub fn confirm_repository(&self, snapshot: &[u8], live: impl FnOnce() -> bool) -> Result<Self, ToolError> {
         use sha2::{Digest, Sha256};
         let _lock = lock_manifest(&self.root)?;
         let mut disk = Self::open(&self.root)?;
@@ -1568,6 +1570,9 @@ impl Workspace {
             || disk.manifest.stack != self.manifest.stack
         {
             return Err(ToolError::invalid("The pending import changed. Check the repository again."));
+        }
+        if !live() {
+            return Err(ToolError::invalid("The repository review changed before confirmation. Check the repository again."));
         }
         disk.refuse_read_only()?;
         std::fs::create_dir_all(disk.reference_dir()).map_err(|e| ToolError::io("reference", e))?;
@@ -1667,21 +1672,6 @@ impl Workspace {
         disk.manifest.repository_destination = Some(destination);
         disk.manifest.repository_recipient = Some(name.clone());
         disk.manifest.builder = Some(name);
-        disk.write_manifest_locked(&disk.manifest)?;
-        Ok(disk)
-    }
-
-    /// Withdraw the AI approval of this confirmed import, when the review that authorized it was
-    /// withdrawn while confirmation ran. The person approves an AI again in the project first.
-    pub fn revoke_repository_approval(&self) -> Result<Self, ToolError> {
-        let _lock = lock_manifest(&self.root)?;
-        let mut disk = Self::open(&self.root)?;
-        disk.refuse_read_only()?;
-        if disk.manifest.start_files != [REPOSITORY_REFERENCE] || disk.manifest.repository_instance != self.manifest.repository_instance {
-            return Err(ToolError::invalid("The project changed. Open it again."));
-        }
-        disk.manifest.repository_recipient = None;
-        disk.manifest.repository_destination = None;
         disk.write_manifest_locked(&disk.manifest)?;
         Ok(disk)
     }
@@ -3551,10 +3541,11 @@ mod tests {
         std::fs::rename(&old.root, d.path().join("moved")).unwrap();
         let next = create();
         assert_eq!(old.root, next.root);
-        assert!(old.confirm_repository(b"approved").is_err());
-        assert!(next.confirm_repository(b"changed").is_err());
+        assert!(old.confirm_repository(b"approved", || true).is_err());
+        assert!(next.confirm_repository(b"changed", || true).is_err());
+        assert!(next.confirm_repository(b"approved", || false).is_err(), "a withdrawn review publishes nothing");
         assert!(!next.root.join(REPOSITORY_REFERENCE).exists());
-        let confirmed = next.confirm_repository(b"approved").unwrap();
+        let confirmed = next.confirm_repository(b"approved", || true).unwrap();
         assert!(confirmed.require_reviewed().is_ok());
         let mut stale = next.clone();
         stale.rename("New name").unwrap();
@@ -3578,12 +3569,7 @@ mod tests {
         assert_ne!(copy.manifest.repository_instance, approved.manifest.repository_instance);
         approved.set_person(|m| m.builder = Some("B".into())).unwrap();
         assert!(approved.require_recipient(None).is_err());
-        assert!(next.confirm_repository(b"approved").is_err());
-        let revoked = approved.revoke_repository_approval().unwrap();
-        assert!(revoked.require_recipient(None).is_err());
-        assert!(Workspace::open(&next.root).unwrap().manifest.repository_destination.is_none());
-        assert!(copy.revoke_repository_approval().unwrap().require_recipient(None).is_err());
-        assert!(old.revoke_repository_approval().is_err());
+        assert!(next.confirm_repository(b"approved", || true).is_err());
     }
 
     #[test]

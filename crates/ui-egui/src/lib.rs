@@ -165,8 +165,6 @@ pub struct BackendSnapshot {
 /// What a worker hands back to the UI thread.
 pub enum Done {
     RepositoryBuilder(Result<Box<craft_anything_engine::workspace::Workspace>, String>, Option<Box<BackendSnapshot>>),
-    /// A confirmed import lost its AI approval because its review was withdrawn meanwhile.
-    RepositoryRevoked(Result<Box<craft_anything_engine::workspace::Workspace>, String>),
     Repository(std::sync::Arc<craft_anything_ai::rebuild::repository::Snapshot>),
     Tool {
         tool: String,
@@ -729,6 +727,9 @@ pub struct CraftApp {
     saving: Option<u64>,
     /// A new project being made (Start waits for it).
     pub creating: Option<u64>,
+    /// While a repository import is confirmed: whether the review that started it is still in
+    /// place, and that review. Confirmation asks it under the project lock.
+    pub(crate) confirming: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, Box<state::MakeDraft>)>,
     /// Role choices (who builds, who extracts) not saved yet, the latest per role. They're saved
     /// one job at a time, in order, so a quick second choice can't be overtaken by the first.
     roles_wanted: Vec<(craft_anything_ai::Role, Option<String>)>,
@@ -906,6 +907,7 @@ impl CraftApp {
             save_due: None,
             saving: None,
             creating: None,
+            confirming: None,
             signing_in: None,
             repository_approvals: Default::default(),
             limit_jobs: std::collections::HashMap::new(),
@@ -2326,16 +2328,6 @@ impl CraftApp {
                 self.refresh_projects();
                 self.toast(tr("Repository AI approved. Continue when ready."), false);
             }
-            Done::RepositoryRevoked(result) => {
-                let ws = match result {
-                    Ok(ws) => ws,
-                    Err(message) => return self.toast(message, true),
-                };
-                if self.workspace.as_ref().is_some_and(|open| open.root == ws.root) {
-                    self.workspace = Some(*ws);
-                }
-                self.refresh_projects();
-            }
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
             Done::ProjectAnswer { root, id, shown, result, every_new_project } => self.answer_written(job, root, id, shown, result, every_new_project),
             Done::Thumb { path, image } => self.thumb_ready(path, image),
@@ -3029,6 +3021,7 @@ pub(crate) fn read_backends(hub: &AiHub) -> BackendSnapshot {
 impl CraftApp {
     /// Act on every background job that has finished since the last frame.
     pub(crate) fn take_finished_jobs(&mut self) {
+        self.watch_confirmation();
         for f in self.jobs.poll() {
             let (job, ok) = (f.job, f.result.is_ok());
             guard("job result", || self.handle_done(f));

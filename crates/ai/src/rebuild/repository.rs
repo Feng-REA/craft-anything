@@ -213,8 +213,8 @@ impl Snapshot {
         )
     }
 
-    pub fn confirm(&self, workspace: &Workspace) -> Result<Workspace, ToolError> {
-        workspace.confirm_repository(&self.data)
+    pub fn confirm(&self, workspace: &Workspace, live: impl FnOnce() -> bool) -> Result<Workspace, ToolError> {
+        workspace.confirm_repository(&self.data, live)
     }
 
     pub fn create(&self, parent: &Path, request: &str, fields: super::project::NewProjectFields<'_>, destination: String) -> Result<Workspace, ToolError> {
