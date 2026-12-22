@@ -3581,6 +3581,10 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-zip64-record-extent
 - [x] Recover ZIP64 records shifted by prepended data with a bounded lookbehind and preserve the fallback for locator-shaped classic comments.
       — claimed: Afloat16, branch bugfix/r3.12-zip64-prefix-recovery-20261111
+- [x] A script with a ZIP behind it, such as a Python zipapp or a JAR with its launch script in
+      front, opens as that archive in `core_archive_show`, `core_archive_extract`,
+      `java_archive_show` and triage, instead of as one file of unknown kind.
+      — claimed: haranishi, branch bugfix/r3.12-zip-behind-a-launch-script
 - [x] Preserve fractional seconds when projecting binary plist dates and keyed-archive NSDate values, including dates before the reference epoch and rounding across a day boundary.
       — claimed: Afloat16, branch bugfix/r3.12-plist-fractional-dates-20261111
 - [x] Round a binary plist date's microseconds to the even one on an exact tie, as `datetime.timedelta` and

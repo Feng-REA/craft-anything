@@ -193,7 +193,7 @@ fn load(ctx: &Ctx<'_>, path: Option<&str>) -> Result<Source, ToolError> {
         let bytes = input.bytes.to_vec();
         return Ok(Source { input, zip: None, single: Some((name, bytes)) });
     }
-    if zip::looks_like_zip(&input.bytes) {
+    if zip::looks_like_zip(&input.bytes) || craft_anything_formats::is_zip_behind_script(&input.bytes) {
         let z = zip::parse(&input.bytes, 500_000)
             .map_err(|e| ToolError::new(ErrorCode::NotSupported, format!("Couldn't read the archive's ZIP directory: {e}")))?;
         return Ok(Source { input, zip: Some(z), single: None });
@@ -834,6 +834,18 @@ mod tests {
         // archive tool rejects a bare class
         let err = call_err(&e, "java_archive_show", json!({"path": path}));
         assert_eq!(err.code, craft_anything_evidence::ErrorCode::NotSupported);
+    }
+
+    /// `java -jar` runs a JAR that has its launch script in front, so it opens like the JAR alone.
+    #[test]
+    fn a_jar_behind_its_launch_script_opens() {
+        let e = Engine::new(crate::testing::session());
+        let bytes = [b"#!/bin/sh\nexec java -jar \"$0\" \"$@\"\n".as_slice(), &fx::notes_jar()].concat();
+        let script = craft_anything_testkit::temp_file("notes", &bytes);
+        let shown = call(&e, "java_archive_show", json!({"path": script}));
+        assert_eq!(shown["result"], call(&e, "java_archive_show", json!({"path": jar()}))["result"]);
+        let listed = call(&e, "core_archive_show", json!({"path": script}));
+        assert!(listed["result"].to_string().contains("com/example/Hello.class"), "{listed}");
     }
 
     #[test]
