@@ -1252,8 +1252,9 @@ impl Facts {
 /// top folder is above the project's own (a home folder kept in git) says nothing about it.
 fn project_git(ws: &Workspace, app: &Path) -> Option<GitStatus> {
     let s = craft_anything_engine::git::project_status(ws, &craft_anything_engine::tool::CancelToken::default()).ok()?;
-    let top = std::path::absolute(&s.root).unwrap_or_else(|_| s.root.clone());
-    let mine = [&ws.root, app].iter().any(|d| std::path::absolute(d).is_ok_and(|d| top.starts_with(&d)));
+    // Links are followed: a project folder that is one can lead into another working copy.
+    let top = std::fs::canonicalize(&s.root).ok()?;
+    let mine = [&ws.root, app].iter().any(|d| std::fs::canonicalize(d).is_ok_and(|d| top.starts_with(&d)));
     mine.then_some(s)
 }
 
@@ -1262,13 +1263,19 @@ fn project_git(ws: &Workspace, app: &Path) -> Option<GitStatus> {
 fn git_lines(s: &GitStatus) -> Vec<String> {
     let branch = s.branch.as_ref().map_or_else(|| tr("No branch (a detached commit)"), |b| trf("Branch {branch}", &[("branch", b)]));
     let changes = match (s.changed, s.counts_capped) {
-        (0, false) => tr("Everything is committed."),
+        (0, false) => tr("The app's files are all committed."),
         (_, true) => trf("More than {n} file(s) not committed.", &[("n", &s.changed.to_string())]),
         (n, false) => trf("{n} file(s) not committed.", &[("n", &n.to_string())]),
     };
     let mut lines = vec![branch, changes];
     if s.conflicted > 0 {
         lines.push(trf("{n} file(s) with an unfinished merge.", &[("n", &s.conflicted.to_string())]));
+    }
+    if s.submodules_unchecked {
+        lines.push(tr("Changes inside submodules aren't checked."));
+    }
+    if s.filters_skipped {
+        lines.push(tr("This repository's own file filters weren't run, so unchanged files may be counted."));
     }
     lines.push(match (&s.upstream, s.ahead, s.behind) {
         (None, ..) => tr("Not linked to a branch on a server."),
@@ -3270,7 +3277,9 @@ mod tests {
     #[test]
     fn git_lines_say_the_branch_the_changes_and_the_upstream() {
         let mut s = GitStatus { branch: Some("main".into()), ..GitStatus::default() };
-        assert_eq!(git_lines(&s), ["Branch main", "Everything is committed.", "Not linked to a branch on a server."]);
+        assert_eq!(git_lines(&s), ["Branch main", "The app's files are all committed.", "Not linked to a branch on a server."]);
+        let limited = GitStatus { submodules_unchecked: true, filters_skipped: true, ..s.clone() };
+        assert_eq!(git_lines(&limited).len(), git_lines(&s).len() + 2, "what wasn't checked is said");
         s.upstream = Some("origin/main".into());
         (s.ahead, s.behind, s.changed, s.conflicted) = (Some(2), Some(1), 3, 1);
         assert_eq!(

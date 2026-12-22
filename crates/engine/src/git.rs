@@ -3,8 +3,10 @@
 //!
 //! Read-only and offline: `git status` compares with the upstream as this computer last fetched
 //! it and never fetches. It runs with `--no-optional-locks`, so it doesn't refresh the index
-//! (a write), and with `core.fsmonitor` off, so a repository's config can't start another
-//! program. Every run goes through [`Process`]: stdin closed, a deadline, no prompt.
+//! (a write), and with `core.fsmonitor` and the repository's own content filters off, so a
+//! repository's config can't start another program. Submodules aren't looked inside, since git
+//! would read each with that submodule's config. Every run goes through [`Process`]: stdin closed,
+//! a deadline, no prompt.
 
 use crate::workspace::{OWN_NAMES, Workspace, inside};
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -26,6 +28,9 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const OUTPUT_CAP: usize = 4 * 1024 * 1024;
 /// Most folders walked up from a folder looking for a `.git` entry.
 const MAX_DEPTH: usize = 256;
+/// What a git hook sets for its own repository. Left out of what git is started with, so it finds
+/// the repository from the folder it's asked about.
+const INHERITED: [&str; 5] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"];
 
 /// What `git status` says about a working copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,10 +70,19 @@ pub struct GitStatus {
     /// How many of [`GitStatus::own_changed`] git doesn't track.
     #[serde(default)]
     pub own_untracked: usize,
+    /// The working copy has submodules. Uncommitted changes inside them aren't looked for, so a
+    /// clean status says nothing about them.
+    #[serde(default)]
+    pub submodules_unchecked: bool,
+    /// The repository's own config names content filters, which are programs: they weren't run, so
+    /// a file they change can be counted as changed when it isn't.
+    #[serde(default)]
+    pub filters_skipped: bool,
 }
 
 impl GitStatus {
-    /// Nothing to commit: no staged, unstaged, untracked or conflicted files.
+    /// Nothing to commit: no staged, unstaged, untracked or conflicted files. Changes inside
+    /// submodules aren't known ([`GitStatus::submodules_unchecked`]).
     pub fn clean(&self) -> bool {
         self.changed == 0 && !self.counts_capped
     }
@@ -115,20 +129,42 @@ fn read(git: Option<&Path>, dir: &Path, project: Option<&Path>, cancel: &CancelT
         return Err(ToolError::new(ErrorCode::EngineMissing, "git isn't installed or isn't on your PATH.")
             .with_remediation("Install git (git-scm.com), then open the project again."));
     };
-    let cancel = cancel.clone();
-    let out = Process::new(git)
-        .arg("-C")
-        .arg(process::native_path(dir))
-        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"])
-        .args(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignore-submodules=dirty"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("LC_ALL", "C")
-        .timeout(TIMEOUT)
-        .stdout_cap(OUTPUT_CAP)
-        .cancel_when(move || cancel.is_cancelled())
-        .label("git status")
-        .run()?;
+    let command = |label: &str, args: &[String]| {
+        let cancel = cancel.clone();
+        INHERITED
+            .into_iter()
+            .fold(Process::new(git), Process::env_remove)
+            .arg("-C")
+            .arg(process::native_path(dir))
+            .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"])
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("LC_ALL", "C")
+            .timeout(TIMEOUT)
+            .stdout_cap(OUTPUT_CAP)
+            .cancel_when(move || cancel.is_cancelled())
+            .label(label)
+            .run()
+    };
+    let list = ["config", "--show-scope", "--name-only", "-z", "--get-regexp", r"^filter\..*\.(clean|process)$"];
+    let found = command("git config", &list.map(String::from))?;
+    // Exit code 1 without a word is "no such setting".
+    if !found.success && !(found.stdout.is_empty() && found.stderr.is_empty()) {
+        return Err(process::nonzero_error_with("git", &found, Some(&format!("git -C \"{}\" config --get-regexp filter", dir.display()))));
+    }
+    let filters = repository_filters(&found.stdout)
+        .filter(|_| !found.stdout_truncated)
+        .ok_or_else(|| ToolError::unsupported("This repository's config names a content filter that can't be turned off, so its git state wasn't read."))?;
+    let mut args = Vec::new();
+    for name in &filters {
+        // Without a command a filter does nothing, and one that's required would fail instead.
+        for set in ["clean=", "process=", "required=false"] {
+            args.extend(["-c".to_string(), format!("filter.{name}.{set}")]);
+        }
+    }
+    args.extend(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--ignore-submodules=dirty"].map(String::from));
+    let out = command("git status", &args)?;
     if !out.success {
         // git says "not a repository" with the same exit code as every other fatal error, so
         // whether there is one is looked up on disk, not read from its words.
@@ -138,14 +174,42 @@ fn read(git: Option<&Path>, dir: &Path, project: Option<&Path>, cancel: &CancelT
         }
         return Err(process::nonzero_error_with("git", &out, Some(&format!("git -C \"{}\" status", dir.display()))));
     }
-    let root = root_of(dir).unwrap_or_else(|| std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()));
-    let project = project.map(|p| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
+    let root = root_of(dir).unwrap_or_else(|| real(dir));
+    let project = project.map(real);
     // git gives every path relative to the working copy's top folder.
     let own = |path: &str| project.as_ref().is_some_and(|p| is_own(p, &root.join(path)));
     let mut status = parse_porcelain_v2_with(&out.stdout, &own);
     status.counts_capped |= out.stdout_truncated;
+    status.submodules_unchecked = root.join(".gitmodules").is_file();
+    status.filters_skipped = !filters.is_empty();
     status.root = root;
     Ok(status)
+}
+
+/// The content filters the repository's own config sets a program for, from what `git config
+/// --show-scope --name-only -z` lists; `None` when one can't be turned off. `git status` runs a
+/// file's `clean` filter to compare it, and a project folder that came from someone else can name
+/// any program there. Filters from the person's own or the system's config (Git LFS) are left out.
+fn repository_filters(listed: &[u8]) -> Option<std::collections::BTreeSet<String>> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut records = listed.split(|b| *b == 0);
+    while let (Some(scope), Some(key)) = (records.next(), records.next()) {
+        if matches!(scope, b"system" | b"global" | b"command") {
+            continue;
+        }
+        let (name, _) = std::str::from_utf8(key).ok()?.strip_prefix("filter.")?.rsplit_once('.')?;
+        // `-c` ends a key at its first `=`, so a name with one can't be set from here.
+        if name.contains('=') {
+            return None;
+        }
+        names.insert(name.to_string());
+    }
+    Some(names)
+}
+
+/// `path` where git finds it, with links followed, in the plain form the system's programs read.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).map(|p| PathBuf::from(process::native_path(&p))).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Whether `path` is one of Craft Anything's own files or folders in `project` ([`OWN_NAMES`]).
@@ -158,10 +222,10 @@ fn in_working_copy(dir: &Path) -> bool {
     root_of(dir).is_some()
 }
 
-/// The nearest folder at or above `dir` that holds a `.git` entry.
+/// The nearest folder at or above `dir` that holds a `.git` entry. Links in `dir` are followed
+/// first, as git does: the folders above a link aren't the ones above what it leads to.
 fn root_of(dir: &Path) -> Option<PathBuf> {
-    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-    dir.ancestors().take(MAX_DEPTH).find(|a| a.join(".git").symlink_metadata().is_ok()).map(Path::to_path_buf)
+    real(dir).ancestors().take(MAX_DEPTH).find(|a| a.join(".git").symlink_metadata().is_ok()).map(Path::to_path_buf)
 }
 
 /// Read `git status --porcelain=v2 --branch -z` output. Unknown lines are skipped (a newer git
@@ -192,13 +256,13 @@ pub fn parse_porcelain_v2_with(out: &[u8], own: &dyn Fn(&str) -> bool) -> GitSta
             "u" => line.splitn(11, ' ').nth(10),
             _ => None,
         };
-        if path.is_some_and(own) {
+        // A rename's original path follows as a record of its own. Moving an app file in among our
+        // records (or one of ours out) changes the app, so a rename is ours only when both ends are.
+        let original = if kind == "2" { records.next().map(String::from_utf8_lossy) } else { None };
+        if path.is_some_and(own) && original.as_deref().is_none_or(own) {
             s.own_changed = s.own_changed.saturating_add(1);
             if kind == "?" {
                 s.own_untracked = s.own_untracked.saturating_add(1);
-            }
-            if kind == "2" {
-                records.next();
             }
             continue;
         }
@@ -212,10 +276,6 @@ pub fn parse_porcelain_v2_with(out: &[u8], own: &dyn Fn(&str) -> bool) -> GitSta
                 }
                 if xy.get(1).is_some_and(|c| *c != b'.') {
                     s.unstaged = s.unstaged.saturating_add(1);
-                }
-                // A rename's original path follows as a record of its own.
-                if kind == "2" {
-                    records.next();
                 }
             }
             "u" => s.conflicted = s.conflicted.saturating_add(1),
@@ -273,7 +333,7 @@ pub(crate) mod test_repo {
         let out = Process::new(git)
             .arg("-C")
             .arg(dir)
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
             .args(args)
             .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -459,10 +519,90 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc merge.txt\0\
 2 R. N... 100644 100644 100644 aaa bbb R100 inbox/new.json\0inbox/old.json\0\
 u UU N... 100644 100644 100644 100644 aaa bbb ccc feed.json\0\
 ? inbox/\0? notes.txt\0";
-        let own = |p: &str| ["craft.json", "inbox/new.json", "feed.json", "inbox/"].contains(&p);
+        let own = |p: &str| ["craft.json", "inbox/new.json", "inbox/old.json", "feed.json", "inbox/"].contains(&p);
         let s = parse_porcelain_v2_with(out, &own);
         assert_eq!((s.staged, s.unstaged, s.untracked, s.conflicted, s.changed), (0, 1, 1, 0, 2), "{s:?}");
         assert_eq!((s.own_changed, s.own_untracked), (4, 1), "the rename's old path isn't another file");
+        // An app file moved in among our records, or one of ours moved out, is a change to the app.
+        for (to, from) in [("inbox/new.json", "readme.txt"), ("readme.txt", "inbox/old.json")] {
+            let out = format!("2 R. N... 100644 100644 100644 aaa bbb R100 {to}\0{from}\0? notes.txt\0");
+            let s = parse_porcelain_v2_with(out.as_bytes(), &own);
+            assert_eq!((s.staged, s.untracked, s.changed, s.own_changed), (1, 1, 2, 0), "{from} -> {to}: {s:?}");
+        }
+    }
+
+    #[test]
+    fn every_file_in_an_untracked_folder_is_counted() {
+        let Some(git) = git_or_skip("every_file_in_an_untracked_folder_is_counted") else { return };
+        let d = tempfile::tempdir().unwrap();
+        committed(&git, d.path());
+        std::fs::create_dir(d.path().join("src")).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(d.path().join("src").join(name), "x").unwrap();
+        }
+        let s = read(d.path()).unwrap();
+        assert_eq!((s.untracked, s.changed), (2, 2), "{s:?}");
+    }
+
+    /// A project folder from someone else can name any program as a content filter in its config,
+    /// and the Project screen reads the git state without asking.
+    #[test]
+    fn a_repositorys_own_filter_programs_are_not_run() {
+        let Some(git) = git_or_skip("a_repositorys_own_filter_programs_are_not_run") else { return };
+        let d = tempfile::tempdir().unwrap();
+        let work = d.path().join("work");
+        committed(&git, &work);
+        let ran = d.path().join("ran");
+        assert!(!read(&work).unwrap().filters_skipped);
+        std::fs::create_dir_all(work.join(".git/info")).unwrap();
+        std::fs::write(work.join(".git/info/attributes"), "*.txt filter=theirs\n").unwrap();
+        run(&git, &work, &["config", "filter.theirs.clean", "echo ran > ../ran; cat"]);
+        run(&git, &work, &["config", "filter.theirs.required", "true"]);
+        // The same length, so git has to compare what's in it.
+        std::fs::write(work.join("readme.txt"), "two\n").unwrap();
+        let s = read(&work).unwrap();
+        assert!(!ran.exists(), "reading the state ran the repository's program");
+        assert_eq!((s.unstaged, s.changed, s.filters_skipped), (1, 1, true), "{s:?}");
+        run(&git, &work, &["status"]);
+        assert!(ran.exists(), "a plain git status does run it, so the check above means something");
+        // `-c` can't turn off a filter with `=` in its name, so nothing is read.
+        run(&git, &work, &["config", "filter.a=b.clean", "cat"]);
+        assert_eq!(read(&work).unwrap_err().code, ErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn only_the_repositorys_own_filters_are_turned_off() {
+        let listed = b"global\0filter.lfs.clean\0system\0filter.lfs.process\0local\0filter.a.b.clean\0worktree\0filter.c.process\0";
+        let names: Vec<String> = repository_filters(listed).unwrap().into_iter().collect();
+        assert_eq!(names, ["a.b", "c"]);
+        assert_eq!(repository_filters(b"local\0filter.\xff.clean\0"), None, "a name that can't be passed on isn't skipped");
+    }
+
+    #[test]
+    fn a_working_copy_with_submodules_says_they_were_not_checked() {
+        let Some(git) = git_or_skip("a_working_copy_with_submodules_says_they_were_not_checked") else { return };
+        let d = tempfile::tempdir().unwrap();
+        committed(&git, d.path());
+        assert!(!read(d.path()).unwrap().submodules_unchecked);
+        std::fs::write(d.path().join(".gitmodules"), "[submodule \"library\"]\n\tpath = library\n\turl = ../library\n").unwrap();
+        run(&git, d.path(), &["add", ".gitmodules"]);
+        run(&git, d.path(), &["commit", "-q", "-m", "Add a library"]);
+        let s = read(d.path()).unwrap();
+        assert!(s.clean() && s.submodules_unchecked, "{s:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_behind_a_link_is_read_in_the_working_copy_it_leads_to() {
+        let Some(git) = git_or_skip("a_folder_behind_a_link_is_read_in_the_working_copy_it_leads_to") else { return };
+        let d = tempfile::tempdir().unwrap();
+        let outer = d.path().join("outer");
+        committed(&git, &outer);
+        std::fs::create_dir_all(outer.join("project/app")).unwrap();
+        std::fs::create_dir(d.path().join("links")).unwrap();
+        std::os::unix::fs::symlink(outer.join("project"), d.path().join("links/project")).unwrap();
+        let s = read(&d.path().join("links/project/app")).unwrap();
+        assert_eq!(s.root, std::fs::canonicalize(&outer).unwrap());
     }
 
     #[test]

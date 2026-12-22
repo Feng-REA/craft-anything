@@ -106,7 +106,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: crate::git::STATUS_TOOL,
             title: "Show a project's git state",
-            summary: "When a project's app folder is a git working copy: its branch, the commit checked out, how many files are staged, changed, untracked or conflicted (Craft Anything's own records in the project folder are counted apart), and how far the branch is ahead of or behind its upstream as this computer last fetched it. Read-only and offline: it runs `git status` (with no optional locks and no fsmonitor) and never fetches. Says so when git isn't installed or the folder isn't a working copy.",
+            summary: "When a project's app folder is a git working copy: its branch, the commit checked out, how many files are staged, changed, untracked or conflicted (Craft Anything's own records in the project folder are counted apart), and how far the branch is ahead of or behind its upstream as this computer last fetched it. Read-only and offline: it runs `git status` (with no optional locks, no fsmonitor and none of the repository's own filter programs) and never fetches. Uncommitted changes inside submodules aren't checked, and the result says so. Says so when git isn't installed or the folder isn't a working copy.",
             beginner: "Shows whether the project's files are saved in git.",
             toolset: Toolset::Projects,
             effects: Effects::READ_ONLY.union(Effects::LAUNCHES_PROCESS),
@@ -991,8 +991,10 @@ fn git_json(app: &std::path::Path, s: &crate::git::GitStatus) -> Value {
         "own_untracked": s.own_untracked,
         "clean": s.clean(),
         "counts_capped": s.counts_capped,
+        "submodules_unchecked": s.submodules_unchecked,
+        "filters_skipped": s.filters_skipped,
         "fetched": false,
-        "note": "Ahead and behind compare with the upstream as this computer last fetched it; nothing was fetched. Craft Anything's own files in the project folder (craft.json, feed.json, inbox/...) are left out of the counts and counted in own_changed and own_untracked.",
+        "note": "Ahead and behind compare with the upstream as this computer last fetched it; nothing was fetched. Craft Anything's own files in the project folder (craft.json, feed.json, inbox/...) are left out of the counts and counted in own_changed and own_untracked. When submodules_unchecked is true, uncommitted changes inside submodules weren't looked for, so clean doesn't cover them. When filters_skipped is true, the repository's config names filter programs that weren't run, so an unchanged file they rewrite may be counted as changed.",
     })
 }
 

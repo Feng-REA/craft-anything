@@ -2995,7 +2995,7 @@ Gaps found while using the app for real projects.
 - [x] Show a project's git state when its app folder is a git working copy: branch, files with
       uncommitted changes (staged, changed, untracked, conflicted) and ahead/behind its upstream
       as last fetched, never fetching (`project_git_status`; the Project screen reads it on a
-      worker). First part of #1789
+      worker). Changes inside submodules aren't checked, and it says so. First part of #1789
       - claimed: ilijachrchev, branch feature/1789-git-status
 - [ ] Pull a project's app folder from its upstream from the Project screen, saying what
       changed and stopping on a conflict (#1789)
