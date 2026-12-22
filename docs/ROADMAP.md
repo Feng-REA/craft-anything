@@ -3561,6 +3561,11 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.12-js-eval-param-renaming-1115
 - [x] Decode Swift same-type generic requirements as `A == B` / `A.X == B` instead of rejecting them as unsupported requirement kinds.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-same-type-req
+- [x] The other kinds of Swift generic requirements decode: a superclass, `AnyObject`, `~Copyable` and
+      the standard library's own layouts. `_$s6limits6repairyyxAA7VehicleCRbzlF` is
+      `limits.repair<A where A: limits.Vehicle>(A) -> ()`. A protocol named before a nested type's
+      path (`A.Car.Tag: P`) is no longer read as a part of that path.
+      — claimed: haranishi, branch bugfix/r3.12-swift-requirement-kinds
 - [x] Read nested-depth generic parameters (`d`) in Swift associated-type references (`Qy`), so symbols such as the `_poiy` infix generic specialization over a RangeReplaceableCollection decode instead of failing with "expected an index".
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-generic-specialization-expected-an-index
 - [x] Read a Swift conformance requirement whose protocol is spelled out as a module and a name instead of a protocol kind letter, so `$sSJ5write2toyxz_ts16TextOutputStreamRzlF` reads `Swift.Character.write<A where A: Swift.TextOutputStream>(to: inout A) -> ()`; a plain generic signature now lists the one parameter it declares (`<A where A1: Swift.Error>`), and a local variable's accessor reads `getter of x #1 : Swift.Bool in …`.
