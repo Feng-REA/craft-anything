@@ -237,20 +237,21 @@ pub fn claim(dir: &Path) -> Vec<String> {
     let mut ids: Vec<u64> =
         entries.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok())).collect();
     ids.sort_unstable();
-    ids.into_iter()
-        .filter_map(|id| {
-            let ours = taking(dir, id);
-            std::fs::rename(pending(dir, id), &ours).ok()?;
-            let file = std::fs::read(&ours).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
-            let text = file.as_ref().and_then(|f| f.get("text")).and_then(serde_json::Value::as_str).map(String::from);
-            // Given only if it's also marked read: otherwise it would go again after the turn.
-            let given = text.filter(|_| std::fs::rename(&ours, read(dir, id)).is_ok());
-            if given.is_none() {
-                let _ = std::fs::rename(&ours, pending(dir, id));
-            }
-            given
-        })
-        .collect()
+    ids.into_iter().filter_map(|id| claim_one(dir, id, |at| std::fs::read(at))).collect()
+}
+
+/// Claim one note: take its file, and only then read it.
+fn claim_one(dir: &Path, id: u64, read_file: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>) -> Option<String> {
+    let ours = taking(dir, id);
+    std::fs::rename(pending(dir, id), &ours).ok()?;
+    let file = read_file(&ours).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let text = file.as_ref().and_then(|f| f.get("text")).and_then(serde_json::Value::as_str).map(String::from);
+    // Given only if it's also marked read: otherwise it would go again after the turn.
+    let given = text.filter(|_| std::fs::rename(&ours, read(dir, id)).is_ok());
+    if given.is_none() {
+        let _ = std::fs::rename(&ours, pending(dir, id));
+    }
+    given
 }
 
 /// What the builder is sent when the person corrects a message it has already read (#2944): a
@@ -341,6 +342,21 @@ mod tests {
         assert!(claim(&dir).is_empty(), "a held note can't be taken");
         hand_over(&dir, 3, "new words", Some(&note("new words"))).unwrap();
         assert_eq!(left(&dir, &[]).unwrap(), [note("being taken"), note("being corrected"), note("new words")]);
+    }
+
+    /// A correction made while the hook reads the note can't replace it any more: the builder is
+    /// getting the old words, so it must be told what changed (#2969 review).
+    #[test]
+    fn a_correction_cant_replace_a_note_while_the_hook_reads_it() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = notes_dir(d.path());
+        hand_over(&dir, 1, "Make it bleu", None).unwrap();
+        let given = claim_one(&dir, 1, |at| {
+            assert_eq!(hold(&dir, 1).unwrap(), Taken::ByBuilder);
+            std::fs::read(at)
+        });
+        assert_eq!(given.as_deref(), Some("Make it bleu"));
+        assert!(was_read(&dir, 1));
     }
 
     #[test]
