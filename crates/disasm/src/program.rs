@@ -377,8 +377,13 @@ impl Program {
         let mut hit_function_cap = false;
         let mut hit_insn_cap = false;
         let mut covered: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut parts = bin.function_parts.iter().map(|&a| clean(a)).filter(|&a| img.is_exec(a));
         for round in 0..2 {
-            while let Some((entry, src)) = queue.pop_front() {
+            loop {
+                // A part belongs to its function. One that isn't reached from there, as when a
+                // switch isn't resolved, is listed on its own.
+                let next = queue.pop_front().or_else(|| parts.find(|&a| !is_covered(&covered, a) && known.insert(a)).map(|a| (a, "function_starts")));
+                let Some((entry, src)) = next else { break };
                 if functions.len().is_multiple_of(64) {
                     if ctl.cancelled() {
                         return Err(DisasmError::Cancelled);
@@ -493,6 +498,29 @@ impl Program {
                     total_xrefs += extra.len();
                     slot.xrefs.extend(extra);
                 }
+            }
+        }
+        // A part that only a table read past its end led to is left out by the second scan.
+        if !overran.is_empty() && !hit_function_cap && !hit_insn_cap {
+            let mut covered: BTreeMap<u64, u64> = functions.values().flat_map(|f| f.blocks.iter().map(|b| (b.start, b.end))).collect();
+            for a in bin.function_parts.iter().map(|&a| clean(a)).filter(|&a| img.is_exec(a)) {
+                if is_covered(&covered, a) {
+                    continue;
+                }
+                if ctl.cancelled() {
+                    return Err(DisasmError::Cancelled);
+                }
+                (hit_function_cap, hit_insn_cap) = (functions.len() >= limits.max_functions, total_insns >= limits.max_total_insns);
+                if hit_function_cap || hit_insn_cap {
+                    break;
+                }
+                let scan = scan_function(&ctx, a, &known);
+                total_insns += scan.insns.len();
+                let (f, xrefs, clipped) = build_function(a, "function_starts", scan, limits.max_xrefs.saturating_sub(total_xrefs));
+                total_xrefs += xrefs.len();
+                covered.extend(f.blocks.iter().map(|b| (b.start, b.end)));
+                xref_slots.push(XrefSlot { entry: a, xrefs, clipped });
+                functions.insert(a, f);
             }
         }
         let mut all_xrefs: Vec<Xref> = Vec::with_capacity(total_xrefs);
@@ -926,7 +954,11 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     // reached another way, leaves it: a tail call to a function nothing else
                     // names (a stripped program's `frame_dummy` jumping to `register_tm_clones`,
                     // or a jump to a `.cold` part). Its target is analysed as a function of its own.
-                    let below = target < entry && !sc.leaders.contains(&target) && !sc.insns.contains_key(&target);
+                    // The exception table tells of parts, which stay with it.
+                    let below = target < entry
+                        && !sc.leaders.contains(&target)
+                        && !sc.insns.contains_key(&target)
+                        && img.bin.function_parts.binary_search(&target).is_err();
                     if target != entry && (known.contains(&target) || !img.is_exec(target) || below) {
                         sc.tails.push(target);
                     } else {
@@ -1178,6 +1210,11 @@ fn build_function(entry: u64, src: &'static str, sc: Scan, xref_room: usize) -> 
     (func, xrefs, clipped)
 }
 
+/// Whether a block found so far (start → end) holds this address.
+fn is_covered(covered: &BTreeMap<u64, u64>, a: u64) -> bool {
+    covered.range(..=a).next_back().is_some_and(|(_, &end)| a < end)
+}
+
 /// Addresses in executable gaps that start like a function.
 fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u64> {
     let mut out = Vec::new();
@@ -1186,7 +1223,6 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
         Mode::A64 | Mode::A32 => 4,
         _ => return out,
     };
-    let is_covered = |a: u64| covered.range(..=a).next_back().is_some_and(|(_, &end)| a < end);
     // (start, bytes in the file) of each executable range: sections, or the segments when the file has none.
     let mut ranges: Vec<(u64, u64)> = img
         .bin
@@ -1203,7 +1239,7 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
         let Some(mut a) = start.checked_add(step - 1).map(|a| a & !(step - 1)) else { continue };
         let end = start.saturating_add(size);
         while a.checked_add(4).is_some_and(|e| e <= end) && out.len() < 200_000 {
-            if !is_covered(a)
+            if !is_covered(covered, a)
                 && let Some(b) = img.read(a, 8)
             {
                 let prev_ok = a == start || img.read(a - 1, 1).is_some_and(|p| matches!(p.first(), Some(0xc3 | 0xcc | 0x90 | 0x00 | 0xc2)));
@@ -1608,6 +1644,44 @@ mod tests {
         assert_eq!((caller.insn_count, caller.tail_calls.as_slice()), (4, [0x1010].as_slice()));
         assert_eq!(p.functions.get(&0x1010).map(|f| f.insn_count), Some(2));
         assert_eq!(p.stats.instructions, 6, "each instruction counted once");
+    }
+
+    #[test]
+    fn a_function_the_compiler_split_is_one_function() {
+        // 0x1010: test eax,eax; jz 0x1020   0x1014 (part): jmp 0x1000   0x1020 (part): mov eax,2; jmp 0x1005
+        // 0x1000 (part): mov eax,1; ret     0x1030 (part nothing leads to): mov eax,3; ret
+        let mut code = vec![0xcc; 0x40];
+        code[..6].copy_from_slice(&[0xb8, 1, 0, 0, 0, 0xc3]);
+        code[0x10..0x16].copy_from_slice(&[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0xea]);
+        code[0x20..0x27].copy_from_slice(&[0xb8, 2, 0, 0, 0, 0xeb, 0xde]);
+        code[0x30..0x36].copy_from_slice(&[0xb8, 3, 0, 0, 0, 0xc3]);
+        let p = analyze_parts(code, vec![0x1010], vec![0x1000, 0x1014, 0x1020, 0x1030]);
+        assert_eq!(p.functions.keys().copied().collect::<Vec<_>>(), [0x1010, 0x1030]);
+        let whole = p.functions.get(&0x1010).unwrap();
+        assert_eq!((whole.insn_count, whole.tail_calls.as_slice()), (7, [].as_slice()), "{:?}", whole.blocks);
+        assert_eq!(p.functions.get(&0x1030).map(|f| f.discovered_by), Some("function_starts"));
+    }
+
+    #[test]
+    fn a_part_only_a_table_read_past_its_end_leads_to_is_listed_on_its_own() {
+        // 0x1000: call 0x1080; jmp [rax*8 + 0x1100]   0x1010, 0x1080 and 0x1090 (part): ret
+        let mut code = vec![0xcc; 0x140];
+        code[..12].copy_from_slice(&[0xe8, 0x7b, 0, 0, 0, 0xff, 0x24, 0xc5, 0x00, 0x11, 0, 0]);
+        for (i, t) in [0x1010u64, 0x1090, 0].iter().enumerate() {
+            code[0x100 + i * 8..0x108 + i * 8].copy_from_slice(&t.to_le_bytes());
+        }
+        for at in [0x10, 0x80, 0x90] {
+            code[at] = 0xc3;
+        }
+        let p = analyze_parts(code, vec![0x1000], vec![0x1090]);
+        assert_eq!(p.functions.keys().copied().collect::<Vec<_>>(), [0x1000, 0x1080, 0x1090]);
+    }
+
+    /// x86-64 code at 0x1000 with a list of functions and parts of functions.
+    fn analyze_parts(code: Vec<u8>, starts: Vec<u64>, parts: Vec<u64>) -> Program {
+        let mut bin = craft_anything_formats::Binary::raw(craft_anything_formats::Arch::X86_64, 0x1000, code.len() as u64, 0);
+        (bin.entry, bin.function_starts, bin.function_parts) = (None, starts, parts);
+        Program::analyze(&Image::from_binary(Arc::from(code), bin), &Limits::default(), &NoControl).unwrap()
     }
 
     #[test]
