@@ -9,6 +9,35 @@ use crate::{CraftApp, icons, widgets};
 use craft_anything_ai::{BackendConfig, BackendKind};
 use egui::{RichText, Ui, Vec2};
 
+/// The display label of a thinking level in the model picker and Settings, in the app's language.
+pub(crate) fn depth_label(depth: craft_anything_ai::Effort) -> String {
+    use craft_anything_ai::Effort;
+    match depth {
+        Effort::None => tr("None"),
+        Effort::Minimal => tr("Minimal"),
+        Effort::Low => tr("Low"),
+        Effort::Medium => tr("Medium"),
+        Effort::High => tr("High"),
+        Effort::Xhigh => tr("Xhigh"),
+        Effort::Max => tr("Max"),
+    }
+}
+
+/// The effort level's label in the settings dropdown, keeping its lowercase wording.
+pub(crate) fn effort_label(effort: Option<craft_anything_ai::Effort>) -> String {
+    use craft_anything_ai::Effort;
+    match effort {
+        None => tr("default"),
+        Some(Effort::None) => tr("none"),
+        Some(Effort::Minimal) => tr("minimal"),
+        Some(Effort::Low) => tr("low"),
+        Some(Effort::Medium) => tr("medium"),
+        Some(Effort::High) => tr("high"),
+        Some(Effort::Xhigh) => tr("xhigh"),
+        Some(Effort::Max) => tr("max"),
+    }
+}
+
 /// Localise only the UI notice; headless callers keep the AI layer's English response.
 pub(crate) fn replaced_builder_notice(saved: &str, used: &str) -> String {
     trf("The AI chosen for this project ({saved}) is turned off or no longer set up. {used} builds instead.", &[("saved", saved), ("used", used)])
@@ -68,18 +97,17 @@ pub fn agent_model_picker(ui: &mut Ui, picker: &mut AgentModelPicker) -> bool {
     let depths = model.map(|m| m.thinking.as_slice()).unwrap_or_default();
     ui.label(tr("Thinking depth"));
     let default_depth = tr("Model default");
-    let response = widgets::dropdown(("agent-thinking", &picker.context.backend.config.name))
-        .selected_text(picker.thinking.map(|d| d.title()).unwrap_or(&default_depth))
-        .show_ui(ui, |ui| {
-            if widgets::menu_item(ui, picker.thinking.is_none(), &default_depth).clicked() {
-                picker.thinking = None;
+    let selected_depth = picker.thinking.map_or_else(|| default_depth.clone(), depth_label);
+    let response = widgets::dropdown(("agent-thinking", &picker.context.backend.config.name)).selected_text(selected_depth).show_ui(ui, |ui| {
+        if widgets::menu_item(ui, picker.thinking.is_none(), &default_depth).clicked() {
+            picker.thinking = None;
+        }
+        for depth in depths {
+            if widgets::menu_item(ui, picker.thinking == Some(*depth), depth_label(*depth)).clicked() {
+                picker.thinking = Some(*depth);
             }
-            for depth in depths {
-                if widgets::menu_item(ui, picker.thinking == Some(*depth), depth.title()).clicked() {
-                    picker.thinking = Some(*depth);
-                }
-            }
-        });
+        }
+    });
     widgets::named(response.response, "Thinking depth");
     let unsupported = picker.thinking.is_some_and(|d| !depths.contains(&d));
     if unsupported {
