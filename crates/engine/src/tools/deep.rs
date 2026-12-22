@@ -1638,7 +1638,7 @@ mod tests {
         }
 
         let r = call(&e, "native_function_pseudocode", json!({"function": "main"}));
-        assert_fallback(&r, "no_decompiler", "gradlew buildNatives");
+        assert_fallback(&r, "no_decompiler", "buildNatives");
 
         let (folder, exe) = match std::env::consts::OS {
             "macos" => ("mac_arm_64", "decompile"),

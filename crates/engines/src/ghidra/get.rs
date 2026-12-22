@@ -171,10 +171,14 @@ impl MissingDecompiler {
     /// The command names the Java Ghidra runs on when its home is known: the one a guided install
     /// brings is only in the engine store, where Gradle wouldn't find it.
     pub(super) fn new(folder: PathBuf, java: &GhidraJava) -> MissingDecompiler {
-        let build = "./gradlew buildNatives";
         let command = match java {
-            GhidraJava::Override(dir) | GhidraJava::Home { dir, .. } if !cfg!(windows) => format!("JAVA_HOME=\"{}\" {build}", dir.display()),
-            _ => build.to_string(),
+            // By this name both the command prompt and PowerShell find it; neither takes a variable
+            // in front.
+            _ if cfg!(windows) => r".\gradlew.bat buildNatives".to_string(),
+            GhidraJava::Override(dir) | GhidraJava::Home { dir, .. } => {
+                format!("JAVA_HOME='{}' ./gradlew buildNatives", dir.display().to_string().replace('\'', r"'\''"))
+            }
+            _ => "./gradlew buildNatives".to_string(),
         };
         MissingDecompiler { folder, command }
     }
@@ -1224,7 +1228,7 @@ mod tests {
         let store = d.path().join("store");
         let root = store.join("ghidra/ghidra_12.2_PUBLIC");
         ghidra_folder(&root);
-        let java = jdk(&d.path().join("Application Support/jdk-25"), "25.0.1");
+        let java = jdk(&d.path().join("Application Support/Ann's/jdk-25"), "25.0.1");
         assert_eq!(status_with(None, Some(&java), None, &store, false).missing_decompiler, None, "an unknown layout is left to Ghidra");
 
         touch(&root.join("Ghidra/Features/Decompiler/os/another_system/decompile"));
@@ -1232,11 +1236,11 @@ mod tests {
         assert_eq!(st.state, GhidraState::Ready, "{st:?}");
         let missing = st.missing_decompiler.unwrap();
         assert_eq!(missing.folder, std::fs::canonicalize(&root).unwrap().join("support").join("gradle"));
-        let named = format!("JAVA_HOME=\"{}\" ", java.display());
-        assert_eq!(missing.command.starts_with(&named), !cfg!(windows), "{missing:?}");
+        let named = format!("JAVA_HOME='{}' ./", java.display().to_string().replace("Ann's", r"Ann'\''s"));
+        assert!(missing.command.starts_with(if cfg!(windows) { r".\gradlew.bat" } else { &named }), "{missing:?}");
         // No Java home known: nothing made up.
         let missing = status_with(None, None, None, &store, false).missing_decompiler.unwrap();
-        assert_eq!(missing.command, "./gradlew buildNatives");
+        assert!(!missing.command.contains("JAVA_HOME"), "{missing:?}");
     }
 
     /// A Java this program merely inherits never refuses Ghidra — a wrapper launcher may set its

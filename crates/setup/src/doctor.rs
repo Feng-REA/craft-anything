@@ -451,9 +451,9 @@ mod engine_check_tests {
             // The folder is named with its links followed, as the launcher's are.
             let gradle = std::fs::canonicalize(&root).unwrap().join("support").join("gradle");
             let fix = c.remediation.unwrap_or_default();
-            assert!(fix.contains("gradlew buildNatives") && fix.contains(&gradle.display().to_string()), "{fix}");
+            assert!(fix.contains("buildNatives") && fix.contains(&gradle.display().to_string()), "{fix}");
             // The Java may be in the engine store only, so the command says where it is.
-            assert_eq!(fix.contains(&format!("JAVA_HOME=\"{}\"", java.display())), !cfg!(windows), "{fix}");
+            assert_eq!(fix.contains(&format!("JAVA_HOME='{}'", java.display())), !cfg!(windows), "{fix}");
 
             let (folder, exe) = match std::env::consts::OS {
                 "macos" => ("mac_arm_64", "decompile"),

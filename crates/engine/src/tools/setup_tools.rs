@@ -870,7 +870,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("ghidra_12.2_PUBLIC/Ghidra/Features/Decompiler/os/another_system")).unwrap();
         let out = e.call("engines_install", json!({"engine": "ghidra"}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         let missing = &out["result"]["decompiler_missing"];
-        assert!(missing.as_str().is_some_and(|m| m.contains("gradlew buildNatives")), "{out}");
+        assert!(missing.as_str().is_some_and(|m| m.contains("buildNatives")), "{out}");
         let list = e.call("engines_list", json!({}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         let ghidra = list["result"]["engines"].as_array().unwrap().iter().find(|v| v["id"] == "ghidra").unwrap();
         assert_eq!(&ghidra["decompiler_missing"], missing);
