@@ -67,20 +67,23 @@ fn library_at(libraries: &[Option<String>], two_level: bool, ordinal: usize) -> 
 pub(crate) fn imports<'data, M: MachHeader>(file: &MachOFile<'data, M>, b: &mut Binary) {
     let endian = file.endian();
     let mut libraries = Vec::new();
-    if let Ok(mut commands) = file.macho_load_commands() {
-        let mut next = commands.next();
-        while let Ok(Some(command)) = next {
+    let damaged = match file.macho_load_commands() {
+        Ok(mut commands) => loop {
+            let command = match commands.next() {
+                Ok(Some(command)) => command,
+                end => break end.is_err(),
+            };
             if links_library(command.cmd()) {
                 // The name comes after the command's own 24 bytes.
                 let name = command.dylib().ok().flatten().map(|d| d.dylib.name).filter(|name| name.offset.get(endian) >= 24);
                 let name = name.and_then(|name| command.string(endian, name).ok());
                 libraries.push(name.map(|n| String::from_utf8_lossy(n).into_owned()));
             }
-            next = commands.next();
-        }
-        if next.is_err() {
-            b.warnings.push("imports: a damaged load command hides the ones after it, and symbols or libraries with them".into());
-        }
+        },
+        Err(_) => true,
+    };
+    if damaged {
+        b.warnings.push("imports: the load commands are damaged, so symbols and libraries may be missing".into());
     }
     let two_level = file.macho_header().flags(endian) & macho::MH_TWOLEVEL != 0;
     // In an object file, one with a value (its size) is a variable of that file without a place yet.

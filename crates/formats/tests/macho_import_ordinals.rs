@@ -105,9 +105,12 @@ fn a_list_cut_short_says_so() {
     };
     assert_eq!(said(9), (false, false));
     assert_eq!(said(150_000), (true, true));
-    // The first load command is shorter than a command can be, so the symbol table's isn't reached.
-    let mut damaged = macho((true, false), DYLIB, TWO_LEVEL, &LIBRARIES, &[("_f", 1, 0)]);
-    damaged[36] = 4;
-    let binary = parse_binary(&damaged).unwrap();
-    assert!(binary.imports.is_empty() && binary.warnings.iter().any(|w| w.starts_with("imports: ")), "{:?}", binary.warnings);
+    // A first load command shorter than a command can be, and all of them longer than the file:
+    // the symbol table's isn't reached.
+    for (at, size) in [(36, 4), (20, 1 << 20)] {
+        let mut damaged = macho((true, false), DYLIB, TWO_LEVEL, &LIBRARIES, &[("_f", 1, 0)]);
+        damaged[at..at + 4].copy_from_slice(&u32::to_le_bytes(size));
+        let binary = parse_binary(&damaged).unwrap();
+        assert!(binary.imports.is_empty() && binary.warnings.iter().any(|w| w.starts_with("imports: ")), "{:?}", binary.warnings);
+    }
 }
