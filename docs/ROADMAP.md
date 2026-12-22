@@ -3493,6 +3493,10 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-source-inventory-budget-20261111
 - [x] Count embedded `sourcesContent` across nested inline sections in indexed source maps and strip only the literal `.map` suffix from stand-alone map paths.
       — claimed: Plastic-time, branch bugfix/r3.12-indexed-sourcemap-content-counts
+- [x] `js_sources_restore` writes the original files of an index source map, which has them in its
+      sections, nested ones included. It wrote none and said nothing. Sections in files of their own
+      are counted in a note, and the result is then partial.
+      — claimed: haranishi, branch bugfix/r3.12-originals-of-index-source-maps
 - [x] Preserve readable ZIP64 end-record fields with framing warnings and classic fallback for unusable locators; reject undersized, overflowing or truncated fixed records.
       — claimed: Afloat16, branch bugfix/r3.12-zip64-record-extent
 - [x] Recover ZIP64 records shifted by prepended data with a bounded lookbehind and preserve the fallback for locator-shaped classic comments.
