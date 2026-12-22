@@ -1,0 +1,10 @@
+# Estonian translations for the reasons a detected AI card shows.
+Found {var} in your environment	Keskkonnast leiti {var}
+Found {name} at {path}	Leiti {name}: {path}
+Found {name} running at {address}	Leiti {name}, töötab aadressil {address}
+Found {name} running with 1 model	Leiti {name}, töötab 1 mudeliga
+Found {name} running with {n} models	Leiti {name}, töötab {n} mudeliga
+SSH host {host} from ~/.ssh/config (adding it checks that {label} is installed there)	SSH-host {host} failist ~/.ssh/config (lisamisel kontrollitakse, kas {label} on seal paigaldatud)
+Gemini: paste a free key from Google AI Studio (aistudio.google.com/api-keys)	Gemini: kleebi tasuta võti Google AI Studiost (aistudio.google.com/api-keys)
+OpenRouter: paste your key (it starts with sk-or-), then choose any model it offers	OpenRouter: kleebi oma võti (algab sk-or-), seejärel vali mõni selle pakutav mudel
+OpenCode Go, with its key in your environment	OpenCode Go, võti on sinu keskkonnas
