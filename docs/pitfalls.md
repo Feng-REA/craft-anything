@@ -1107,6 +1107,9 @@ used the whole bound, a file the agent kept rewriting deeper down was never hash
 turn read as "no change" and was ended. A hash of part of a tree says nothing about the rest: a cut
 look is a typed "unknown" (`silent::Look::Partial`) that nothing may read as "unchanged", and
 folders that aren't the thing being watched (`silent::UNWATCHED_FOLDERS`) get a bound of their own.
+Its review found more ways to miss work: output was heard only at a line break, a folder that couldn't
+be read passed for one seen in full, and the limit could pass between two looks, just after a write.
+A watch that ends something counts every byte printed, and acts only on a look begun after its limit.
 
 **A result with two "what was missed" fields, read as one.** A folder walk says a listing is
 incomplete in `truncated` and names the folders it couldn't list in `unlisted`; five tools read

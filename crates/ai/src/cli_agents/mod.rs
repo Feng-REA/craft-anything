@@ -1550,14 +1550,16 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     // after rather than whenever it happens to exit (its own shutdown hooks aren't ours to wait on).
     let result_seen: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
     let (result_seen2, result_seen3) = (result_seen.clone(), result_seen.clone());
-    let (live2, live3, live4) = (live.clone(), live.clone(), live.clone());
+    let (live2, live3) = (live.clone(), live.clone());
     let mut proc = (if remote.is_none() { adapter.process(&prog) } else { Process::new(&prog) })
         .args(&argv)
         .timeout(Duration::from_secs(spec.options.timeout_secs.unwrap_or(turn)));
-    // The silent-turn watch is this turn's idle deadline: it counts output too.
-    if live.is_none() {
-        proc = proc.idle_timeout(Duration::from_secs(quiet));
-    }
+    // The silent-turn watch is this turn's idle deadline, and counts the same output: anything
+    // printed, not only whole lines.
+    proc = match live3 {
+        Some(live) => proc.on_output(move || live.saw_sign()),
+        None => proc.idle_timeout(Duration::from_secs(quiet)),
+    };
     for (k, v) in &env {
         proc = proc.env(k, v.as_str());
     }
@@ -1571,9 +1573,6 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                 || live2.as_ref().is_some_and(|l| l.check())
         })
         .on_stdout_line(move |l| {
-            if let Some(live) = &live3 {
-                live.saw_sign();
-            }
             if failed_tools3.load(Ordering::SeqCst) {
                 return;
             }
@@ -1609,9 +1608,6 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
             }
         })
         .on_stderr_line(move |l| {
-            if let Some(live) = &live4 {
-                live.saw_sign();
-            }
             let mut p = stderr_parser.lock().unwrap_or_else(PoisonError::into_inner);
             let adapter = p.adapter.clone();
             let events = adapter.parse_stderr(&mut p, l);
@@ -1639,14 +1635,14 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
         let idle = span_text(live.fallback());
         let tx_partial = tx.clone();
         let idle_text = idle.clone();
-        let partial = move || {
+        let partial = move |cut: silent::Cut| {
             let text = format!(
-                "The project folder has more than {} files and folders to look at outside build and dependency folders, so this turn is judged on its output alone: it's ended after {idle_text} with no output.",
-                silent::MAX_ENTRIES
+                "The project folder {}, so from here this turn is judged on its output alone: it's ended after {idle_text} with no output.",
+                cut.reason()
             );
             let _ = tx_partial.send(AgentEvent::Status { text });
         };
-        if !silent::watch_folder(folder.clone(), craft_anything_engine::workspace::OWN_NAMES, live.clone(), partial) {
+        if !silent::watch_folder(folder.clone(), silent::not_the_agents(), live.clone(), partial) {
             let _ = tx.send(AgentEvent::Status {
                 text: format!("Couldn't watch the project's files for this turn; it's judged on its output alone and ended after {idle} with no output."),
             });
@@ -2728,6 +2724,26 @@ mod tests {
                 }
                 println!("\nbuilt it");
             }
+            // Rewrites its notes under checks/, the one place outside app/ a builder writes.
+            Some("notes") => {
+                let here = std::env::current_dir().unwrap();
+                assert!(here.join(SILENT_FIXTURE_MARK).is_file(), "only writes in the test's own folder");
+                for i in 0..16 {
+                    std::thread::sleep(Duration::from_millis(250));
+                    std::fs::write(here.join("checks/notes.md"), vec![b'x'; i + 1]).unwrap();
+                }
+                println!("\nbuilt it");
+            }
+            // Prints a dot at a time and no line break until it's done.
+            Some("dots") => {
+                use std::io::Write;
+                for _ in 0..16 {
+                    std::thread::sleep(Duration::from_millis(250));
+                    print!(".");
+                    std::io::stdout().flush().unwrap();
+                }
+                println!("\nbuilt it");
+            }
             Some("late") => {
                 std::thread::sleep(Duration::from_millis(800));
                 println!("\nthe late answer");
@@ -2840,6 +2856,41 @@ mod tests {
         assert!(took >= Duration::from_secs(4), "it ran to its end: {took:?}");
         assert_eq!(failure, None, "{events:?}");
         assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+    }
+
+    /// #2828 review: checks/ is among Craft Anything's names in a project, but a builder keeps its
+    /// notes and captures there, so writing only there is still work.
+    #[test]
+    fn a_silent_turn_that_writes_only_under_checks_is_not_ended() {
+        let (events, failure, took) = silent_turn_run_in("notes", Duration::from_secs(2), |root| std::fs::create_dir_all(root.join("checks")).unwrap());
+        assert!(took >= Duration::from_secs(4), "it ran to its end: {took:?}");
+        assert_eq!(failure, None, "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+    }
+
+    /// #2828 review: output counts as it's printed, not only once its line ends.
+    #[test]
+    fn a_turn_that_prints_without_line_breaks_is_not_ended() {
+        let (events, failure, took) = silent_turn_run("dots", Duration::from_secs(2));
+        assert!(took >= Duration::from_secs(4), "it ran to its end: {took:?}");
+        assert_eq!(failure, None, "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+    }
+
+    /// #2828 review: when the folder can't be seen in full, the feed gives the actual reason, here
+    /// folders nested too deep in a project of a few dozen entries, not a count it never reached.
+    #[test]
+    fn a_folder_that_cant_be_judged_is_reported_with_its_reason() {
+        let (events, failure, _) = silent_turn_run_in("late", Duration::from_secs(3), |root| {
+            std::fs::create_dir_all((0..40).fold(root.join("app"), |dir, _| dir.join("d"))).unwrap();
+        });
+        assert_eq!(failure, None, "{events:?}");
+        let said: Vec<&str> = events
+            .iter()
+            .filter_map(|e| if let AgentEvent::Status { text } = e { Some(text.as_str()) } else { None })
+            .filter(|t| t.contains("judged on its output alone"))
+            .collect();
+        assert!(matches!(said.as_slice(), [one] if one.contains("levels deep") && !one.contains("20000")), "{events:?}");
     }
 
     /// A quiet turn that answers within the limit is an ordinary turn.

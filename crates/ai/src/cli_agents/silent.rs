@@ -2,17 +2,22 @@
 //!
 //! Its silence alone says nothing: a turn that is thinking, waiting on its model or building
 //! looks the same on stdout as one that has stalled. So the turn is judged on what can be seen
-//! from outside while its process is alive: its own output (any line on stdout or stderr) and the
+//! from outside while its process is alive: its own output (anything on stdout or stderr) and the
 //! files in its working folder changing. When neither shows for [`SILENT_TURN_LIMIT`], the turn is
 //! ended with [`crate::FailureKind::NoProgress`] instead of waiting for the process's idle
-//! deadline (hours, for a builder). A quiet turn that keeps writing files is never ended by this.
+//! deadline (hours, for a builder). A quiet turn that keeps writing files is never ended by this:
+//! the limit is up only once a look begun after it finds nothing changed, so a file written since
+//! the look before, or while a slow one runs, still counts.
 //!
 //! That promise holds only while the whole folder is seen. A look is bounded ([`MAX_ENTRIES`],
 //! [`MAX_DEPTH`]); folders that hold tools' stores and caches rather than the agent's work
 //! ([`UNWATCHED_FOLDERS`]) get a small glance of their own instead of a full walk, so a big
-//! `node_modules` or `.git` doesn't use up the bound. When a look is still cut short, the folder
-//! can't be judged: from then on the turn is judged on its output alone, by the idle deadline it
-//! would have had without this watch ([`Ended::Idle`]), never ended as `NoProgress`.
+//! `node_modules` or `.git` doesn't use up the bound. When a look still misses something (cut
+//! short, or a folder that can't be read, [`Cut`]), the folder can't be judged: from then on only
+//! output is listened for, and the turn is ended by the idle deadline it would have had without
+//! this watch ([`Ended::Idle`]), never as `NoProgress`. That deadline runs from the last sign of
+//! work seen, a file change included: a turn seen writing files a minute before its folder grew
+//! past the bound was working, however long ago it last printed.
 //!
 //! CPU time and child processes are not read: the platform layer doesn't report them, and a turn
 //! waiting on a remote model uses neither, so they wouldn't tell a slow answer from a stall.
@@ -32,10 +37,10 @@ use std::time::{Duration, Instant};
 pub const SILENT_TURN_LIMIT: Duration = Duration::from_secs(20 * 60);
 
 /// At most this many folder entries are looked at per look, glances included. A look that would
-/// need more is [`Look::Partial`]: the folder can't be judged, and the turn isn't ended on it.
+/// need more is [`Cut::Entries`]: the folder can't be judged, and the turn isn't ended on it.
 pub const MAX_ENTRIES: usize = 20_000;
 /// Folders deeper than this under the working folder aren't looked into; a look that meets one
-/// is [`Look::Partial`] too.
+/// is [`Cut::Depth`].
 const MAX_DEPTH: usize = 32;
 
 /// A folder, at any depth, that holds a tool's store or cache rather than the agent's own work.
@@ -64,6 +69,12 @@ pub const UNWATCHED_FOLDERS: &[Unwatched] = &[
     Unwatched { name: ".next", holds: "Next.js build output" },
     Unwatched { name: ".godot", holds: "Godot's import cache" },
 ];
+/// The top-level names in a project that aren't watched: the records Craft Anything writes itself
+/// beside app/, all but checks/, where a builder keeps its own notes and captures.
+pub fn not_the_agents() -> Vec<&'static str> {
+    craft_anything_engine::workspace::OWN_NAMES.iter().copied().filter(|name| *name != "checks").collect()
+}
+
 /// How many levels below an unwatched folder a glance lists (`target/debug/deps`: 2).
 const GLANCE_DEPTH: usize = 2;
 /// At most this many entries per unwatched folder; a glance stops there without making the look
@@ -84,8 +95,9 @@ pub struct SilentTurn {
 pub enum Ended {
     /// No output and no change in a folder seen in full, for the silent limit: `NoProgress`.
     Silent,
-    /// The folder couldn't be judged (a look was cut short, or the watcher never started), and
-    /// there was no output for the idle deadline: the same end as the process's idle deadline.
+    /// The folder couldn't be judged (a look missed something, or the watcher never started or
+    /// stopped looking), and no sign of work was seen for the idle deadline: the same end as the
+    /// process's idle deadline.
     Idle,
 }
 
@@ -100,6 +112,10 @@ pub struct Liveness {
     start: Instant,
     /// Milliseconds after `start` of the last sign of work.
     last: AtomicU64,
+    /// Whether a folder is watched, so the silent limit waits for its looks.
+    watching: AtomicBool,
+    /// Milliseconds after `start` at which the latest full look began: what it found was so then.
+    looked: AtomicU64,
     /// The silent limit, applied while the folder is judged in full (or there's none to watch).
     limit: Duration,
     /// The idle deadline, applied while it isn't.
@@ -115,11 +131,13 @@ pub struct Liveness {
 
 impl Liveness {
     /// A watch that ends a turn after `limit` without a sign of work, or after `fallback` (the
-    /// idle deadline, never shorter than `limit`) without output while its folder can't be judged.
+    /// idle deadline, never shorter than `limit`) while its folder can't be judged.
     pub fn new(limit: Duration, fallback: Duration) -> Arc<Self> {
         Arc::new(Self {
             start: Instant::now(),
             last: AtomicU64::new(0),
+            watching: AtomicBool::new(false),
+            looked: AtomicU64::new(0),
             limit,
             fallback: fallback.max(limit),
             judged: AtomicBool::new(true),
@@ -150,9 +168,21 @@ impl Liveness {
         if self.ended.load(Ordering::SeqCst) != NOT_ENDED {
             return true;
         }
-        let quiet = Duration::from_millis(ms.saturating_sub(self.last.load(Ordering::SeqCst)));
-        let (limit, why) = if self.judged.load(Ordering::SeqCst) { (self.limit, ENDED_SILENT) } else { (self.fallback, ENDED_IDLE) };
-        if quiet >= limit {
+        // Read before `last`: a look that finds a change moves `last` first.
+        let looked = self.looked.load(Ordering::SeqCst);
+        let last = self.last.load(Ordering::SeqCst);
+        let quiet_at = |at: u64| Duration::from_millis(at.saturating_sub(last));
+        let (up, why) = match (self.judged.load(Ordering::SeqCst), self.watching.load(Ordering::SeqCst)) {
+            // Nothing but output to go by.
+            (true, false) => (quiet_at(ms) >= self.limit, ENDED_SILENT),
+            // Quiet is known only up to when the latest look began.
+            (true, true) if quiet_at(looked) >= self.limit => (true, ENDED_SILENT),
+            // The watcher stopped looking (its thread died, or a drive doesn't answer): the idle
+            // deadline still ends the turn, late enough that a look that works is always first.
+            (true, true) => (quiet_at(ms) >= self.fallback.saturating_add(self.limit), ENDED_IDLE),
+            (false, _) => (quiet_at(ms) >= self.fallback, ENDED_IDLE),
+        };
+        if up {
             // The first reason recorded stays.
             let _ = self.ended.compare_exchange(NOT_ENDED, why, Ordering::SeqCst, Ordering::SeqCst);
             return true;
@@ -188,10 +218,11 @@ impl Liveness {
         self.done.load(Ordering::SeqCst)
     }
 
-    /// Take in one look at the folder, `seen` being the last full one. A changed full look is a
-    /// sign of work; the first full look starts the silent limit's judging. A partial look stops
-    /// it for the rest of the turn and returns false: the watcher has nothing more to tell.
-    fn looked(&self, look: Look, seen: &mut Option<u64>) -> bool {
+    /// Take in one look at the folder, begun at `began`, `seen` being the last full one. A changed
+    /// full look is a sign of work; the first full look starts the silent limit's judging. A
+    /// partial look stops it for the rest of the turn and returns why: the watcher has nothing
+    /// more to tell.
+    fn take_look(&self, look: Look, began: u64, seen: &mut Option<u64>) -> Option<Cut> {
         match look {
             Look::Full(now) => {
                 match seen {
@@ -204,74 +235,113 @@ impl Liveness {
                         self.judged.store(true, Ordering::SeqCst);
                     }
                 }
+                self.looked.fetch_max(began, Ordering::SeqCst);
                 *seen = Some(now);
-                true
+                None
             }
-            Look::Partial => {
+            Look::Partial(cut) => {
                 self.judged.store(false, Ordering::SeqCst);
-                false
+                Some(cut)
             }
         }
     }
 }
 
 /// Watch `folder` on a thread of its own, counting any change in it as a sign of work, until
-/// [`Liveness::finish`]. Top-level entries named in `skip` (Craft Anything's own files beside
-/// app/, which it writes itself) aren't looked at. Until the first full look, and for good after a
+/// [`Liveness::finish`]. Top-level entries named in `skip` ([`not_the_agents`]) aren't looked at. Until the first full look, and for good after a
 /// partial one (`on_partial` is called then, once), the turn is judged by the idle deadline
 /// instead. Returns false when the thread couldn't start; the idle deadline then applies.
-pub fn watch_folder(folder: PathBuf, skip: &'static [&'static str], live: Arc<Liveness>, on_partial: impl FnOnce() + Send + 'static) -> bool {
+pub fn watch_folder(folder: PathBuf, skip: Vec<&'static str>, live: Arc<Liveness>, on_partial: impl FnOnce(Cut) + Send + 'static) -> bool {
+    watch_folder_on(|watch| std::thread::Builder::new().name("silent-turn-watch".into()).spawn(watch).map(drop), folder, skip, live, on_partial)
+}
+
+/// [`watch_folder`] on the thread `spawn` starts.
+fn watch_folder_on(
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    folder: PathBuf,
+    skip: Vec<&'static str>,
+    live: Arc<Liveness>,
+    on_partial: impl FnOnce(Cut) + Send + 'static,
+) -> bool {
     live.judged.store(false, Ordering::SeqCst);
+    live.watching.store(true, Ordering::SeqCst);
     // Look a few times within the limit, but not so often that a big folder costs much.
     let every = (live.limit / 8).clamp(Duration::from_millis(100), Duration::from_secs(30));
-    std::thread::Builder::new()
-        .name("silent-turn-watch".into())
-        .spawn(move || {
-            let mut seen = None;
-            loop {
-                if !live.looked(fingerprint(&folder, skip), &mut seen) {
-                    on_partial();
+    spawn(Box::new(move || {
+        let mut seen = None;
+        loop {
+            let began = live.now_ms();
+            if let Some(cut) = live.take_look(fingerprint(&folder, &skip), began, &mut seen) {
+                on_partial(cut);
+                return;
+            }
+            // Short steps, so the thread ends soon after the run does.
+            let until = Instant::now() + every;
+            while Instant::now() < until {
+                if live.finished() {
                     return;
                 }
-                // Short steps, so the thread ends soon after the run does.
-                let until = Instant::now() + every;
-                while Instant::now() < until {
-                    if live.finished() {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(50).min(every));
-                }
+                std::thread::sleep(Duration::from_millis(50).min(every));
             }
-        })
-        .is_ok()
+        }
+    }))
+    .is_ok()
+}
+
+/// Why a look didn't see everything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cut {
+    /// More than [`MAX_ENTRIES`] entries.
+    Entries,
+    /// A folder deeper than [`MAX_DEPTH`].
+    Depth,
+    /// This folder or file is there but can't be read.
+    Unreadable(PathBuf),
+}
+
+impl Cut {
+    /// The reason as the person reads it, after "The project folder".
+    pub fn reason(&self) -> String {
+        match self {
+            Cut::Entries => format!("has more than {MAX_ENTRIES} files and folders to look at outside build and dependency folders"),
+            Cut::Depth => format!("has folders more than {MAX_DEPTH} levels deep, too deep to look into"),
+            Cut::Unreadable(path) => format!("can't be seen in full ({} can't be read)", path.display()),
+        }
+    }
 }
 
 /// One look at a folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Look {
     /// Every entry (outside skipped names, and with unwatched folders glanced at) was seen: a hash
     /// of their paths, kinds, sizes and modification times.
     Full(u64),
-    /// The look was cut short by [`MAX_ENTRIES`] or [`MAX_DEPTH`]: entries it didn't reach may
-    /// have changed, so it says nothing about whether the folder did.
-    Partial,
+    /// The look missed something: entries it didn't see may have changed, so it says nothing about
+    /// whether the folder did.
+    Partial(Cut),
 }
 
 /// Look at every entry under `root`, breadth first, within [`MAX_ENTRIES`] and [`MAX_DEPTH`].
-/// Links aren't followed. Entries that can't be read count as their error, so one that becomes
-/// readable is a change.
+/// Links aren't followed. An entry that's gone by the time it's read is a change like any other;
+/// one that's there but can't be read makes the look partial.
 pub fn fingerprint(root: &Path, skip: &[&str]) -> Look {
     fingerprint_within(root, skip, MAX_ENTRIES)
 }
 
 fn fingerprint_within(root: &Path, skip: &[&str], max_entries: usize) -> Look {
+    fingerprint_listing(root, skip, max_entries, |dir| std::fs::read_dir(dir))
+}
+
+/// [`fingerprint_within`], each folder outside the unwatched ones listed by `list`.
+fn fingerprint_listing(root: &Path, skip: &[&str], max_entries: usize, list: impl Fn(&Path) -> std::io::Result<std::fs::ReadDir>) -> Look {
     let mut h = DefaultHasher::new();
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
     queue.push_back((root.to_path_buf(), 0));
     let mut examined = 0usize;
     while let Some((dir, depth)) = queue.pop_front() {
-        let entries = match std::fs::read_dir(&dir) {
+        let entries = match list(&dir) {
             Ok(entries) => entries,
+            Err(e) if !gone(&e) => return Look::Partial(Cut::Unreadable(dir)),
             Err(e) => {
                 (dir.as_os_str(), e.kind()).hash(&mut h);
                 continue;
@@ -280,15 +350,19 @@ fn fingerprint_within(root: &Path, skip: &[&str], max_entries: usize) -> Look {
         for entry in entries {
             examined += 1;
             if examined > max_entries {
-                return Look::Partial;
+                return Look::Partial(Cut::Entries);
             }
-            let Ok(entry) = entry else { continue };
+            let Ok(entry) = entry else { return Look::Partial(Cut::Unreadable(dir)) };
             let name = entry.file_name();
             if depth == 0 && skip.iter().any(|s| name.as_os_str() == *s) {
                 continue;
             }
             let path = entry.path();
-            let Some(is_dir) = hash_entry(&path, &mut h) else { continue };
+            let is_dir = match hash_entry(&path, &mut h) {
+                Ok(is_dir) => is_dir,
+                Err(e) if gone(&e) => continue,
+                Err(_) => return Look::Partial(Cut::Unreadable(path)),
+            };
             if !is_dir {
                 continue;
             }
@@ -297,26 +371,29 @@ fn fingerprint_within(root: &Path, skip: &[&str], max_entries: usize) -> Look {
                 // the agent's own files need.
                 match examined.checked_add(glance(&path, &mut h)) {
                     Some(n) if n <= max_entries => examined = n,
-                    _ => return Look::Partial,
+                    _ => return Look::Partial(Cut::Entries),
                 }
             } else if depth < MAX_DEPTH {
                 queue.push_back((path, depth + 1));
             } else {
-                return Look::Partial;
+                return Look::Partial(Cut::Depth);
             }
         }
     }
     Look::Full(h.finish())
 }
 
+/// The entry was removed (or a folder replaced by a file) since it was listed: a change to see,
+/// not something hidden from the look.
+fn gone(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+}
+
 /// Hash one entry's path, size, modification time and kind. Returns whether it's a real folder
-/// (a link isn't), or None when its details can't be read (that is hashed too).
-fn hash_entry(path: &Path, h: &mut DefaultHasher) -> Option<bool> {
+/// (a link isn't), or why its details can't be read (that they can't is hashed too).
+fn hash_entry(path: &Path, h: &mut DefaultHasher) -> std::io::Result<bool> {
     path.as_os_str().hash(h);
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        0xffu8.hash(h);
-        return None;
-    };
+    let meta = std::fs::symlink_metadata(path).inspect_err(|_| 0xffu8.hash(h))?;
     meta.len().hash(h);
     if let Ok(modified) = meta.modified()
         && let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH)
@@ -325,7 +402,7 @@ fn hash_entry(path: &Path, h: &mut DefaultHasher) -> Option<bool> {
     }
     let kind = meta.file_type();
     (kind.is_dir(), kind.is_symlink()).hash(h);
-    Some(kind.is_dir())
+    Ok(kind.is_dir())
 }
 
 /// Hash the first [`GLANCE_ENTRIES`] entries of an unwatched folder, [`GLANCE_DEPTH`] levels
@@ -343,7 +420,7 @@ fn glance(folder: &Path, h: &mut DefaultHasher) -> usize {
             examined += 1;
             let Ok(entry) = entry else { continue };
             let path = entry.path();
-            if hash_entry(&path, h) == Some(true) && depth < GLANCE_DEPTH {
+            if hash_entry(&path, h).is_ok_and(|is_dir| is_dir) && depth < GLANCE_DEPTH {
                 queue.push_back((path, depth + 1));
             }
         }
@@ -358,7 +435,7 @@ mod tests {
     fn full(look: Look) -> u64 {
         match look {
             Look::Full(h) => h,
-            Look::Partial => panic!("a partial look"),
+            Look::Partial(cut) => panic!("a partial look: {cut:?}"),
         }
     }
 
@@ -410,7 +487,7 @@ mod tests {
         for i in 0..50 {
             std::fs::write(d.path().join("assets").join(format!("{i}.png")), b"").unwrap();
         }
-        assert_eq!(fingerprint_within(d.path(), &[], 20), Look::Partial);
+        assert_eq!(fingerprint_within(d.path(), &[], 20), Look::Partial(Cut::Entries));
         assert!(matches!(fingerprint_within(d.path(), &[], 60), Look::Full(_)), "within the bound it's whole");
     }
 
@@ -445,11 +522,11 @@ mod tests {
     #[test]
     fn a_partial_look_never_yields_no_progress() {
         let live = Liveness::new(Duration::from_millis(300), Duration::from_millis(5_000));
-        live.judged.store(false, Ordering::SeqCst);
+        watch_by_hand(&live);
         let mut seen = None;
-        assert!(live.looked(Look::Full(1), &mut seen), "a full look keeps watching");
+        assert_eq!(live.take_look(Look::Full(1), 0, &mut seen), None, "a full look keeps watching");
         assert!(live.judged.load(Ordering::SeqCst));
-        assert!(!live.looked(Look::Partial, &mut seen), "a partial look stops the watcher");
+        assert_eq!(live.take_look(Look::Partial(Cut::Entries), 0, &mut seen), Some(Cut::Entries), "a partial look stops the watcher");
         assert!(!live.check_at(301) && !live.check_at(4_999), "the silent limit no longer applies");
         assert!(live.check_at(60_000));
         assert_eq!(live.ended(), Some(Ended::Idle), "ended by the idle deadline, not as NoProgress");
@@ -460,11 +537,109 @@ mod tests {
     #[test]
     fn the_silent_limit_applies_only_once_a_full_look_was_made() {
         let live = Liveness::new(Duration::from_millis(300), Duration::from_secs(60));
-        live.judged.store(false, Ordering::SeqCst);
+        watch_by_hand(&live);
         assert!(!live.check_at(1_000), "no full look yet");
         let mut seen = None;
-        assert!(live.looked(Look::Full(7), &mut seen));
-        assert!(live.check_at(60_000), "judged by the silent limit once seen in full");
+        assert_eq!(live.take_look(Look::Full(7), 1_000, &mut seen), None);
+        live.saw_sign_at(1_000);
+        assert_eq!(live.take_look(Look::Full(7), 1_300, &mut seen), None);
+        assert!(live.check_at(1_300), "judged by the silent limit once seen in full");
         assert_eq!(live.ended(), Some(Ended::Silent));
+    }
+
+    /// The looks are the test's own: `live` is as [`watch_folder`] leaves it before the first.
+    fn watch_by_hand(live: &Liveness) {
+        live.judged.store(false, Ordering::SeqCst);
+        live.watching.store(true, Ordering::SeqCst);
+    }
+
+    /// The silent limit passing between two looks, or during a slow one, says nothing about the
+    /// files written since the look before: only a look begun after the limit can end the turn.
+    #[test]
+    fn a_file_written_since_the_last_look_counts_before_the_turn_is_ended() {
+        let live = Liveness::new(Duration::from_millis(1_000), Duration::from_secs(60));
+        watch_by_hand(&live);
+        let mut seen = None;
+        live.take_look(Look::Full(1), 0, &mut seen);
+        let first = live.last.load(Ordering::SeqCst);
+        live.take_look(Look::Full(1), first + 900, &mut seen);
+        assert!(!live.check_at(first + 1_050), "the limit is up, but a write since the last look isn't known yet");
+        live.take_look(Look::Full(1), first + 1_100, &mut seen);
+        assert!(live.check_at(first + 1_150), "a look begun after the limit found nothing");
+        assert_eq!(live.ended(), Some(Ended::Silent));
+    }
+
+    /// A watcher that stops looking after a full look (its thread died, a drive doesn't answer)
+    /// can't leave a silent turn with no deadline, nor end it as `NoProgress`.
+    #[test]
+    fn a_watcher_that_stops_looking_leaves_the_idle_deadline() {
+        let live = Liveness::new(Duration::from_millis(1_000), Duration::from_millis(5_000));
+        watch_by_hand(&live);
+        live.take_look(Look::Full(1), 0, &mut None);
+        let first = live.last.load(Ordering::SeqCst);
+        assert!(!live.check_at(first + 5_999));
+        assert!(live.check_at(first + 6_000));
+        assert_eq!(live.ended(), Some(Ended::Idle));
+    }
+
+    /// #2828 review: with no watcher thread the turn keeps the idle deadline, on its output.
+    #[test]
+    fn a_watcher_that_cant_start_leaves_the_idle_deadline() {
+        let live = Liveness::new(Duration::from_millis(300), Duration::from_millis(5_000));
+        let refuse = |_: Box<dyn FnOnce() + Send>| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        assert!(!watch_folder_on(refuse, PathBuf::from("."), Vec::new(), live.clone(), |_| {}));
+        assert!(!live.check_at(4_999), "the silent limit doesn't apply to a folder nobody looks at");
+        live.saw_sign_at(4_000);
+        assert!(!live.check_at(8_999), "output restarts the idle deadline");
+        assert!(live.check_at(9_000));
+        assert_eq!(live.ended(), Some(Ended::Idle));
+    }
+
+    /// The idle deadline that takes over after a partial look runs from the last sign of work, a
+    /// file change included. Counted from the last output instead, a turn that prints nothing until
+    /// it's done and had written files for longer than that would be ended the moment its folder
+    /// grew past the bound, while working.
+    #[test]
+    fn a_partial_look_does_not_end_a_turn_that_was_just_writing_files() {
+        let live = Liveness::new(Duration::from_millis(300), Duration::from_millis(5_000));
+        watch_by_hand(&live);
+        let mut seen = None;
+        live.take_look(Look::Full(1), 0, &mut seen);
+        live.saw_sign_at(20_000); // A change seen at 20 s; nothing was ever printed.
+        live.take_look(Look::Partial(Cut::Entries), 20_100, &mut seen);
+        assert!(!live.check_at(20_100) && !live.check_at(24_999), "it was working a moment ago");
+        assert!(live.check_at(25_000), "and still ends once nothing shows for the idle deadline");
+        assert_eq!(live.ended(), Some(Ended::Idle));
+    }
+
+    /// #2828 review: a folder that's there but can't be read hides what changes in it, so the look
+    /// is partial and names it. One that was removed since it was listed is only a change.
+    #[test]
+    fn an_unreadable_folder_makes_the_look_partial() {
+        let d = tempfile::tempdir().unwrap();
+        let locked = d.path().join("app/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        // The listing fails by hand: root, as CI containers run, reads a folder without permissions.
+        let look =
+            |kind: std::io::ErrorKind| fingerprint_listing(d.path(), &[], 100, |dir| if dir == locked { Err(kind.into()) } else { std::fs::read_dir(dir) });
+        assert_eq!(look(std::io::ErrorKind::PermissionDenied), Look::Partial(Cut::Unreadable(locked.clone())));
+        assert!(matches!(look(std::io::ErrorKind::NotFound), Look::Full(_)));
+        assert!(Cut::Unreadable(locked.clone()).reason().contains(&locked.display().to_string()));
+    }
+
+    /// #2828 review: each cut has its own cause; a few folders nested too deep aren't "too many".
+    #[test]
+    fn a_look_stopped_by_depth_says_so() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all((0..=MAX_DEPTH + 1).fold(d.path().to_path_buf(), |dir, _| dir.join("d"))).unwrap();
+        assert_eq!(fingerprint(d.path(), &[]), Look::Partial(Cut::Depth));
+        assert!(!Cut::Depth.reason().contains(&MAX_ENTRIES.to_string()) && Cut::Entries.reason().contains(&MAX_ENTRIES.to_string()));
+    }
+
+    /// checks/ is the builder's to write in; our own records stay out of the look.
+    #[test]
+    fn checks_is_watched_and_our_records_are_not() {
+        let skip = not_the_agents();
+        assert!(!skip.contains(&"checks") && skip.contains(&"feed.json") && skip.contains(&"inbox"), "{skip:?}");
     }
 }

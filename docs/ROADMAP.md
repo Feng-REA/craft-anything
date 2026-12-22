@@ -1785,6 +1785,9 @@ Owner: open · Status: in progress
       change": tools' stores and caches (`silent::UNWATCHED_FOLDERS`) get a bounded glance of their
       own, and a look still cut short (`silent::Look::Partial`) hands the turn back to the idle
       deadline instead of ending it as `NoProgress` (#1692 review)
+- [x] The silent-turn watch counts output without a line break and files under checks/ as work, ends a
+      turn only on a look begun after the limit, and treats a folder it can't read as not seen,
+      saying in the feed which reason applies (#2828 review)
 - [ ] Watch the agent's process tree's CPU time as a third sign of work for a silent turn
       (suggested in #1692). `craft_anything_platform` reports no CPU time today: it needs a reading
       for the whole tree on Linux, macOS, Windows and FreeBSD first, and a turn waiting on a remote
