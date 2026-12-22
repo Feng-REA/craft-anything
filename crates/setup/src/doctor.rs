@@ -453,11 +453,12 @@ mod engine_check_tests {
             let fix = c.remediation.unwrap_or_default();
             assert!(fix.contains("buildNatives") && fix.contains(&gradle.display().to_string()), "{fix}");
             // The Java may be in the engine store only, so the command says where it is.
-            assert_eq!(fix.contains(&format!("JAVA_HOME='{}'", java.display())), !cfg!(windows), "{fix}");
+            assert_eq!(fix.contains(&format!("JAVA_HOME='{}'", java.display().to_string().replace('\'', r"'\''"))), !cfg!(windows), "{fix}");
 
             let (folder, exe) = match std::env::consts::OS {
                 "macos" => ("mac_arm_64", "decompile"),
                 "windows" => ("win_x86_64", "decompile.exe"),
+                _ if cfg!(target_arch = "aarch64") => ("linux_arm_64", "decompile"),
                 _ => ("linux_x86_64", "decompile"),
             };
             std::fs::create_dir_all(programs.join(folder)).unwrap();

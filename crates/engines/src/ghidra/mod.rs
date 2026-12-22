@@ -578,20 +578,20 @@ fn release(lock: &Path) -> Result<(), GhidraError> {
 
 /// The start of the folder names Ghidra gives this system's native programs (`mac_arm_64`, ...).
 /// None where we don't know them, so nothing is refused there.
-fn native_folder_prefix() -> Option<&'static str> {
-    if cfg!(target_os = "macos") {
-        Some("mac_")
-    } else if cfg!(target_os = "linux") {
-        Some("linux_")
-    } else if cfg!(windows) {
-        Some("win_")
-    } else {
-        None
+fn native_folder_prefix(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("macos", _) => Some("mac_"),
+        // The `linux_x86_64` program of the public releases doesn't run on ARM.
+        ("linux", "aarch64") => Some("linux_arm"),
+        ("linux", _) => Some("linux_"),
+        ("windows", _) => Some("win_"),
+        _ => None,
     }
 }
 
 /// Whether an install at `root` has a decompiler for a system whose folders start with `prefix`.
-/// Ghidra's public releases leave macOS out, and building them puts them under `build/os`.
+/// Ghidra's public releases leave out macOS and Linux on ARM, and building them puts them under
+/// `build/os`.
 /// An install laid out in a way we don't recognise counts as having one: Ghidra then decides.
 fn has_decompiler_for(root: &Path, prefix: &str) -> bool {
     let decompiler = root.join("Ghidra").join("Features").join("Decompiler");
@@ -611,7 +611,7 @@ fn has_decompiler_for(root: &Path, prefix: &str) -> bool {
 /// Where the decompiler program is built (`support/gradle`) when the install at this launcher has
 /// none for this computer. Cheap enough for the status: it lists two small folders at most.
 fn decompiler_to_build(analyze_headless: &Path) -> Option<PathBuf> {
-    let prefix = native_folder_prefix()?;
+    let prefix = native_folder_prefix(std::env::consts::OS, std::env::consts::ARCH)?;
     // <install>/support/analyzeHeadless; a linked launcher is followed to the real install.
     let launcher = std::fs::canonicalize(analyze_headless).unwrap_or_else(|_| analyze_headless.to_path_buf());
     let root = launcher.parent().and_then(Path::parent)?;

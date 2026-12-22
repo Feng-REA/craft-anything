@@ -191,7 +191,7 @@ impl MissingDecompiler {
 
 impl std::fmt::Display for MissingDecompiler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "This Ghidra has no decompiler program for this computer, which its public downloads leave out on macOS. {}", self.fix())
+        write!(f, "This Ghidra has no decompiler program for this computer, which its public downloads leave out on macOS and on Linux for ARM. {}", self.fix())
     }
 }
 
@@ -1236,7 +1236,7 @@ mod tests {
         assert_eq!(st.state, GhidraState::Ready, "{st:?}");
         let missing = st.missing_decompiler.unwrap();
         assert_eq!(missing.folder, std::fs::canonicalize(&root).unwrap().join("support").join("gradle"));
-        let named = format!("JAVA_HOME='{}' ./", java.display().to_string().replace("Ann's", r"Ann'\''s"));
+        let named = format!("JAVA_HOME='{}' ./", java.display().to_string().replace('\'', r"'\''"));
         assert!(missing.command.starts_with(if cfg!(windows) { r".\gradlew.bat" } else { &named }), "{missing:?}");
         // No Java home known: nothing made up.
         let missing = status_with(None, None, None, &store, false).missing_decompiler.unwrap();
