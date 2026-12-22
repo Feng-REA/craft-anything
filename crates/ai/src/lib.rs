@@ -406,15 +406,20 @@ pub fn folder_var(config: &BackendConfig) -> Option<&'static str> {
 }
 
 /// Whether Settings offers a switch for this agent app's ACP mode ([`cli_agents::AgentAdapter::acp_switch`]).
+/// Not for one on another computer: ACP runs only on this one.
 pub fn acp_switch(config: &BackendConfig) -> bool {
-    config.kind == BackendKind::AgentCli && cli_agents::acp::acp_args(&config.model).is_some() && cli_agents::adapter_for(&config.model).acp_switch()
+    config.kind == BackendKind::AgentCli
+        && cli_agents::runs_on_this_computer(config)
+        && cli_agents::acp::acp_args(&config.model).is_some()
+        && cli_agents::adapter_for(&config.model).acp_switch()
 }
 
-/// Whether an agent app talks ACP with these options: what was saved, else the agent's usual way.
+/// Whether an agent app's runs talk ACP with these options: the choice the run itself makes, so a
+/// saved `acp` that can't take effect (over SSH, or beside a chosen catalogue model) reads as off.
 pub fn acp_on(config: &BackendConfig, options: Option<&BackendOptions>) -> bool {
+    let usual = BackendOptions::default();
     config.kind == BackendKind::AgentCli
-        && cli_agents::acp::acp_args(&config.model).is_some()
-        && options.and_then(|o| o.acp).unwrap_or_else(|| cli_agents::adapter_for(&config.model).requires_acp())
+        && cli_agents::acp_transport(cli_agents::adapter_for(&config.model).as_ref(), config, options.unwrap_or(&usual)).is_some()
 }
 
 /// The backend that builds when none is named: the Builder role's choice while it's on, else an
@@ -999,7 +1004,8 @@ impl AiHub {
     /// Turn an agent app's ACP mode on or off ([`BackendOptions::acp`]): over ACP it reports each
     /// step while it works, instead of answering only at the end. The agent's usual choice is saved
     /// as no setting at all, so a config that never set it reads the same. New chats and builds use
-    /// it. Returns false when there was no such backend.
+    /// it. Turning it on where a run couldn't use it is refused. Returns false when there was no
+    /// such backend.
     pub fn set_acp(&self, name: &str, on: bool) -> Result<bool, ToolError> {
         let mut cfg = self.config_to_change()?;
         let Some(b) = cfg.backends.iter_mut().find(|b| b.config.name == name) else { return Ok(false) };
@@ -1008,6 +1014,14 @@ impl AiHub {
         }
         let usual = cli_agents::adapter_for(&b.config.model).requires_acp();
         b.options.acp = (on != usual).then_some(on);
+        if on && !cli_agents::runs_on_this_computer(&b.config) {
+            return Err(ToolError::invalid(format!("{name} runs on another computer, where its ACP mode can't be used."))
+                .with_remediation("ACP works only with an agent on this computer: add one without an SSH host."));
+        }
+        if on && !acp_on(&b.config, Some(&b.options)) {
+            return Err(ToolError::invalid(format!("{name} can't use its ACP mode while a model or thinking depth is chosen for it."))
+                .with_remediation("Set its model and thinking back to the default in Settings → AI, then turn ACP on."));
+        }
         self.save_config(&cfg)?;
         Ok(true)
     }

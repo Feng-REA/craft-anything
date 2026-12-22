@@ -2454,6 +2454,51 @@ fn hermes_acp_switch_saves_reloads_and_keeps_the_default() {
     assert_eq!(h.options()["Copilot"].acp, Some(false));
 }
 
+/// ACP needs a process on this computer, so an agent over SSH is offered no switch, can't be
+/// turned on, and a saved `acp = true` (set by hand) reads as off, as its runs ignore it.
+#[test]
+fn acp_is_neither_offered_nor_reported_over_ssh() {
+    let (h, _dir) = hub();
+    let here = BackendConfig { name: "Hermes".into(), kind: BackendKind::AgentCli, model: "hermes".into(), base_url: None, ssh_host: None, enabled: true };
+    let there = BackendConfig { ssh_host: Some("devbox".into()), ..here.clone() };
+    let on = BackendOptions { acp: Some(true), ..Default::default() };
+    assert!(crate::acp_switch(&here) && crate::acp_on(&here, Some(&on)));
+    assert!(!crate::acp_switch(&there), "no switch for one on another computer");
+    assert!(!crate::acp_on(&there, Some(&on)), "its runs don't use ACP");
+    let blank = BackendConfig { ssh_host: Some("  ".into()), ..here };
+    assert!(crate::acp_switch(&blank) && crate::acp_on(&blank, Some(&on)), "a blank host is this computer");
+
+    let mut cfg = h.config();
+    cfg.upsert(BackendEntry { config: there, options: BackendOptions::default() });
+    h.save_config(&cfg).unwrap();
+    assert!(h.set_acp("Hermes", true).unwrap_err().message.contains("another computer"));
+    assert_eq!(h.options()["Hermes"].acp, None, "a refusal saves nothing");
+    cfg.backends[0].options = on;
+    h.save_config(&cfg).unwrap();
+    assert!(h.set_acp("Hermes", false).unwrap(), "a setting left from before can be cleared");
+    assert_eq!(h.options()["Hermes"].acp, None);
+}
+
+/// OpenCode runs without ACP while a model or thinking depth is chosen, whatever `acp` says: the
+/// reported state is the transport its run picks, and turning ACP on there is refused.
+#[test]
+fn acp_state_is_the_transport_the_run_picks() {
+    let (h, _dir) = hub();
+    let config =
+        BackendConfig { name: "OpenCode".into(), kind: BackendKind::AgentCli, model: "opencode".into(), base_url: None, ssh_host: None, enabled: true };
+    let plain = BackendOptions { acp: Some(true), ..Default::default() };
+    let model = BackendOptions { cli_model: Some("test/model".into()), ..plain.clone() };
+    let thinking = BackendOptions { cli_thinking: Some(crate::Effort::High), ..plain.clone() };
+    for (options, on) in [(&plain, true), (&model, false), (&thinking, false)] {
+        assert_eq!(crate::acp_on(&config, Some(options)), on, "{options:?}");
+        let adapter = cli_agents::adapter_for("opencode");
+        assert_eq!(cli_agents::acp_transport(adapter.as_ref(), &config, options).is_some(), on);
+    }
+    h.add_backend_with(BackendEntry { config, options: BackendOptions { acp: None, ..model } }, None).unwrap();
+    assert!(h.set_acp("OpenCode", true).unwrap_err().message.contains("while a model"));
+    assert_eq!(h.options()["OpenCode"].acp, None);
+}
+
 /// With the switch on, a stand-in `hermes acp` shows each step while it works, the feed names the
 /// model Hermes reported, and Stop ends the turn (#1688).
 #[cfg(unix)]

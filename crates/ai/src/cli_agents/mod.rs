@@ -510,6 +510,18 @@ fn selected_acp_args(adapter: &dyn AgentAdapter, agent: &str, options: &BackendO
     acp::acp_args(agent).filter(|_| options.acp.unwrap_or_else(|| adapter.requires_acp()))
 }
 
+/// The ACP arguments a run of this backend starts its agent with, or `None` when it runs without
+/// ACP: not chosen, not spoken by the agent, a chosen catalogue model, or another computer, as ACP
+/// needs a process on this one. Runs and the settings that describe them both ask here.
+pub(crate) fn acp_transport(adapter: &dyn AgentAdapter, config: &BackendConfig, options: &BackendOptions) -> Option<&'static [&'static str]> {
+    selected_acp_args(adapter, &config.model, options).filter(|_| runs_on_this_computer(config))
+}
+
+/// No SSH host, or a blank one.
+pub(crate) fn runs_on_this_computer(config: &BackendConfig) -> bool {
+    config.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty())
+}
+
 fn toml_string(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
@@ -1073,8 +1085,7 @@ fn acp_for(spec: &CliSpec) -> Option<AcpConversation> {
     if spec.question && !adapter.answers_questions() {
         return None;
     }
-    let local = spec.config.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty());
-    let acp_args = selected_acp_args(adapter.as_ref(), &agent, &spec.options).filter(|_| local)?;
+    let acp_args = acp_transport(adapter.as_ref(), &spec.config, &spec.options)?;
     // No program to start: the plain run reports why.
     let program = program_of(&spec.config, &spec.options).ok()?;
     // Same modes as the plain runner, including Clean room chat (no builder, not deep).
