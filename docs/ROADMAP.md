@@ -1843,7 +1843,8 @@ Owner: open · Status: in progress
 - [ ] Save the other backend options (program, folder, effort, model, on/off, tools, request rate)
       the way the ACP switch is: they read the settings before taking the session, so two saved at
       once can undo each other, and one can undo an ACP change (`config::change_backend` reads and
-      saves under one session guard, onto what's on disk)
+      saves under one session guard, onto what's on disk). The agent model picker's save
+      (`save_agent_selection`) drops an app edit still waiting to be saved, which that one keeps
 
 **Finding them:**
 - [ ] #105, #135, #259, #385 and #423 predate 0.3.0, which looks in more places, and came through

@@ -71,7 +71,7 @@ pub(crate) fn save_agent_selection(
 
 /// Change one backend and save it, all under the session guard the caller holds: the change is made
 /// to the settings as they are on disk now, so nothing saved meanwhile (here or by another program)
-/// is lost. Memory changes only after the save worked. Returns false when there is no such backend.
+/// is lost, with the edits in the session that wait to be saved on top. Memory changes only after the save worked. Returns false when there is no such backend.
 pub(crate) fn change_backend(
     session: &mut craft_anything_engine::Session,
     path: &Path,
@@ -79,12 +79,16 @@ pub(crate) fn change_backend(
     change: impl FnOnce(&mut BackendEntry) -> Result<(), ToolError>,
 ) -> Result<bool, ToolError> {
     let mut next = settings_on_disk(path, &session.settings)?;
+    if let Some(before) = &session.unsaved_since {
+        next = next.with_edits(before, &session.settings)?;
+    }
     let mut config = AiConfig::from_table(&next.ai)?;
     let Some(entry) = config.backends.iter_mut().find(|e| e.config.name == name) else { return Ok(false) };
     change(entry)?;
     next.ai = config.to_table()?;
     next.save_to(path)?;
     session.settings = next;
+    session.unsaved_since = None;
     Ok(true)
 }
 

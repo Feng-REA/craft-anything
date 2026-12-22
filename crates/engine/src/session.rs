@@ -82,6 +82,10 @@ const MAX_LOADED_EVIDENCE_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Debug, Default)]
 pub struct Session {
     pub settings: Settings,
+    /// `settings` as they were before edits that aren't in config.toml yet; `None` when nothing
+    /// waits. The app shows an edit at once and saves it a moment later: a save made in between
+    /// keeps those edits ([`Settings::with_edits`]).
+    pub unsaved_since: Option<Settings>,
     pub project: Option<Project>,
     targets: BTreeMap<TargetId, OpenTarget>,
     active: Option<TargetId>,

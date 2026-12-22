@@ -1105,7 +1105,7 @@ impl CraftApp {
     }
 
     /// Changed settings go into the session at once, and to disk a moment after the last change.
-    fn flush_settings(&mut self, ctx: &egui::Context) {
+    pub(crate) fn flush_settings(&mut self, ctx: &egui::Context) {
         const QUIET: Duration = Duration::from_millis(600);
         if self.settings_dirty
             && let Some(mut s) = self.engine.try_session()
@@ -1116,7 +1116,9 @@ impl CraftApp {
             }
             // The `ai` table belongs to the ai crate (it edits it in the session); keep its copy.
             self.settings.ai = s.settings.ai.clone();
-            s.settings = self.settings.clone();
+            let before = std::mem::replace(&mut s.settings, self.settings.clone());
+            // Until it's on disk: an AI save made meanwhile keeps the edit.
+            s.unsaved_since.get_or_insert(before);
             drop(s);
             self.settings_dirty = false;
             self.view_dirty = true;
@@ -1136,9 +1138,10 @@ impl CraftApp {
         self.saving = Some(self.jobs.spawn("Save settings", false, move |_| {
             // Keep the guard through the write so a model-selection save cannot be overtaken
             // by an older settings snapshot. This runs on the worker, never the UI thread.
-            let session = engine.session();
+            let mut session = engine.session();
             session.label("Save settings");
             session.settings.save().map_err(|e| settings_ui::settings_not_saved(&e))?;
+            session.unsaved_since = None;
             Ok(Done::Nothing)
         }));
     }

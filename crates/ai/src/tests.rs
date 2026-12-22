@@ -2507,6 +2507,40 @@ fn set_acp_keeps_settings_saved_meanwhile() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "not valid = [");
 }
 
+/// An edit the app shows but hasn't saved yet (the theme) and what another program saved meanwhile
+/// (the language) both stay when the ACP switch is saved, and still do after the app's own save.
+#[test]
+fn set_acp_keeps_an_edit_waiting_to_be_saved() {
+    let (h, dir) = hub();
+    let path = dir.path().join("config.toml");
+    h.add_backend_with(hermes_with(BackendOptions::default()), None).unwrap();
+    let before = Settings::load_from(&path);
+    let mut disk = before.clone();
+    disk.language = "zh-hans".into();
+    disk.build.parallel = before.build.parallel + 1;
+    disk.save_to(&path).unwrap();
+    {
+        let mut session = h.engine.session();
+        session.unsaved_since = Some(before.clone());
+        session.settings.theme = "studio-light".into();
+        session.settings.build.max_rounds = before.build.max_rounds + 1;
+    }
+
+    assert!(h.set_acp("Hermes", true).unwrap());
+    let mut expected = disk;
+    expected.theme = "studio-light".into();
+    expected.build.max_rounds = before.build.max_rounds + 1;
+    let check = |saved: Settings| {
+        assert_eq!(AiConfig::from_settings(&saved).get("Hermes").unwrap().options.acp, Some(true));
+        assert_eq!(Settings { ai: expected.ai.clone(), ..saved }, expected);
+    };
+    check(Settings::load_from(&path));
+    let session = h.engine.session();
+    assert!(session.unsaved_since.is_none(), "nothing waits any more");
+    session.settings.save_to(&path).unwrap();
+    check(Settings::load_from(&path));
+}
+
 /// A change saved while the ACP save waits for the session isn't undone by it: it reads the
 /// settings once it has the session, not before.
 #[test]

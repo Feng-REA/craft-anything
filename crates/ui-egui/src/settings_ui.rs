@@ -2287,6 +2287,47 @@ mod tests {
         assert_eq!(h.get_by_label(label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
     }
 
+    /// The ACP save finishes before the app's own delayed one: a theme picked just before it stays,
+    /// in the session and in config.toml. An AI another program took out of config.toml is said to
+    /// be gone, rather than its switch only flipping back.
+    #[test]
+    fn hermes_acp_switch_keeps_a_waiting_edit_and_says_when_the_ai_is_gone() {
+        fn settle(app: &mut CraftApp) {
+            let started = std::time::Instant::now();
+            while !app.acp_saves.is_empty() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10), "the save didn't finish");
+                app.take_finished_jobs();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
+        // A hub whose file this test can read; the demo's own is somewhere else.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let keys = craft_anything_ai::KeyStore::file_only(dir.path().join("keys.toml"));
+        app.hub = std::sync::Arc::new(craft_anything_ai::AiHub::with_stores(app.engine.clone(), path.clone(), keys));
+        let hermes =
+            BackendConfig { name: "Hermes".into(), kind: BackendKind::AgentCli, model: "hermes".into(), base_url: None, ssh_host: None, enabled: true };
+        app.hub.add_backend(hermes, None).unwrap();
+        let picked = if app.settings.theme == "studio-light" { "studio" } else { "studio-light" };
+        app.settings.theme = picked.into();
+        app.settings_changed();
+        app.flush_settings(&egui::Context::default());
+        assert_ne!(craft_anything_engine::Settings::load_from(&path).theme, picked, "not saved yet");
+        app.set_agent_acp("Hermes", true);
+        settle(&mut app);
+        assert_eq!(app.hub.options()["Hermes"].acp, Some(true));
+        assert_eq!(app.engine.session().settings.theme, picked);
+        let mut disk = craft_anything_engine::Settings::load_from(&path);
+        assert_eq!(disk.theme, picked);
+
+        disk.ai.clear();
+        disk.save_to(&path).unwrap();
+        app.set_agent_acp("Hermes", false);
+        settle(&mut app);
+        assert!(app.state.toasts.iter().any(|(text, error)| *error && text.contains("Hermes is no longer")), "{:?}", app.state.toasts);
+    }
+
     /// Two quick clicks on the ACP switch: while the first is being saved (here it waits for the
     /// session) the switch shows that choice and starts no second save that could finish first.
     /// Once saved it can be changed again, and a save that failed frees it too.

@@ -703,6 +703,36 @@ impl Settings {
         Settings::from_read(path, read_waiting(path, waits, read_file))
     }
 
+    /// These settings with what changed from `before` to `edited`, setting by setting: an edit wins
+    /// over what is here, and everything that wasn't edited stays as it is here. The `ai` table is
+    /// left alone, as its edits are saved when they're made.
+    pub fn with_edits(&self, before: &Settings, edited: &Settings) -> Result<Settings, ToolError> {
+        fn apply(to: &mut toml::Table, before: &toml::Table, edited: &toml::Table) {
+            for (key, new) in edited {
+                match (before.get(key), new, to.get_mut(key)) {
+                    (Some(old), new, _) if old == new => {}
+                    (Some(toml::Value::Table(old)), toml::Value::Table(new), Some(toml::Value::Table(to))) => apply(to, old, new),
+                    _ => {
+                        to.insert(key.clone(), new.clone());
+                    }
+                }
+            }
+            for key in before.keys().filter(|key| !edited.contains_key(*key)) {
+                to.remove(key);
+            }
+        }
+        let bad = |e: String| ToolError::new(ErrorCode::BadSettings, e);
+        let table = |settings: &Settings| {
+            let mut table = toml::Table::try_from(settings).map_err(|e| bad(e.to_string()))?;
+            table.remove("ai");
+            Ok::<_, ToolError>(table)
+        };
+        let mut merged = table(self)?;
+        apply(&mut merged, &table(before)?, &table(edited)?);
+        let merged: Settings = merged.try_into().map_err(|e: toml::de::Error| bad(e.to_string()))?;
+        Ok(Settings { ai: self.ai.clone(), not_loaded: self.not_loaded.clone(), ..merged })
+    }
+
     /// Keep pending non-AI edits without touching config.toml or waiting for the engine session.
     /// The sidecar uses the settings schema/version and migrations; startup merges it with the
     /// latest committed AI table, so a writer still finishing at shutdown cannot be overwritten.

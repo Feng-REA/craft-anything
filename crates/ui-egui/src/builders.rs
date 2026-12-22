@@ -385,7 +385,10 @@ impl CraftApp {
         let (hub, name) = (self.hub.clone(), name.to_string());
         let backend = name.clone();
         let job = self.jobs.spawn(tr("Set how an AI shows its work"), false, move |_| {
-            hub.set_acp(&name, on).map_err(|e| e.for_people())?;
+            // Another program can have taken it out of config.toml since the list was read.
+            if !hub.set_acp(&name, on).map_err(|e| e.for_people())? {
+                return Err(trf("{name} is no longer in the saved settings, so nothing was changed. Add it again to use it.", &[("name", &name)]));
+            }
             Ok(crate::backends(&hub))
         });
         self.acp_saves.insert(backend, (job, on));
