@@ -589,7 +589,7 @@ impl Places {
             unreal_root: env("UE_ROOT"),
             vs_roots: [env("VSINSTALLDIR"), env("VCINSTALLDIR"), env("VCToolsInstallDir")].into_iter().flatten().collect(),
             applications: cfg!(target_os = "macos").then(|| PathBuf::from("/Applications")),
-            shared: cfg!(target_os = "macos").then(|| PathBuf::from("/Users/Shared")),
+            shared: Some(PathBuf::from("/Users/Shared")),
             store,
             use_path: true,
         }
@@ -1381,7 +1381,7 @@ mod tests {
         touch(d.path(), "Epic Games/UE_5.8/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor", b"");
         let inv = inventory(&Places { shared: Some(d.path().to_path_buf()), ..Default::default() });
         assert_eq!(inv.best(Builder::Unreal).unwrap().version, "5.8");
-        assert!(inventory(&Places::default()).engines.is_empty(), "only the given places are searched");
+        assert!(unreal_installs(&Places::default()).is_empty(), "only the given places are searched");
     }
 
     #[test]
