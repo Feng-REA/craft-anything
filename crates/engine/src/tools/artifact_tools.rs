@@ -126,13 +126,13 @@ pub(crate) fn unlisted_note(unlisted: &[(String, String)]) -> Option<String> {
     if unlisted.is_empty() {
         return None;
     }
-    let first = unlisted.iter().take(5).map(|(rel, e)| format!("{rel} ({e})")).collect::<Vec<_>>().join(", ");
-    let more = unlisted.len().saturating_sub(5);
-    Some(format!(
-        "{} folder(s) couldn't be listed in full, so some or all of what they hold is missing: {first}{}",
-        unlisted.len(),
-        if more > 0 { format!(" and {more} more") } else { String::new() }
-    ))
+    Some(format!("{} folder(s) couldn't be listed in full, so some or all of what they hold is missing: {}", unlisted.len(), first_named(unlisted)))
+}
+
+fn first_named(missing: &[(String, String)]) -> String {
+    let first = missing.iter().take(5).map(|(rel, e)| format!("{rel} ({e})")).collect::<Vec<_>>().join(", ");
+    let more = missing.len().saturating_sub(5);
+    format!("{first}{}", if more > 0 { format!(" and {more} more") } else { String::new() })
 }
 
 /// The error for a walk that found nothing to work on: `what` alone when the walk saw every folder,
@@ -807,6 +807,30 @@ fn inventory_path_unlisted(path: &Path, limits: InvLimits, cancel: &CancelToken)
     Ok((inv.finish(), Subject { kind: kind.into(), sha256: Some(sha256_hex(&bytes)), name: Some(name) }, unlisted))
 }
 
+/// Why the archive an inventory is of couldn't be read, if it couldn't.
+fn unread_root(inv: &Inventory) -> Option<&str> {
+    inv.containers.iter().find(|c| c["path"] == "")?["error"].as_str()
+}
+
+/// An error when the archive an inventory is of couldn't be read: its empty list says nothing about
+/// what is in it, so it can't be compared or recognised.
+pub(crate) fn require_read(inv: &Inventory) -> Result<(), ToolError> {
+    let Some(error) = unread_root(inv) else { return Ok(()) };
+    Err(ToolError::new(ErrorCode::GarbledOutput, format!("Couldn't read {}, a file of the type {}: {error}", inv.root, inv.root_kind))
+        .with_remediation("Check that the file is whole, for example that its download finished."))
+}
+
+/// A limitation naming the archives that couldn't be read, so what they hold is missing, if any.
+pub(crate) fn unread_limitation(inv: &Inventory) -> Option<Limitation> {
+    let unread = inv.containers.iter().filter_map(|c| {
+        let path = c["path"].as_str()?.trim_end_matches("!/");
+        Some((if path.is_empty() { inv.root.clone() } else { path.to_string() }, c["error"].as_str()?.to_string()))
+    });
+    let unread: Vec<_> = unread.collect();
+    let message = || format!("{} archive(s) couldn't be read, so what they hold is missing: {}", unread.len(), first_named(&unread));
+    (!unread.is_empty()).then(|| Limitation::new("archives_not_read", message()))
+}
+
 fn target_path(ctx: &Ctx<'_>, p: Option<&str>) -> Result<PathBuf, ToolError> {
     match p {
         Some(p) => abs_path(p, "path"),
@@ -872,16 +896,19 @@ fn core_archive_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let limit = p.limit.clamp(1, 20_000);
     let page: Vec<&craft_anything_analysis::js_inventory::InvEntry> = inv.entries.iter().skip(p.offset).take(limit).collect();
     let files = inv.entries.iter().filter(|e| e.sha256.is_some()).count();
-    let summary = format!(
-        "{} ({}) holds {} files in {} entries{}; {} nested container(s){}.",
-        inv.root,
-        inv.root_kind,
-        files,
-        total,
-        if inv.truncated { " (listing cut short)" } else { "" },
-        inv.containers.len().saturating_sub(1),
-        if inv.contradictions.is_empty() { String::new() } else { format!(", {} integrity contradiction(s)", inv.contradictions.len()) }
-    );
+    let summary = match unread_root(&inv) {
+        Some(error) => format!("{} ({}) couldn't be read: {error}.", inv.root, inv.root_kind),
+        None => format!(
+            "{} ({}) holds {} files in {} entries{}; {} nested container(s){}.",
+            inv.root,
+            inv.root_kind,
+            files,
+            total,
+            if inv.truncated { " (listing cut short)" } else { "" },
+            inv.containers.iter().filter(|c| c["path"] != "").count(),
+            if inv.contradictions.is_empty() { String::new() } else { format!(", {} integrity contradiction(s)", inv.contradictions.len()) }
+        ),
+    };
     let mut lims = Vec::new();
     if inv.truncated {
         lims.push(Limitation::new(
@@ -899,9 +926,12 @@ fn core_archive_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         ));
     }
     lims.extend(unlisted_limitation(&unlisted));
+    let unread = unread_limitation(&inv);
+    let incomplete = inv.truncated || inv.unopened_nested > 0 || !unlisted.is_empty() || unread.is_some();
+    lims.extend(unread);
     lims.push(Limitation::new("no_disk_images", "Disk images (DMG), installers (PKG/MSI) and compressed tarballs are listed as single files, not opened."));
     let mut coverage = Coverage::page(page.len() as u64, total as u64, p.offset as u64);
-    if !unlisted.is_empty() || inv.unopened_nested > 0 {
+    if incomplete {
         coverage.status = craft_anything_evidence::CoverageStatus::Partial;
     }
     let ev = EvidenceBuilder::new("core_archive_show", subject, env(ctx))
@@ -1137,6 +1167,8 @@ fn core_archives_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let (l, lid) = inventory_input(ctx, &p.left)?;
     ctx.cancel.check()?;
     let (r, rid) = inventory_input(ctx, &p.right)?;
+    require_read(&l)?;
+    require_read(&r)?;
     let max_rows = p.max_rows.clamp(1, 100_000);
     let d = compare_inventories(&l, &r, max_rows);
     let rows_capped = d["rows_capped"].as_bool().unwrap_or(false);
@@ -1154,13 +1186,15 @@ fn core_archives_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     .result(d)
     .summary(summary)
     .confidence(Confidence::Derived);
+    let mut lims: Vec<Limitation> = [&l, &r].into_iter().filter_map(unread_limitation).collect();
     if l.truncated || r.truncated {
-        b = b.limitation(Limitation::new("truncated", "One inventory was cut short by a limit; files beyond it are not compared."));
+        lims.push(Limitation::new("truncated", "One inventory was cut short by a limit; files beyond it are not compared."));
     }
     if rows_capped {
-        b = b
-            .limitation(Limitation::new("rows_capped", format!("lists are capped at max_rows={max_rows}; counts are complete")))
-            .coverage(Coverage { status: craft_anything_evidence::CoverageStatus::Partial, ..Default::default() });
+        lims.push(Limitation::new("rows_capped", format!("lists are capped at max_rows={max_rows}; counts are complete")));
+    }
+    if !lims.is_empty() {
+        b = b.limitations(lims).coverage(Coverage { status: craft_anything_evidence::CoverageStatus::Partial, ..Default::default() });
     }
     for id in [lid, rid].into_iter().flatten() {
         b = b.link(id);
@@ -1487,6 +1521,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An archive that can't be read, such as half a download, was listed as an empty one with
+    /// complete coverage, compared as one, and was no app because nothing was in it.
+    #[test]
+    fn an_archive_that_cant_be_read_isnt_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(crate::testing::session());
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let show = |path: &Path| call(&e, "core_archive_show", json!({"path": path})).unwrap();
+        let unread = |evidence: &Value| {
+            let limitation = evidence["limitations"].as_array().into_iter().flatten().find(|l| l["code"] == "archives_not_read");
+            limitation.map(|l| l["message"].as_str().unwrap().to_string()).unwrap_or_default()
+        };
+        let (whole, asar) = (fx::zip_stored(&[("a.txt", b"hello"), ("b.txt", b"world")]), fx::asar(&[("main.js", b"1")]));
+        let half = &whole[..whole.len() / 2];
+        let good = write("good.zip", &whole);
+        let listed = show(&good);
+        assert_eq!((unread(&listed).as_str(), &listed["coverage"]["status"]), ("", &json!("complete")));
+        for (name, bytes) in [("half.apk", half), ("half.asar", &asar[..asar.len() / 2])] {
+            let path = write(name, bytes);
+            let listed = show(&path);
+            assert!(listed["summary"].as_str().unwrap().contains("couldn't be read"), "{listed}");
+            assert!(unread(&listed).contains(&format!("{name} (")), "{listed}");
+            assert_eq!(listed["coverage"]["status"], "partial", "{listed}");
+            let compared = [json!({"left": path, "right": path}), json!({"left": good, "right": path}), json!({"left": listed, "right": good})];
+            let calls = compared.map(|p| ("core_archives_compare", p)).into_iter();
+            for (tool, input) in calls.chain([("android_app_graph_build", json!({"path": path})), ("apple_app_graph_build", json!({"inventory": listed}))]) {
+                assert_eq!(call(&e, tool, input).unwrap_err().code, ErrorCode::GarbledOutput, "{name} {tool}");
+            }
+        }
+        // Inside another archive or a folder, everything else is still listed and compared.
+        let outer = write("outer.zip", &fx::zip_stored(&[("in/whole.zip", &whole), ("in/half.zip", half)]));
+        let folder = show(dir.path());
+        let containers = folder["result"]["containers"].as_array().unwrap().len();
+        assert!(folder["summary"].as_str().unwrap().contains(&format!("; {containers} nested")), "{}", folder["summary"]);
+        let compared = call(&e, "core_archives_compare", json!({"left": good, "right": outer})).unwrap();
+        for evidence in [folder, show(&outer), compared] {
+            assert!(unread(&evidence).contains("in/half.zip ("), "{evidence}");
+            assert_eq!(evidence["coverage"]["status"], "partial", "{evidence}");
+        }
+        assert!(unread(&call(&e, "apple_app_graph_build", json!({"path": outer})).unwrap()).contains("in/half.zip ("));
+        // What only the good copy lists is neither removed nor added: the other's isn't known.
+        let mended = write("mended.zip", &fx::zip_stored(&[("in/whole.zip", &whole), ("in/half.zip", &whole)]));
+        for (left, right) in [(&mended, &outer), (&outer, &mended)] {
+            let compared = call(&e, "core_archives_compare", json!({"left": left, "right": right})).unwrap();
+            assert_eq!(compared["result"]["counts"], json!({"added": 0, "removed": 0, "changed": 1, "moved": 0, "unchanged": 3}), "{compared}");
+        }
+        // A list cut short isn't a complete one either.
+        let cut = call(&e, "core_archive_show", json!({"path": good, "max_entries": 1})).unwrap();
+        assert_eq!(cut["coverage"]["status"], "partial", "{cut}");
     }
 
     #[test]

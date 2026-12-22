@@ -4,8 +4,8 @@
 //! evidence (or over a path, analysed on the spot).
 
 use super::artifact_tools::{
-    WalkOptions, abs_path, env, inventory_path, is_path_input, recorded_inventory, resolve_evidence_input, skipped_gitignores_limitation, unlisted_limitation,
-    walk_dir,
+    WalkOptions, abs_path, env, inventory_path, is_path_input, recorded_inventory, require_read, resolve_evidence_input, skipped_gitignores_limitation,
+    unlisted_limitation, unread_limitation, walk_dir,
 };
 use super::js_tools::{load_graph, load_graph_with_limitations};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
@@ -830,9 +830,11 @@ fn projection_inventory(ctx: &Ctx<'_>, p: &ProjectionParams) -> Result<(Inventor
 fn project(ctx: &mut Ctx<'_>, params: Value, op: &'static str, f: fn(&Inventory) -> Value, platform: &str) -> Result<ToolOutput, ToolError> {
     let p: ProjectionParams = parse_params(params)?;
     let (inv, subject, id) = projection_inventory(ctx, &p)?;
+    require_read(&inv)?;
     let r = f(&inv);
     let recognised = r["recognised"].as_bool().unwrap_or(false);
-    let lims: Vec<Limitation> = r["limitations"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|m| Limitation::new("projection", m)).collect();
+    let lims = r["limitations"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|m| Limitation::new("projection", m));
+    let lims: Vec<Limitation> = lims.chain(unread_limitation(&inv)).collect();
     let runtimes: Vec<&str> = r["runtimes"].as_array().into_iter().flatten().filter_map(|x| x["runtime"].as_str()).collect();
     let summary = if recognised {
         format!("{} looks like a {platform} app{}.", inv.root, if runtimes.is_empty() { String::new() } else { format!(" (hints: {})", runtimes.join(", ")) })

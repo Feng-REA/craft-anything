@@ -6,7 +6,7 @@ use craft_anything_evidence::sha256_hex;
 use craft_anything_formats::{asar, java_class, zip};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy)]
 pub struct InvLimits {
@@ -402,6 +402,13 @@ impl<'c> Inventorier<'c> {
     }
 }
 
+/// Whether a path is inside an archive that `inv` has but that couldn't be read, so nothing is known
+/// of it on that side.
+fn in_unread_archive(inv: &Inventory) -> impl Fn(&str) -> bool {
+    let unread: BTreeSet<&str> = inv.containers.iter().filter(|c| c["error"].is_string()).filter_map(|c| c["path"].as_str()).collect();
+    move |path| path.match_indices("!/").any(|(at, mark)| path.get(..at + mark.len()).is_some_and(|archive| unread.contains(archive)))
+}
+
 /// Compare two inventories by path and content.
 pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Value {
     let lm: BTreeMap<&str, &InvEntry> = l.entries.iter().filter(|e| e.sha256.is_some()).map(|e| (e.path.as_str(), e)).collect();
@@ -414,12 +421,13 @@ pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Val
     // Where a file may have moved: the right's new paths by content, each taken once, so two
     // copies don't both move to one file (#283).
     let mut move_to: BTreeMap<&str, std::collections::VecDeque<&str>> = BTreeMap::new();
-    for x in rm.values().filter(|x| !lm.contains_key(x.path.as_str())) {
+    let (unknown_left, unknown_right) = (in_unread_archive(l), in_unread_archive(r));
+    for x in rm.values().filter(|x| !lm.contains_key(x.path.as_str()) && !unknown_left(&x.path)) {
         if let Some(h) = x.sha256.as_deref() {
             move_to.entry(h).or_default().push_back(x.path.as_str());
         }
     }
-    for (p, e) in &lm {
+    for (p, e) in lm.iter().filter(|(p, _)| !unknown_right(p)) {
         match rm.get(p) {
             Some(x) if x.sha256 == e.sha256 => unchanged += 1,
             Some(x) => changed.push(json!({"path": p, "kind": e.kind, "size": [e.size, x.size], "sha256": [e.sha256, x.sha256]})),
@@ -429,8 +437,8 @@ pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Val
             },
         }
     }
-    let moved_to: std::collections::BTreeSet<String> = moved.iter().filter_map(|m| m["to"].as_str().map(String::from)).collect();
-    for (p, e) in &rm {
+    let moved_to: BTreeSet<String> = moved.iter().filter_map(|m| m["to"].as_str().map(String::from)).collect();
+    for (p, e) in rm.iter().filter(|(p, _)| !unknown_left(p)) {
         if !lm.contains_key(p) && !moved_to.contains(*p) {
             added.push(json!({"path": p, "kind": e.kind, "size": e.size}));
         }
