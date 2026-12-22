@@ -375,6 +375,12 @@ harmless crashpad warning (`cpufreq/scaling_max_freq`), so all five live sign-in
 that visits a server on 127.0.0.1. A helper that connects the moment the debugging port file appears must
 also wait for the first page target (`first_page`): it raced the browser's own start.
 
+**"The first page the browser lists" isn't a fixed tab.** `/json/list` puts the page that was active
+last first, so a tool that took the first page read Edge's new-tab page as the site the step before had
+opened, and a project's original capture was that new-tab page (#3151). Once a tool has loaded a page,
+the tools after it look up that tab by its target id (`SiteBrowser::opened_tab`, as `own_tab` does in
+the person's browser), and a capture checks the page is not one of the browser's own.
+
 **A separate config folder hides the agent's own settings.** To keep a live run from touching the
 real `config.toml`, `XDG_CONFIG_HOME` was pointed at a scratch folder; the agent CLI we start reads
 the same variable, lost its own provider settings, and failed with "unsupported provider". Back up
@@ -543,6 +549,12 @@ the Dock gets the system's short `PATH`, not the shell's, so `claude` in `~/.loc
 found; "Built by" then fell back to "Claude Code on github.com-work", an `~/.ssh/config` alias
 for a second GitHub key, read as a computer to build on. Look programs up and start them with
 `which::search_path` (`Process` and `Launch` do), and leave git servers out of SSH hosts.
+
+**A folder name that stopped meaning one product.** Any file under a folder named `claude.app`
+was taken for the Claude desktop app. Claude Code 2.1.349's macOS installer began keeping each
+version in its own `claude.app` (`versions/bundles/<version>@<hash>/claude.app`) and linking
+`~/.local/bin/claude` there, so every Claude Code install was refused as the desktop app (#3046).
+A check by name needs the surrounding folders too, and a test with the other product's real path.
 
 **Found on Windows, but "isn't on your PATH" when run.** npm installs Gemini CLI, Codex and often
 Claude Code as `gemini.cmd`-style shims; `which` finds them through `PATHEXT`, but Rust starts
@@ -842,6 +854,12 @@ an installed app. When a reader takes literal values, anything that may add or r
 (spreads, computed keys, later writes) makes the result unknown, never the default; and check new
 readers on real, minified inputs, not only on the shapes the tests were written for.
 
+**A link that a screen reader heard as plain text.** The shared link widget was a clickable
+`Label`, so its role was text (#2813); egui's own `Link` fixed that only where labels can't be
+selected, because egui's text selection sets a selectable link's role back to text. Turn label
+selection off around a link, and check roles in the accessibility tree on a screen where text is
+selectable, not only on one where it isn't.
+
 **A naming scheme that clients can't accept.** Dotted tool ids (`web.page.capture`) were decided
 before checking that MCP clients and model APIs allow only `[A-Za-z0-9_-]` in tool names. Check
 external constraints (protocols, APIs, file systems) before fixing a public contract.
@@ -883,6 +901,12 @@ can hold shutdown behind a tool for hours. Try it once; if busy, durably defer o
 and recover them at startup against the latest committed AI table, rather than racing a live writer.
 After a successful full exit save, discard an older deferred snapshot so startup cannot replay it
 over the newer app settings.
+Across processes no session guard helps: the app, the CLI and runs each saved their whole copy of
+config.toml, so two saves at once lost one, and an older build could replace a newer version
+(#2812). Every save now holds `config.toml.lock` from reading to replacing, reads the file again
+inside it and writes only what its copy changed since it was read or saved (`Settings::saved`), so
+the app's worker can let the session go before waiting on it. A file other programs write is
+merged under an OS lock, never replaced from a copy read earlier.
 
 **Preflight checked a different transport.** An explicit OpenCode selection bypassed ACP, but
 builder preflight still checked ACP's helper and the native adapter never supplied the MCP server.
@@ -938,7 +962,10 @@ or a target triple). Read the tables the host selects as well as `[dependencies]
 ones for another target out so their libraries aren't taken for installed. `target_env` can be
 the empty string (macOS, for one), and `target_abi` names the ABI (`""` on most targets, `eabihf`
 or `eabi` on embedded ones, `macabi` for Mac Catalyst); read both as known keys so an ABI-gated
-library counts.
+library counts. A literal target triple is the one Cargo builds for, not one rebuilt from the
+host's parts: on `x86_64-unknown-linux-gnu`, `gnueabi` is another target. Keep Cargo's `TARGET`
+from a build script and compare it exactly; a near miss would count another target's library as
+installed.
 
 **A Cargo binary layout the program picker didn't read.** The picker knew `[[bin]]` and
 `src/main.rs` but not Cargo's `src/bin/*.rs` or `src/bin/*/main.rs` discovery. With a shared
@@ -962,6 +989,13 @@ a note, a log line), and test the success path end to end, not just the picking.
 The fix then made the check create `checks/round-N/routes/` first, which made `round-N` exist, and
 `web_site_capture` (which refuses an existing folder) stopped the run. Create a tool's output parent
 right before that tool runs, never a folder that another tool must create itself.
+
+**A column as wide as its longest translation.** A Settings row's title sat in a left-to-right
+layout, where an egui label doesn't wrap, so a long title widened its 280-point column and the
+controls beside it moved with the language: 128 points further right in Georgian (#2857). The
+drop-downs also grew with their selected text. A label in a column of fixed width gets `.wrap()`
+(or `.truncate()`), a drop-down goes through `widgets::combo`, and a layout test compares rects
+across every catalog, not only English and one other.
 
 **A size measured after drawing, used a frame late.** The prompt box's height was measured each
 frame and used to size the feed on the next, so every time it grew or shrank one frame showed it
@@ -1028,6 +1062,18 @@ sizes, and titles sat above the control's middle. Every control takes its height
 (which also clears a parent's text style), one-line fields through `widgets::field`, rows through
 `control_row`/`control_line`, and a link beside small text through `link_sized`. Measure the
 rendered pixels of a whole screen in both modes, not one control.
+It happened again on the project page (#2943): a build limit's name and egui's own drop-down sat
+in a wrapping row, which doesn't move a drop-down to the next line, and an action row took its
+whole label in some translations, so the side panel's cards ran past it. egui trims a right
+`Panel` that grew past its size from its left edge, so the feed was drawn over the panel's left
+edge rather than the panel being cut on the right. `tests/side_panel.rs` checks the panel in
+every language.
+
+**Reading a collapsing header's state from outside it.** egui makes a `CollapsingHeader`'s id
+inside a `ui.vertical` of its own, so `ui.make_persistent_id(salt)` beside it names a different
+id, and `CollapsingState::load` with it never finds the header open (#3104: the header's words
+stayed "Show {n} more" once it was open). To change the words with the state, keep the state
+yourself and pass it with `.open(Some(open))`, flipping it when `header_response.clicked()`.
 
 **Long content above a fixed prompt box.** Answers to questions were cards between the feed and
 the prompt box, sized to their text; the feed got what was left, so a long answer squeezed it and
@@ -1054,6 +1100,12 @@ the reference pictures and checked screenshot files on every repaint, and read t
 files on every frame a build event arrived; on a slow or network drive the window would freeze.
 Drawing reads only memory: anything from disk is read on a worker when something changes, and
 the screen shows the last result.
+
+**A saved status shown as the live one.** The Project screen reads the project from disk when a
+run starts and again when it ends. A follow-up to a Ready project kept that Ready in memory for
+the whole run, so the chip said Ready, all four stages said Done and the last run's plan said
+"Stopped here" while the builder worked (#3096). What a screen shows about a run that is going
+follows the run's own events; a saved status speaks only for a run that has ended.
 
 **A non-blocking read that falls back to defaults.** The app read the person's settings with
 `try_session().unwrap_or_default()` at startup, so a busy engine meant Clean room and no AI, and
