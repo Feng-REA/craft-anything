@@ -1243,6 +1243,7 @@ impl CraftApp {
             self.state.lists.remove(&RailKind::Saved);
             self.rail_jobs.remove(&RailKind::Saved);
             self.state.saved_offset = 0;
+            self.state.saved_turned = Some(false);
         }
         self.view_project_root = project_root;
         self.view_dirty = false;
@@ -3813,12 +3814,13 @@ mod backend_snapshot_tests {
                 answer_saved(&mut app, job, 500);
             }
             assert!(!app.state.lists.contains_key(&RailKind::Saved), "{name}: its list is still to be read");
-            assert_eq!(app.state.saved_offset, 0, "{name}: from the newest record");
+            assert_eq!((app.state.saved_offset, app.state.saved_turned.take()), (0, Some(false)), "{name}: from the newest record, at its top");
             app.load_saved(500);
             asked = app.rail_jobs.get(&RailKind::Saved).copied();
             app.mark_dirty();
             app.refresh_view();
             assert!(app.state.lists.contains_key(&RailKind::Saved), "{name}: the list stays while its project does");
+            assert_eq!(app.state.saved_turned, None, "{name}: where it was scrolled to");
         }
     }
 
