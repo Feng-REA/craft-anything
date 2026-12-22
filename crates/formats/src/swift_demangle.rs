@@ -1624,77 +1624,28 @@ impl<'a> D<'a> {
                 })
             }
             b'G' => {
-                let mut args = Vec::new();
-                let mut leading_markers = 0usize;
-                loop {
-                    if self.pop_if(|n| matches!(n, N::EmptyList)).is_some() {
-                        break;
-                    }
-                    if self.pop_if(|n| matches!(n, N::FirstMarker)).is_some() {
-                        if args.is_empty() {
-                            leading_markers += 1;
-                            continue;
-                        }
-                        return Err("expected a type".into());
-                    }
-                    if args.len() > 64 {
+                // Conformances may follow the arguments. The type's text leaves them out.
+                while self.pop_if(|n| matches!(n, N::Conformance { .. })).is_some() {}
+                // `_` separates the arguments of a type from those of the type it is nested in.
+                let mut lists = Vec::new();
+                let mut list = Vec::new();
+                let mut count = 0usize;
+                while self.pop_if(|n| matches!(n, N::EmptyList)).is_none() {
+                    if count > 64 || lists.len() > 64 {
                         return Err("too many generic arguments".into());
                     }
-                    args.push(self.pop_type()?);
-                }
-                fn ctx_has_extension(n: &N) -> bool {
-                    match n {
-                        N::Extension { .. } => true,
-                        N::Nominal { ctx, .. } | N::Bound { base: ctx, .. } => ctx_has_extension(ctx),
-                        _ => false,
+                    if self.pop_if(|n| matches!(n, N::FirstMarker)).is_some() {
+                        lists.push(std::mem::take(&mut list));
+                    } else {
+                        list.insert(0, self.witness_type()?);
+                        count += 1;
                     }
                 }
-                let mut deep_bind = leading_markers > 0;
-                if deep_bind
-                    && let Some(N::Nominal { ctx, .. }) = self.stack.last()
-                    && ctx_has_extension(ctx)
-                {
-                    deep_bind = false;
-                }
-                if !deep_bind && leading_markers > 0 {
-                    return Err("expected a type".into());
-                }
-                args.reverse();
-                if deep_bind {
-                    let depth = leading_markers;
-                    match self.stack.pop() {
-                        Some(nom @ N::Nominal { .. }) => {
-                            // Bind the generic arguments `depth` levels into the nominal's context
-                            // chain (e.g. `_Backtracing.ElfImage<A, B>.Notes.NoteIterator`).
-                            fn bind_at(n: N, depth: usize, args: Vec<N>) -> N {
-                                if depth == 0 {
-                                    return N::Bound { base: Box::new(n), args };
-                                }
-                                match n {
-                                    N::Nominal { kind, ctx, name } => N::Nominal { kind, ctx: Box::new(bind_at(*ctx, depth - 1, args)), name },
-                                    other => other,
-                                }
-                            }
-                            let n = bind_at(nom, depth, args);
-                            self.add_sub(&n)?;
-                            self.push(n)
-                        }
-                        other => {
-                            if let Some(n) = other {
-                                self.stack.push(n);
-                            }
-                            let base = self.pop_type()?;
-                            let n = N::Bound { base: Box::new(base), args };
-                            self.add_sub(&n)?;
-                            self.push(n)
-                        }
-                    }
-                } else {
-                    let base = self.pop_type()?;
-                    let n = N::Bound { base: Box::new(base), args };
-                    self.add_sub(&n)?;
-                    self.push(n)
-                }
+                lists.push(list);
+                let mut n = self.pop_type()?;
+                bind_nested(&mut n, lists.into_iter())?;
+                self.add_sub(&n)?;
+                self.push(n)
             }
             b'H' => {
                 let k = self.next()?;
@@ -2705,6 +2656,25 @@ fn type_arg_allowed(n: &N) -> bool {
         N::Generic { sig: _, ty } => type_arg_allowed(ty),
         _ => true,
     }
+}
+
+/// Gives a type, and the types it is nested in, their lists of arguments, the innermost first.
+fn bind_nested(mut n: &mut N, mut lists: std::vec::IntoIter<Vec<N>>) -> R<()> {
+    let Some(args) = lists.next() else { return Ok(()) };
+    // An extension has no list of its own: the type it extends has one.
+    while let N::Extension { ty, .. } = n {
+        n = ty;
+    }
+    let N::Nominal { kind, ctx, .. } = n else { return Err("more generic argument lists than nested types".into()) };
+    if *kind == 'P' && !args.is_empty() {
+        return Err("generic arguments of a protocol".into());
+    }
+    bind_nested(ctx, lists)?;
+    if !args.is_empty() {
+        let base = Box::new(std::mem::replace(n, N::EmptyList));
+        *n = N::Bound { base, args };
+    }
+    Ok(())
 }
 
 /// Approximate node count of a tree (bounded).
