@@ -149,8 +149,14 @@ pub fn resolve(name: &str) -> Option<&'static Stack> {
 
 /// The first stack whose phrases appear in `words` (a request through [`words`]).
 pub fn asked_for(words: &str) -> Option<&'static Stack> {
+    asked_for_among(words, |_| true)
+}
+
+/// [`asked_for`], among the stacks `of` picks: a request can name another library too.
+pub fn asked_for_among(words: &str, of: impl Fn(&Stack) -> bool) -> Option<&'static Stack> {
     // A port names its source too ("from csharp to java"): its destination's phrase goes first.
-    let find = |ports: bool| catalogue().iter().find(|s| s.asked_by.iter().any(|p| (!ports || p.contains(" to ")) && words.contains(p.as_str())));
+    let find =
+        |ports: bool| catalogue().iter().filter(|s| of(s)).find(|s| s.asked_by.iter().any(|p| (!ports || p.contains(" to ")) && words.contains(p.as_str())));
     find(true).or_else(|| find(false))
 }
 

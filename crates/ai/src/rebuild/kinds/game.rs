@@ -151,7 +151,7 @@ impl TargetKind for GameKind {
                 [&n, &short].iter().any(|w| ASKED_WITH.iter().any(|p| cx.words.contains(&format!(" {p} {w} "))))
             })
             .map(|b| {
-                let library = stacks::asked_for(&cx.words).filter(|s| b == game::Builder::Rust && stacks::is_rust(s));
+                let library = (b == game::Builder::Rust).then(|| stacks::asked_for_among(&cx.words, stacks::is_rust)).flatten();
                 library.map_or(b.stack(), |s| s.name.as_str())
             })
     }

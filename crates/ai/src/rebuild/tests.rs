@@ -61,6 +61,7 @@ fn stack_choice() {
     assert_eq!(choose("A pirate game in rustic colours", &TargetRef::None).1, "Unity", "a word that only starts like an engine doesn't count");
     assert_eq!(choose("A racing game, made in Rust.", &TargetRef::None).1, "Rust + macroquad");
     assert_eq!(choose("A racing game in Rust with Bevy", &TargetRef::None), ("game", "Bevy"), "the library says more than its language");
+    assert_eq!(choose("Rewrite my game made with Phaser in Rust with Bevy", &TargetRef::None), ("game", "Bevy"), "the one it moves away from doesn't");
     assert_eq!(choose("A racing game in Rust, with React for the menus", &TargetRef::None).1, "Rust + macroquad", "not another language's library");
     assert_eq!(choose("a landing page for my bakery", &TargetRef::None).0, "website");
     // The request names how to build: that wins over every kind's default.
