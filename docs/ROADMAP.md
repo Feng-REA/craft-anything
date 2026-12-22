@@ -2940,9 +2940,8 @@ Gaps found while using the app for real projects.
 - [ ] Show the reference docs and the next step a run started from in the activity log (#2185)
 - [ ] The preamble also says what the last run changed: files touched, whether the build and
       the check passed, or "no source changes" (#2185)
-- [ ] A lean local builder (`LOCAL_BUILDER_CORE`) isn't offered `core_handoff_write`, but every
-      run's first prompt tells it to call it: offer it the tool or leave the line out for a lean
-      builder, which the run can't tell before the first turn today (#2185)
+- [x] A lean local builder (`LOCAL_BUILDER_CORE`) is offered the tools a run's first prompt names:
+      `core_handoff_write`, `core_investigation_show` and `core_plan_update` (#2185)
 - [ ] When a run ends without a handoff that has a next step, the app writes one naming the
       first plan step not done, so the next run's handoff is never missing (#2185; today the
       preamble falls back to that step without writing it)

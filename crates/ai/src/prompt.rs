@@ -16,7 +16,7 @@ How to work:
 - Never repeat an identical call that already failed or already answered.
 - If a tool you need isn't in your list, call list_toolsets, then enable_toolset.";
 
-/// The memory loop, for a model that has the Core tools it names (a lean local builder doesn't).
+/// The memory loop, for a model that has the Core tools it names (a lean local builder has only some).
 const MEMORY: &str = "\
 Working memory (the investigation files):
 1. The current brief, plan, hypotheses, findings and handoff are below. Read them before acting; if a handoff exists, resume from it instead of starting over.
@@ -32,8 +32,8 @@ const EXPERIENCED: &str = "\
 The user is experienced. Be terse and precise: addresses, symbol names, evidence ids, no hand-holding.";
 
 /// Build the system prompt. `investigation` is the JSON of `core_investigation_show` at conversation
-/// start (part of the stable, cached prefix). `memory` is false when the model isn't offered the
-/// memory tools: told to call `core_brief_write` first, a small model asks for it and does nothing
+/// start (part of the stable, cached prefix). `memory` is false when the model isn't offered all
+/// the memory tools: told to call `core_brief_write` first, a small model asks for it and does nothing
 /// else (#417).
 pub fn system_prompt(beginner: bool, clean_room: bool, investigation: &str, memory: bool) -> String {
     let mode = if clean_room {
@@ -75,10 +75,10 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_without_memory_tools_names_none_of_them() {
+    fn a_prompt_without_the_memory_loop_names_none_of_its_tools() {
         let lean = system_prompt(false, true, "{}", false);
         for tool in ["core_brief_write", "core_plan_update", "core_handoff_write", "core_finding_record"] {
-            assert!(!lean.contains(tool), "{tool} isn't offered, so it isn't asked for");
+            assert!(!lean.contains(tool), "{tool}: the memory loop isn't asked for");
         }
         assert!(lean.contains("Cite evidence ids") && lean.contains("Clean room"), "the method stays");
         let cli = cli_preamble(false);

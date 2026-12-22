@@ -395,8 +395,9 @@ fn logged_error(e: &ToolError) -> String {
 /// target (evidence, unknowns, hypotheses, reports…) that make a building model explore instead
 /// of writing; their descriptions alone take about 5,000 tokens, more than Ollama's default
 /// context holds (#417). Kept are the Build tools, every other enabled toolset, and the Core tools
-/// the builder's brief names: asking the person, the check, the generated assets and the unknowns.
-const LOCAL_BUILDER_CORE: &[&str] = &[
+/// the builder's brief names: asking the person, the check, the generated assets and the unknowns;
+/// and those a run's first prompt names (#2185): the investigation, its plan and the handoff.
+pub(crate) const LOCAL_BUILDER_CORE: &[&str] = &[
     "core_person_ask",
     "rebuild_check",
     "rebuild_words",
@@ -407,6 +408,9 @@ const LOCAL_BUILDER_CORE: &[&str] = &[
     "core_unknowns_show",
     "core_unknown_add",
     "core_unknown_edit",
+    "core_investigation_show",
+    "core_plan_update",
+    "core_handoff_write",
 ];
 
 /// The smallest conversation budget Auto offers every tool at: a 64k window less the quarter kept
@@ -1394,7 +1398,10 @@ pub(crate) mod tests {
         let lean = lean_for_local(all.clone(), &host);
         let names: Vec<&str> = lean.iter().map(|t| t.name.as_str()).collect();
         let size = |v: &[ToolDef]| v.iter().map(|t| t.description.len() + t.schema.to_string().len()).sum::<usize>();
-        for needed in ["build_file_write", "build_file_edit", "build_file_read", "build_files_list", "build_command_run", "core_person_ask", "rebuild_check"] {
+        for needed in ["build_file_write", "build_file_edit", "build_file_read", "build_files_list", "build_command_run", "core_person_ask", "rebuild_check"]
+            .into_iter()
+            .chain(["core_investigation_show", "core_plan_update", "core_handoff_write"])
+        {
             assert!(names.contains(&needed), "{needed} in {names:?}");
         }
         assert!(!names.contains(&"core_journal_read") && !names.contains(&"core_session_show"), "{names:?}");
