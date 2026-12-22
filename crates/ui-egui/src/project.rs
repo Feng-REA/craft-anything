@@ -12,6 +12,7 @@ use craft_anything_ai::AgentEvent;
 use craft_anything_ai::rebuild::activity::{Action, ActivityNow};
 use craft_anything_ai::rebuild::feed::{self, apply};
 use craft_anything_ai::rebuild::{self, AppKind, KindRegistry, KindWords, Note, RebuildRun, RunEvent, RunOptions, Started, Step, Stopped, TargetKind};
+use craft_anything_engine::feed::{Edit, EditDelivery};
 use craft_anything_engine::inbox::{Answer, Inbox, Request, RequestKind};
 use craft_anything_engine::outputs::CargoEnv;
 use craft_anything_engine::tools::project_tools::{BUILD_BUDGET_TOOL, COMMAND_LIMIT_TOOL, USAGE_RESET_TOOL};
@@ -332,13 +333,11 @@ impl CraftApp {
             // isn't saved in the feed) is no longer the card on screen.
             self.start_refused.remove(&ws.root);
             // What was typed here stays with this project; the next one's comes back.
-            let typed = (std::mem::take(&mut self.state.project_input), std::mem::take(&mut self.state.project_attachments));
-            if let Some(old) = &self.workspace
-                && (!typed.0.trim().is_empty() || !typed.1.is_empty())
-            {
-                self.state.unsent.insert(old.root.clone(), typed);
+            self.settle_correction();
+            if let Some(old) = self.workspace.as_ref().map(|w| w.root.clone()) {
+                self.set_box_aside(&old);
             }
-            (self.state.project_input, self.state.project_attachments) = self.state.unsent.remove(&ws.root).unwrap_or_default();
+            self.bring_box_back(&ws.root);
             self.preview = None;
             self.read_conversation(&ws);
             self.load_asked(&ws);
@@ -729,6 +728,8 @@ impl CraftApp {
             let (message, shown) = (join(|n| &n.text), join(|n| &n.shown));
             let pictures: Vec<PathBuf> = left.iter().flat_map(|n| n.pictures.clone()).collect();
             let carried_notes = left.iter().map(rebuild::notes::Carried::from).collect();
+            // What a corrected note first said stays in the conversation (#2944).
+            let shown_edit = joined_edit(&left);
             if open.as_ref() == Some(&root) {
                 if let Some(ws) = self.workspace.as_mut() {
                     let _ = ws.reload();
@@ -740,14 +741,17 @@ impl CraftApp {
                             read.retained_items = read.retained_items.min(self.state.feed.len());
                         }
                     }
-                    self.state.feed.push(FeedItem::User(UserItem::new(shown.clone(), pictures.clone())));
-                    self.resume_with_notes(Some(message), Some(shown), pictures, carried_notes);
+                    self.state.feed.push(FeedItem::User(match shown_edit.clone() {
+                        Some(edit) => UserItem::edited(shown.clone(), pictures.clone(), edit),
+                        None => UserItem::new(shown.clone(), pictures.clone()),
+                    }));
+                    self.resume_with_notes(Some(message), Some(shown), pictures, carried_notes, shown_edit);
                 }
             } else if !left.is_empty() {
                 // Another project's notes start its next run in the background.
                 let Ok(ws) = Workspace::open(&root) else { continue };
                 let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { continue };
-                let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), Some(message), Some(shown), pictures) };
+                let opts = RunOptions { carried_notes, shown_edit, ..self.run_options(Some(backend), Some(message), Some(shown), pictures) };
                 if let Err(e) = self.launch(ws, opts) {
                     self.toast(e.message, true);
                 }
@@ -788,38 +792,30 @@ impl CraftApp {
     /// Read picture sizes off the UI thread, then apply the result on it.
     fn check_pictures(&mut self, files: Vec<PathBuf>, target: PictureTarget) {
         match &target {
-            PictureTarget::Attach(Some(root)) => *self.pending_attach_checks.entry(root.clone()).or_default() += 1,
-            PictureTarget::Attach(None) => {}
+            PictureTarget::Attach(Some(root), _) => *self.pending_attach_checks.entry(root.clone()).or_default() += 1,
+            PictureTarget::Attach(None, _) => {}
             PictureTarget::Make => self.pending_make_checks += 1,
             PictureTarget::Project(_) => {}
         }
         // Only a message takes videos; pictures of the original are pictures only.
-        let videos = matches!(target, PictureTarget::Attach(_));
+        let videos = matches!(target, PictureTarget::Attach(..));
         self.jobs.spawn(tr("Add pictures"), false, move |_| {
             let refused = oversized_name(&files, videos);
             Ok(Done::PicturesChecked { files, refused, target })
         });
     }
 
-    /// Add pictures and videos that already passed the worker check to the project prompt box.
-    fn attach_checked(&mut self, files: Vec<PathBuf>) {
-        let list = &mut self.state.project_attachments;
+    /// Add pictures and videos that already passed the worker check to the message they were
+    /// picked for, wherever it is now: also with a project the person switched away from, so its
+    /// saved Send can use them when they come back. False when that was a correction that's over.
+    fn attach_checked(&mut self, root: &Path, correction: Option<u64>, files: Vec<PathBuf>) -> bool {
+        let Some((_, list)) = self.message_slot(root, correction) else { return false };
         for f in files {
             if craft_anything_engine::workspace::is_attachment(&f) && !list.contains(&f) {
                 list.push(f);
             }
         }
-    }
-
-    /// Keep checked pictures with a project the person switched away from, so their saved Send
-    /// can use them when they come back.
-    fn keep_attachments(&mut self, root: &Path, files: Vec<PathBuf>) {
-        let saved = self.state.unsent.entry(root.to_path_buf()).or_default();
-        for f in files {
-            if !saved.1.contains(&f) {
-                saved.1.push(f);
-            }
-        }
+        true
     }
 
     /// Add pictures that already passed the worker check to Make's draft.
@@ -850,14 +846,10 @@ impl CraftApp {
             return;
         }
         match &target {
-            PictureTarget::Attach(root) => {
-                let showing = root.as_ref().is_none_or(|r| self.workspace.as_ref().is_some_and(|w| &w.root == r));
-                if showing {
-                    self.attach_checked(files);
-                } else if let Some(root) = root {
-                    self.keep_attachments(root, files);
-                }
+            PictureTarget::Attach(Some(root), correction) => {
+                self.attach_checked(root, *correction, files);
             }
+            PictureTarget::Attach(None, _) => {}
             PictureTarget::Make => {
                 if let Some(draft) = self.start_after_pictures.as_mut() {
                     for f in &files {
@@ -884,7 +876,7 @@ impl CraftApp {
     /// One worker check finished: clear its wait, then send or start if that was the last check for
     /// the destination the person is waiting on.
     fn picture_check_finished(&mut self, target: &PictureTarget, refused: bool) {
-        if let PictureTarget::Attach(Some(root)) = target {
+        if let PictureTarget::Attach(Some(root), _) = target {
             if let Some(left) = self.pending_attach_checks.get_mut(root) {
                 *left = left.saturating_sub(1);
                 if *left == 0 {
@@ -2234,8 +2226,8 @@ fn user_message(ui: &mut Ui, user: &UserItem, t: &Tokens) {
     chat::user_bubble(ui, user.text(), false);
     let Some(edit) = user.edit() else { return };
     let said = match edit.delivery {
-        craft_anything_engine::feed::EditDelivery::Replaced => tr("Edited before the builder read it"),
-        craft_anything_engine::feed::EditDelivery::FollowUp => tr("Corrected after the builder read it: it's told what changed"),
+        EditDelivery::Replaced => tr("Edited before the builder read it"),
+        EditDelivery::FollowUp => tr("Corrected after the builder read it: it's told what changed"),
     };
     ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
         ui.label(RichText::new(said).color(t.text_dim).size(theme::SMALL));
@@ -2248,13 +2240,17 @@ fn user_message(ui: &mut Ui, user: &UserItem, t: &Tokens) {
     });
 }
 
-/// What the Edit button under a message is called (it has an icon, not words).
-const EDIT_MESSAGE: &str = "Edit: fix a typo or a word in what you sent. The builder gets the corrected version.";
+/// What the Edit button under a message is called (it has an icon, not words). Looked up here so
+/// the check of shown strings (`cargo xtask i18n-coverage`) sees it; the button looks it up again,
+/// which leaves a translated name as it is.
+fn edit_tip() -> String {
+    tr("Edit: fix a typo or a word in what you sent. The builder gets the corrected version.")
+}
 
 /// The Edit button under one of the person's messages, right-aligned like the message: a real
 /// button, so the keyboard reaches it and shows where it is. True when pressed.
 fn edit_link(ui: &mut Ui) -> bool {
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| icons::button(ui, "pencil", theme::ControlSize::Small, false, EDIT_MESSAGE).clicked())
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| icons::button(ui, "pencil", theme::ControlSize::Small, false, &edit_tip()).clicked())
         .inner
 }
 
@@ -2558,7 +2554,7 @@ fn check_card(app: &mut CraftApp, ui: &mut Ui, ctx: &egui::Context, ws: &Workspa
 fn waiting_notes(app: &mut CraftApp, ui: &mut Ui, waiting: &[Note], t: &Tokens) {
     let mut take_back = None;
     let mut edit = None;
-    let correcting = app.correcting.as_ref().and_then(|c| c.id);
+    let correcting = app.correcting.is_some();
     for (i, note) in waiting.iter().enumerate() {
         ui.push_id(("waiting-note", note.id), |ui| {
             let user = match &note.edit {
@@ -2570,8 +2566,9 @@ fn waiting_notes(app: &mut CraftApp, ui: &mut Ui, waiting: &[Note], t: &Tokens) 
                 if icons::button(ui, "x", theme::ControlSize::Small, false, "Take back: puts it in the box again").clicked() {
                     take_back = Some(note.id);
                 }
-                // Corrected where it waits, so it keeps its place; once read, a follow-up.
-                if correcting != Some(note.id) && icons::button(ui, "pencil", theme::ControlSize::Small, false, EDIT_MESSAGE).clicked() {
+                // Corrected where it waits, so it keeps its place; once read, a follow-up. One at a
+                // time, as for the messages in the feed.
+                if !correcting && icons::button(ui, "pencil", theme::ControlSize::Small, false, &edit_tip()).clicked() {
                     edit = Some(note);
                 }
                 // Said once, under the last note.
@@ -2659,10 +2656,7 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
         app.pausing.remove(root);
     }
     let pausing = running && open_root.as_ref().is_some_and(|r| app.pausing.contains(r));
-    // A correction belongs to the project it was started on.
-    if app.correcting.as_ref().is_some_and(|c| Some(&c.root) != open_root.as_ref()) {
-        app.correcting = None;
-    }
+    app.settle_correction();
     let correcting = app.correcting.is_some();
     if correcting {
         ui.horizontal_wrapped(|ui| {
@@ -2721,7 +2715,8 @@ fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waitin
                 stopping: pausing,
                 send: true,
                 recall: last_waiting.is_some() && !correcting,
-                history: Some(&history),
+                // Up would put a past prompt over the words being corrected.
+                history: if correcting { None } else { Some(&history) },
                 font_size: theme::BODY,
             },
         );
@@ -2878,14 +2873,17 @@ pub struct PendingPaste {
     pub job: u64,
     pub root: PathBuf,
     pub send: bool,
+    /// The correction it was pasted into ([`Correcting::token`]), or the project's next message.
+    pub correction: Option<u64>,
     /// The pasted picture was actually attached (false when it was refused, e.g. over 20 MB).
     pub attached: bool,
 }
 
 /// Where pictures that passed the worker check go.
 pub enum PictureTarget {
-    /// `Some(root)`: only attach while that project is still open.
-    Attach(Option<PathBuf>),
+    /// The project (`None`: none is open) and the correction ([`Correcting::token`]) whose message
+    /// they're for; no correction is the project's next message.
+    Attach(Option<PathBuf>, Option<u64>),
     Make,
     Project(PathBuf),
 }
@@ -2912,10 +2910,16 @@ pub struct Draft {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Correcting {
     pub root: PathBuf,
+    /// Which correction this is, so pictures being read for one never land in another or in the
+    /// person's next message.
+    pub token: u64,
     /// The waiting note it is, while the builder hasn't read it; `None` for a message in the feed.
     pub id: Option<u64>,
     /// What the message said, as it was shown.
     pub original: String,
+    /// What the box held when the correction started: sent like that, there's nothing to correct.
+    pub text: String,
+    pub attachments: Vec<PathBuf>,
     /// What was in the prompt box before, put back once the correction is sent or cancelled.
     pub kept_input: String,
     pub kept_attachments: Vec<PathBuf>,
@@ -2923,73 +2927,174 @@ pub struct Correcting {
     pub focus: bool,
 }
 
-/// A message's words without the "(1 picture attached)" line its shown text ends with.
-fn typed_words(shown: &str, pictures: &[PathBuf]) -> String {
-    let line = prompt_box::attached_line(pictures);
-    let words = if line.is_empty() { shown } else { shown.strip_suffix(&line).map_or(shown, |w| w.strip_suffix('\n').unwrap_or(w)) };
-    words.to_string()
+/// What to keep of a prompt box when only text is kept (the app closes): with a correction under
+/// way, the words being corrected, if they were changed, and what was typed before.
+pub(crate) fn unsent_words(correcting: Option<&Correcting>, typed: &str) -> String {
+    let Some(c) = correcting else { return typed.to_string() };
+    let changed = Some(typed.trim()).filter(|t| !t.is_empty() && *t != c.text.trim());
+    changed.into_iter().chain(Some(c.kept_input.as_str()).filter(|k| !k.trim().is_empty())).collect::<Vec<_>>().join("\n")
+}
+
+/// How notes sent together were corrected: what they first said, or nothing if none was.
+fn joined_edit(notes: &[Note]) -> Option<Edit> {
+    let followed = |n: &Note| n.edit.as_ref().is_some_and(|e| e.delivery == EditDelivery::FollowUp);
+    notes.iter().any(|n| n.edit.is_some()).then(|| Edit {
+        original: notes.iter().map(|n| n.edit.as_ref().map_or(n.shown.as_str(), |e| &e.original)).collect::<Vec<_>>().join("\n\n"),
+        delivery: if notes.iter().any(followed) { EditDelivery::FollowUp } else { EditDelivery::Replaced },
+    })
 }
 
 impl CraftApp {
     /// Correct a message already sent (#2944): a note still waiting for the builder (`id`), or the
-    /// person's last message in the feed. Its words go in the prompt box to be fixed; what was
-    /// typed there is kept aside and comes back afterwards. Sending corrects it: a note the
-    /// builder hasn't read is replaced, otherwise a short follow-up says what changed
-    /// (`RebuildRun::correct`, the call `rebuild_note_edit` makes).
+    /// person's last message in the feed. Its words and pictures go in the prompt box to be fixed;
+    /// what was typed there is kept aside and comes back afterwards. Sending corrects it: a note
+    /// the builder hasn't read is replaced, otherwise a short follow-up says what changed
+    /// (`RebuildRun::correct`, the call `rebuild_note_edit` makes). One at a time: words already
+    /// being corrected aren't dropped for another message's.
     pub fn edit_message(&mut self, id: Option<u64>, original: String, pictures: Vec<PathBuf>) {
-        let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else { return };
-        self.cancel_edit();
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.settle_correction();
+        let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()).filter(|_| self.correcting.is_none()) else { return };
+        // A note from an earlier run has no draft here: its pictures' copies are in the project.
         let (text, attachments) = match id.and_then(|id| self.drafts.get(&id)) {
             Some(d) => (d.text.clone(), d.attachments.clone()),
-            None => (typed_words(&original, &pictures), Vec::new()),
+            None => (prompt_box::as_typed(&original).to_string(), pictures),
         };
-        let kept_input = std::mem::replace(&mut self.state.project_input, text);
-        let kept_attachments = std::mem::replace(&mut self.state.project_attachments, attachments);
+        self.stop_waiting_send(&root);
+        let kept_input = std::mem::replace(&mut self.state.project_input, text.clone());
+        let kept_attachments = std::mem::replace(&mut self.state.project_attachments, attachments.clone());
         self.state.just_ask = false;
-        self.correcting = Some(Correcting { root, id, original, kept_input, kept_attachments, focus: true });
+        let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.correcting = Some(Correcting { root, token, id, original, text, attachments, kept_input, kept_attachments, focus: true });
     }
 
     /// Stop correcting: the box gets back what was typed before.
     pub fn cancel_edit(&mut self) {
         let Some(c) = self.correcting.take() else { return };
+        self.stop_waiting_send(&c.root);
         self.state.project_input = c.kept_input;
         self.state.project_attachments = c.kept_attachments;
     }
 
-    /// Send a correction (from [`Self::deliver`]): to the running build, or as a follow-up that
-    /// starts the next run when none is running.
-    fn deliver_correction(&mut self, ws: &Workspace, c: Correcting, draft: Draft, message: String, shown: String, files: Vec<PathBuf>) {
-        use craft_anything_engine::feed::{Edit, EditDelivery};
-        // The box gets back what was typed before the correction started.
-        self.state.project_input = c.kept_input;
-        self.state.project_attachments = c.kept_attachments;
-        // Sent as it was: nothing to correct.
-        if shown == c.original {
-            if let Some(id) = c.id {
-                self.drafts.insert(id, draft);
-            }
-            return;
+    /// The box is about to hold another message: a Send waiting for pictures isn't for that one.
+    fn stop_waiting_send(&mut self, root: &Path) {
+        self.send_after_checks.remove(root);
+        if let Some(p) = self.pending_paste.as_mut().filter(|p| p.root == root) {
+            p.send = false;
         }
-        match self.open_run() {
-            Some(run) if run.is_running() => match run.correct(c.id, Some(&c.original), message, shown, files) {
+    }
+
+    /// Put what's in the prompt box aside with its project, with the correction it's part of.
+    pub(crate) fn set_box_aside(&mut self, root: &Path) {
+        let typed = (std::mem::take(&mut self.state.project_input), std::mem::take(&mut self.state.project_attachments));
+        if !typed.0.trim().is_empty() || !typed.1.is_empty() {
+            self.state.unsent.insert(root.to_path_buf(), typed);
+        }
+        if let Some(c) = self.correcting.take_if(|c| c.root == root) {
+            self.set_aside.insert(root.to_path_buf(), c);
+        }
+    }
+
+    fn bring_box_back(&mut self, root: &Path) {
+        (self.state.project_input, self.state.project_attachments) = self.state.unsent.remove(root).unwrap_or_default();
+        self.correcting = self.set_aside.remove(root);
+    }
+
+    /// A correction belongs to the project it was started on: when another one is open, it waits
+    /// with its own project.
+    fn settle_correction(&mut self) {
+        let open = self.workspace.as_ref().map(|w| w.root.clone());
+        let Some(from) = self.correcting.as_ref().map(|c| c.root.clone()).filter(|root| Some(root) != open.as_ref()) else { return };
+        self.set_box_aside(&from);
+        if let Some(root) = open {
+            self.bring_box_back(&root);
+        }
+    }
+
+    /// Where a project's next message is being written (`correction`: `None`), or one correction:
+    /// the prompt box, what's kept aside during a correction, or what waits with a project that
+    /// isn't open. `None` once that correction was sent or cancelled.
+    fn message_slot(&mut self, root: &Path, correction: Option<u64>) -> Option<(&mut String, &mut Vec<PathBuf>)> {
+        self.settle_correction();
+        let current = match &mut self.correcting {
+            Some(c) if c.root == root => Some(c),
+            _ => self.set_aside.get_mut(root),
+        };
+        match (correction, current) {
+            (None, Some(c)) => return Some((&mut c.kept_input, &mut c.kept_attachments)),
+            (Some(token), c) if c.as_ref().is_none_or(|c| c.token != token) => return None,
+            _ => {}
+        }
+        if self.workspace.as_ref().is_some_and(|w| w.root == root) {
+            return Some((&mut self.state.project_input, &mut self.state.project_attachments));
+        }
+        let (text, files) = self.state.unsent.entry(root.to_path_buf()).or_default();
+        Some((text, files))
+    }
+
+    /// Words that weren't sent after all go back where the project's next message is written,
+    /// before anything typed since.
+    fn put_back(&mut self, root: &Path, text: String, files: Vec<PathBuf>) {
+        let Some((input, attachments)) = self.message_slot(root, None) else { return };
+        *input = if input.trim().is_empty() { text } else { format!("{text}\n{input}") };
+        // These were saved with the message, so put them back as they were. Size is checked again
+        // only when it's sent.
+        for f in files {
+            if !attachments.contains(&f) {
+                attachments.push(f);
+            }
+        }
+    }
+
+    /// A correction that couldn't be sent is being corrected again, with its words as they were
+    /// sent. When another correction has started meanwhile, they join the next message instead.
+    fn resume_correction(&mut self, mut c: Correcting, draft: Draft) {
+        self.settle_correction();
+        if self.correcting.is_some() || self.set_aside.contains_key(&c.root) {
+            return self.put_back(&c.root, draft.text, draft.attachments);
+        }
+        let root = c.root.clone();
+        let Some((input, attachments)) = self.message_slot(&root, None) else { return };
+        c.kept_input = std::mem::replace(input, draft.text);
+        c.kept_attachments = std::mem::replace(attachments, draft.attachments);
+        if self.workspace.as_ref().is_some_and(|w| w.root == root) {
+            self.correcting = Some(c);
+        } else {
+            self.set_aside.insert(root, c);
+        }
+    }
+
+    /// Send a correction (from [`Self::deliver`]): to the running build, or as a follow-up that
+    /// starts the next run when none is running. One that can't be sent goes back in the box.
+    fn deliver_correction(&mut self, ws: &Workspace, c: Correcting, draft: Draft, message: String, shown: String, files: Vec<PathBuf>) {
+        if let Some(run) = self.open_run().filter(|r| r.is_running()) {
+            match run.correct(c.id, Some(&c.original), message, shown, files) {
                 Ok(rebuild::Corrected::Replaced { id } | rebuild::Corrected::FollowUp { id }) => {
                     self.drafts.insert(id, draft);
                 }
                 Err(e) => {
-                    self.state.project_input = draft.text;
-                    self.state.project_attachments = draft.attachments;
+                    self.resume_correction(c, draft);
                     self.toast(e.message, true);
                 }
-            },
-            _ => {
-                let edit = Edit { original: c.original.clone(), delivery: EditDelivery::FollowUp };
-                self.state.feed.push(FeedItem::User(UserItem::edited(shown.clone(), files.clone(), edit.clone())));
-                let message = rebuild::notes::correction(&c.original, &message);
-                let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
-                let opts = RunOptions { shown_edit: Some(edit), ..self.run_options(Some(backend), Some(message), Some(shown), files) };
-                let ws = Workspace::open(&ws.root).unwrap_or_else(|_| ws.clone());
-                self.start_run_with(ws, opts);
             }
+            return;
+        }
+        let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else {
+            self.resume_correction(c, draft);
+            return self.need_builder(false);
+        };
+        let edit = Edit { original: c.original.clone(), delivery: EditDelivery::FollowUp };
+        let item = FeedItem::User(UserItem::edited(shown.clone(), files.clone(), edit.clone()));
+        self.state.feed.push(item.clone());
+        let message = rebuild::notes::correction(&c.original, &message);
+        let opts = RunOptions { shown_edit: Some(edit), ..self.run_options(Some(backend), Some(message), Some(shown), files) };
+        self.start_run_with(Workspace::open(&ws.root).unwrap_or_else(|_| ws.clone()), opts);
+        // Not started, so not sent: the error card stays, the message isn't shown as corrected.
+        if self.start_refused.contains(&ws.root) {
+            if let Some(i) = self.state.feed.iter().rposition(|f| f == &item) {
+                self.state.feed.remove(i);
+            }
+            self.resume_correction(c, draft);
         }
     }
 
@@ -2997,17 +3102,10 @@ impl CraftApp {
     /// runs on a worker.
     pub fn attach(&mut self, files: Vec<PathBuf>) {
         if !files.is_empty() {
+            self.settle_correction();
             let root = self.workspace.as_ref().map(|w| w.root.clone());
-            self.check_pictures(files, PictureTarget::Attach(root));
-        }
-    }
-
-    /// Put saved attachments back without checking their size again; sending checks it.
-    fn restore_attachments(&mut self, files: Vec<PathBuf>) {
-        for f in files {
-            if !self.state.project_attachments.contains(&f) {
-                self.state.project_attachments.push(f);
-            }
+            let correction = self.correcting.as_ref().map(|c| c.token);
+            self.check_pictures(files, PictureTarget::Attach(root, correction));
         }
     }
 
@@ -3034,9 +3132,9 @@ impl CraftApp {
             None
         };
         // Pastes still attached somewhere are kept when old ones are cleared out.
-        let mut keep: Vec<PathBuf> = self.state.project_attachments.iter().chain(&self.state.make.pictures).cloned().collect();
-        keep.extend(self.state.unsent.values().flat_map(|(_, files)| files.iter().cloned()));
-        keep.extend(self.drafts.values().flat_map(|d| d.attachments.iter().cloned()));
+        let keep = self.attached_somewhere();
+        self.settle_correction();
+        let correction = self.correcting.as_ref().map(|c| c.token);
         #[cfg(not(target_arch = "wasm32"))]
         {
             let root = project.clone();
@@ -3050,9 +3148,18 @@ impl CraftApp {
             });
             // A message sent before the picture is in waits for it (`send_message`).
             if let Some(root) = root {
-                self.pending_paste = Some(PendingPaste { job, root, send: false, attached: false });
+                self.pending_paste = Some(PendingPaste { job, root, send: false, correction, attached: false });
             }
         }
+    }
+
+    /// Every picture attached to something not sent yet, or to a note that can be taken back.
+    fn attached_somewhere(&self) -> Vec<PathBuf> {
+        let mut keep: Vec<PathBuf> = self.state.project_attachments.iter().chain(&self.state.make.pictures).cloned().collect();
+        keep.extend(self.state.unsent.values().flat_map(|(_, files)| files.iter().cloned()));
+        keep.extend(self.drafts.values().flat_map(|d| d.attachments.iter().cloned()));
+        keep.extend(self.correcting.iter().chain(self.set_aside.values()).flat_map(|c| c.kept_attachments.iter().cloned()));
+        keep
     }
 
     /// The paste into a project's prompt box that is still being read, if one is.
@@ -3082,8 +3189,8 @@ impl CraftApp {
                         false
                     }
                     None => {
-                        self.attach_checked(files);
-                        true
+                        let correction = self.pending_paste.as_ref().filter(|p| p.root == root).and_then(|p| p.correction);
+                        self.attach_checked(&root, correction, files)
                     }
                 };
                 if let Some(p) = self.pending_paste.as_mut() {
@@ -3100,6 +3207,7 @@ impl CraftApp {
 
     /// Send what's in the project's prompt box: a follow-up, or a note while it's working.
     pub fn send_message(&mut self) {
+        self.settle_correction();
         let Some(ws) = self.workspace.clone() else { return };
         let text = self.state.project_input.trim().to_string();
         if text.is_empty() {
@@ -3121,40 +3229,53 @@ impl CraftApp {
             }
             return;
         }
-        self.state.project_input.clear();
-        let attachments = std::mem::take(&mut self.state.project_attachments);
+        // Sent as it was: nothing to correct.
+        if self.correcting.as_ref().is_some_and(|c| c.text.trim() == text && c.attachments == self.state.project_attachments) {
+            return self.cancel_edit();
+        }
+        // The correction leaves with its words, so what's done in the box while its pictures are
+        // copied can't change what it corrects; the box gets back what was typed before it.
+        let mut correction = self.correcting.take();
+        let (kept_input, kept_attachments) =
+            correction.as_mut().map(|c| (std::mem::take(&mut c.kept_input), std::mem::take(&mut c.kept_attachments))).unwrap_or_default();
+        self.state.project_input = kept_input;
+        let attachments = std::mem::replace(&mut self.state.project_attachments, kept_attachments);
         if attachments.is_empty() {
-            return self.deliver(ws.root, text, attachments, Ok(Vec::new()));
+            return self.deliver(ws.root, text, attachments, Ok(Vec::new()), correction);
         }
         // Pictures are copied into the project on a worker, then the message goes.
         self.jobs.spawn(tr("Attach pictures"), false, move |_| {
             let files = ws.add_attachments(&attachments).map_err(|e| e.message);
-            Ok(Done::Attached { root: ws.root, text, attachments, files })
+            Ok(Done::Attached { root: ws.root, text, attachments, files, correction })
         });
     }
 
     /// Send a message once its pictures are in the project (`files`: their copies there); if they
-    /// couldn't be copied, it goes back in the box.
-    pub(crate) fn deliver(&mut self, root: PathBuf, text: String, attachments: Vec<PathBuf>, files: Result<Vec<PathBuf>, String>) {
+    /// couldn't be copied, or another project is open by then, it goes back where it was written.
+    /// `correction`: the message corrects this one instead of adding to the conversation.
+    pub(crate) fn deliver(
+        &mut self,
+        root: PathBuf,
+        text: String,
+        attachments: Vec<PathBuf>,
+        files: Result<Vec<PathBuf>, String>,
+        correction: Option<Correcting>,
+    ) {
         let Some(ws) = self.workspace.clone().filter(|w| w.root == root) else {
+            self.unsent(correction, Draft { root, text, attachments });
             return self.toast(tr("Your message wasn't sent: another project was opened while its pictures were copied."), true);
         };
         let files = match files {
             Ok(f) => f,
             Err(e) => {
-                self.state.project_input = text;
-                self.state.project_attachments = attachments;
+                self.unsent(correction, Draft { root, text, attachments });
                 return self.toast(format!("{} {}", tr("Couldn't attach the pictures:"), e), true);
             }
         };
         let message = craft_anything_engine::workspace::with_attachments(&text, &files, &ws.root);
         let shown = [text.clone(), prompt_box::attached_line(&files)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
-        if let Some(c) = self.correcting.take() {
-            if c.root == ws.root {
-                return self.deliver_correction(&ws, c, Draft { root: ws.root.clone(), text, attachments }, message, shown, files);
-            }
-            // A correction for another project isn't this message's.
-            self.correcting = Some(c);
+        if let Some(c) = correction {
+            return self.deliver_correction(&ws, c, Draft { root: ws.root.clone(), text, attachments }, message, shown, files);
         }
         match self.open_run() {
             Some(run) if run.is_running() => {
@@ -3169,33 +3290,50 @@ impl CraftApp {
         }
     }
 
+    /// A message that wasn't sent goes back where it was written.
+    fn unsent(&mut self, correction: Option<Correcting>, draft: Draft) {
+        match correction {
+            Some(c) => self.resume_correction(c, draft),
+            None => self.put_back(&draft.root, draft.text, draft.attachments),
+        }
+    }
+
     /// Take back a note the builder hasn't read yet: what was typed (and its pictures) goes back
-    /// in the prompt box, before anything typed since.
+    /// in the prompt box, before anything typed since. One being corrected comes back with the
+    /// words as corrected so far, and the correction is over.
     pub fn unsend(&mut self, id: u64) {
-        // Taking back the note being corrected ends the correction first.
-        if self.correcting.as_ref().is_some_and(|c| c.id == Some(id)) {
+        let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else { return };
+        let Some(note) = self.open_run().and_then(|r| r.unsend(id)) else { return };
+        let draft = self.drafts.remove(&id).map(|d| (d.text, d.attachments));
+        let (mut text, mut attachments) = draft.unwrap_or_else(|| (prompt_box::as_typed(&note.shown).to_string(), note.pictures));
+        if self.correcting.as_ref().is_some_and(|c| c.root == root && c.id == Some(id)) {
+            if !self.state.project_input.trim().is_empty() {
+                text = std::mem::take(&mut self.state.project_input);
+                attachments = std::mem::take(&mut self.state.project_attachments);
+            }
             self.cancel_edit();
         }
-        let Some(note) = self.open_run().and_then(|r| r.unsend(id)) else { return };
-        let (text, attachments) = self.drafts.remove(&id).map_or((note.shown, Vec::new()), |d| (d.text, d.attachments));
-        let input = &mut self.state.project_input;
-        *input = if input.trim().is_empty() { text } else { format!("{text}\n{input}") };
-        // These were saved with the note, so put them back as they were. Size is checked again
-        // only when the message is sent.
-        self.restore_attachments(attachments);
+        self.put_back(&root, text, attachments);
     }
 
     /// Start another run on the open project: with a message (already shown in the app's feed;
     /// `shown` puts it in the saved one, with `pictures`), or none to try again.
     fn resume(&mut self, message: Option<String>, shown: Option<String>, pictures: Vec<PathBuf>) {
-        self.resume_with_notes(message, shown, pictures, Vec::new());
+        self.resume_with_notes(message, shown, pictures, Vec::new(), None);
     }
 
-    fn resume_with_notes(&mut self, message: Option<String>, shown: Option<String>, pictures: Vec<PathBuf>, carried_notes: Vec<rebuild::notes::Carried>) {
+    fn resume_with_notes(
+        &mut self,
+        message: Option<String>,
+        shown: Option<String>,
+        pictures: Vec<PathBuf>,
+        carried_notes: Vec<rebuild::notes::Carried>,
+        shown_edit: Option<Edit>,
+    ) {
         let Some(ws) = self.workspace.clone() else { return };
         let ws = Workspace::open(&ws.root).unwrap_or(ws);
         let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
-        let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), message, shown, pictures) };
+        let opts = RunOptions { carried_notes, shown_edit, ..self.run_options(Some(backend), message, shown, pictures) };
         self.start_run_with(ws, opts);
     }
 }
@@ -3484,7 +3622,7 @@ mod tests {
                 let files = if pictures { vec![a.root.join("reference.png")] } else { Vec::new() };
                 if pictures {
                     std::fs::write(&files[0], b"test picture").unwrap();
-                    app.deliver(a.root.clone(), "Repeat these words".into(), Vec::new(), Ok(files.clone()));
+                    app.deliver(a.root.clone(), "Repeat these words".into(), Vec::new(), Ok(files.clone()), None);
                 } else {
                     app.follow_up(Some("Repeat these words".into()));
                 }
@@ -4347,7 +4485,6 @@ mod tests {
     #[test]
     fn editing_a_sent_message_corrects_it_and_keeps_the_original() {
         use craft_anything_ai::{AiConfig, BackendConfig, BackendEntry, BackendKind};
-        use craft_anything_engine::feed::{Edit, EditDelivery};
         use craft_anything_platform::sync::Mutex;
         use std::sync::Arc;
         let d = tempfile::tempdir().unwrap();
@@ -4372,7 +4509,7 @@ mod tests {
         app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
 
         // A note waiting for the builder, corrected while it waits.
-        app.deliver(ws.root.clone(), "Make it bleu".into(), Vec::new(), Ok(Vec::new()));
+        app.deliver(ws.root.clone(), "Make it bleu".into(), Vec::new(), Ok(Vec::new()), None);
         let id = app.runs.get(&ws.root).unwrap().waiting()[0].id;
         app.state.project_input = "half a thought".into();
         app.edit_message(Some(id), "Make it bleu".into(), Vec::new());
@@ -4409,6 +4546,272 @@ mod tests {
         let (message, shown, edit) = seen.last().unwrap();
         assert!(message.as_deref().is_some_and(|m| m.contains("> Use drak mode") && m.contains("> Use dark mode")), "{message:?}");
         assert_eq!((shown.as_deref(), edit.as_ref()), (Some("Use dark mode"), Some(&follow_up)));
+    }
+
+    /// An app with a build running on a new project, for the corrections below (#2969 review).
+    fn correcting_app(d: &Path, runs: &rebuild::StandIns) -> (CraftApp, Workspace) {
+        let ws = Workspace::create(d, "Notes", "A notes app", TargetRef::None).unwrap();
+        let mut app = app_with_runs(runs);
+        app.open_workspace(ws.clone());
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        settle_conversation(&mut app);
+        (app, ws)
+    }
+
+    fn picture(d: &Path, name: &str) -> PathBuf {
+        let path = d.join(name);
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        path
+    }
+
+    /// Finish every job that's running, giving each result to the app.
+    fn finish_jobs(app: &mut CraftApp) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.jobs.running().next().is_some() && std::time::Instant::now() < deadline {
+            app.take_finished_jobs();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.take_finished_jobs();
+        assert!(app.jobs.running().next().is_none(), "the jobs finished");
+    }
+
+    fn the_box(app: &CraftApp) -> (&str, &[PathBuf]) {
+        (&app.state.project_input, &app.state.project_attachments)
+    }
+
+    fn notes_of(app: &CraftApp, ws: &Workspace) -> Vec<Note> {
+        app.runs.get(&ws.root).unwrap().waiting()
+    }
+
+    /// Opening another project during a correction loses neither the words being corrected nor
+    /// what was typed before it, and the correction goes on where it was; closing the app keeps
+    /// both texts.
+    #[test]
+    fn a_correction_waits_with_its_project_when_another_opens() {
+        let d = tempfile::tempdir().unwrap();
+        let runs = rebuild::StandIns::new();
+        let (mut app, a) = correcting_app(&d.path().join("a"), &runs);
+        let b = Workspace::create(&d.path().join("b"), "Beta", "A clock", TargetRef::None).unwrap();
+        let (first, second) = (picture(d.path(), "first.png"), picture(d.path(), "second.png"));
+        app.deliver(a.root.clone(), "Make it bleu".into(), Vec::new(), Ok(Vec::new()), None);
+        let id = notes_of(&app, &a)[0].id;
+        app.state.project_input = "half a thought".into();
+        app.state.project_attachments = vec![first.clone()];
+        app.edit_message(Some(id), "Make it bleu".into(), Vec::new());
+        assert_eq!(app.prefs().unsent.get(&a.root).map(String::as_str), Some("half a thought"), "an untouched correction isn't a draft");
+        app.state.project_input = "Make it blue".into();
+        app.state.project_attachments = vec![second.clone()];
+        assert_eq!(app.prefs().unsent.get(&a.root).map(String::as_str), Some("Make it blue\nhalf a thought"));
+
+        app.open_workspace(b);
+        assert_eq!(the_box(&app), ("", &[][..]), "nothing of it follows to the other project");
+        assert!(app.correcting.is_none());
+        assert_eq!(app.prefs().unsent.get(&a.root).map(String::as_str), Some("Make it blue\nhalf a thought"));
+        let kept = app.attached_somewhere();
+        assert!(kept.contains(&first) && kept.contains(&second), "a next paste doesn't clear its pictures: {kept:?}");
+
+        app.open_workspace(a.clone());
+        assert_eq!(the_box(&app), ("Make it blue", &[second][..]));
+        app.send_message();
+        assert_eq!(the_box(&app), ("half a thought", &[first][..]));
+        finish_jobs(&mut app);
+        let waiting = notes_of(&app, &a);
+        assert_eq!((waiting.len(), waiting[0].id, waiting[0].edit.as_ref().map(|e| e.original.as_str())), (1, id, Some("Make it bleu")), "{waiting:?}");
+        assert!(waiting[0].text.starts_with("Make it blue"));
+    }
+
+    /// A note an earlier run left has no draft in this app: correcting it, or taking it back,
+    /// still brings its pictures.
+    #[test]
+    fn a_note_from_an_earlier_run_is_corrected_with_its_pictures() {
+        let d = tempfile::tempdir().unwrap();
+        let runs = rebuild::StandIns::new();
+        let (mut app, ws) = correcting_app(d.path(), &runs);
+        let files = ws.add_attachments(&[picture(d.path(), "shot.png")]).unwrap();
+        let shown = format!("Like tihs\n{}", prompt_box::attached_line(&files));
+        let id = app.runs.get(&ws.root).unwrap().add_note("Like tihs".into(), shown.clone(), files.clone());
+        app.edit_message(Some(id), shown.clone(), files.clone());
+        assert_eq!(the_box(&app), ("Like tihs", &files[..]));
+        // Sent as it was, there's nothing to correct.
+        app.send_message();
+        assert!(app.correcting.is_none() && !app.jobs.running().any(|j| j.title == "Attach pictures"), "its pictures aren't copied again");
+        assert!(notes_of(&app, &ws)[0].edit.is_none());
+
+        app.edit_message(Some(id), shown, files.clone());
+        app.state.project_input = "Like this".into();
+        app.send_message();
+        finish_jobs(&mut app);
+        let note = &notes_of(&app, &ws)[0];
+        assert_eq!((note.id, note.pictures.len(), note.shown.as_str()), (id, 1, "Like this\n(1 picture attached)"));
+        app.drafts.clear();
+        let pictures = note.pictures.clone();
+        app.unsend(id);
+        assert_eq!(the_box(&app), ("Like this", &pictures[..]));
+    }
+
+    /// Taking back the note being corrected keeps the words as corrected so far, and taking back
+    /// another note during a correction puts it with the next message, not into the correction.
+    #[test]
+    fn taking_a_note_back_during_a_correction_loses_no_words() {
+        let d = tempfile::tempdir().unwrap();
+        let runs = rebuild::StandIns::new();
+        let (mut app, ws) = correcting_app(d.path(), &runs);
+        for text in ["Make it bleu", "Add tags"] {
+            app.deliver(ws.root.clone(), text.into(), Vec::new(), Ok(Vec::new()), None);
+        }
+        let ids: Vec<u64> = notes_of(&app, &ws).iter().map(|n| n.id).collect();
+        app.state.project_input = "half a thought".into();
+        app.edit_message(Some(ids[0]), "Make it bleu".into(), Vec::new());
+        app.state.project_input = "Make it blue".into();
+        // A second Edit doesn't drop the first one's words.
+        app.edit_message(Some(ids[1]), "Add tags".into(), Vec::new());
+        app.unsend(ids[1]);
+        assert_eq!(app.state.project_input, "Make it blue", "the correction is left alone");
+        app.unsend(ids[0]);
+        assert!(app.correcting.is_none());
+        assert_eq!(app.state.project_input, "Make it blue\nAdd tags\nhalf a thought");
+    }
+
+    /// With nothing that can build, or a start or a running build that refuses it, the correction
+    /// isn't shown as sent: it's still being corrected, with what was typed before kept.
+    #[test]
+    fn a_correction_that_cannot_be_sent_stays_in_the_box() {
+        let d = tempfile::tempdir().unwrap();
+        let still_correcting = |app: &mut CraftApp, why: &str| {
+            assert_eq!(app.state.project_input, "Use dark mode", "{why}");
+            assert!(!app.state.feed.iter().any(|f| matches!(f, FeedItem::User(u) if u.edit().is_some())), "{why}: {:?}", app.state.feed);
+            app.cancel_edit();
+            assert_eq!(app.state.project_input, "half a thought", "{why}");
+        };
+        let correct = |app: &mut CraftApp, id: Option<u64>| {
+            app.state.project_input = "half a thought".into();
+            app.edit_message(id, "Use drak mode".into(), Vec::new());
+            app.state.project_input = "Use dark mode".into();
+            app.send_message();
+        };
+        let ws = Workspace::create(&d.path().join("a"), "Notes", "A notes app", TargetRef::None).unwrap();
+        let mut app = app_with_runs(&rebuild::StandIns::new());
+        app.hub.save_config(&Default::default()).unwrap();
+        app.backends.clear();
+        app.open_workspace(ws);
+        correct(&mut app, None);
+        assert!(matches!(app.state.modal, Some(Modal::NeedBuilder { .. })));
+        still_correcting(&mut app, "no builder");
+
+        let ws = Workspace::create(&d.path().join("b"), "Refused", "A notes app", TargetRef::None).unwrap();
+        let mut app = app_with_runs(&rebuild::StandIns::new().failing("Refused"));
+        app.open_workspace(ws);
+        settle_conversation(&mut app);
+        correct(&mut app, None);
+        assert!(matches!(app.state.feed.last(), Some(FeedItem::Error { .. })), "the error says why: {:?}", app.state.feed);
+        still_correcting(&mut app, "refused start");
+
+        let runs = rebuild::StandIns::new();
+        let (mut app, ws) = correcting_app(&d.path().join("c"), &runs);
+        app.deliver(ws.root.clone(), "Use drak mode".into(), Vec::new(), Ok(Vec::new()), None);
+        let id = notes_of(&app, &ws)[0].id;
+        // Its file can't be held: something is in the way.
+        std::fs::create_dir_all(rebuild::notes::notes_dir(&ws.inbox_dir()).join(format!("{id}.held.json/x"))).unwrap();
+        correct(&mut app, Some(id));
+        assert_eq!(notes_of(&app, &ws)[0].text, "Use drak mode");
+        still_correcting(&mut app, "refused by the build");
+    }
+
+    /// Pictures being read, and a message whose pictures are being copied, belong to the message
+    /// they were for, whatever Edit or Cancel did to the box meanwhile.
+    #[test]
+    fn pictures_go_to_the_message_they_were_for_when_a_correction_starts_or_ends() {
+        let d = tempfile::tempdir().unwrap();
+        let runs = rebuild::StandIns::new();
+        let (mut app, ws) = correcting_app(d.path(), &runs);
+        let shot = picture(d.path(), "shot.png");
+        app.deliver(ws.root.clone(), "Make it bleu".into(), Vec::new(), Ok(Vec::new()), None);
+        let id = notes_of(&app, &ws)[0].id;
+        let edit = |app: &mut CraftApp| app.edit_message(Some(id), "Make it bleu".into(), Vec::new());
+
+        // Send waits for the draft's picture; Edit is pressed meanwhile: the correction isn't sent.
+        app.state.project_input = "Add this logo".into();
+        app.attach(vec![shot.clone()]);
+        app.send_message();
+        edit(&mut app);
+        finish_jobs(&mut app);
+        assert_eq!(the_box(&app), ("Make it bleu", &[][..]), "the draft's picture isn't the correction's");
+        // A picture for this correction, which is cancelled before it's read.
+        app.attach(vec![picture(d.path(), "other.png")]);
+        app.cancel_edit();
+        finish_jobs(&mut app);
+        assert_eq!(the_box(&app), ("Add this logo", &[shot][..]));
+
+        // The message is on its way when Edit is pressed: it's a new note, not the correction.
+        app.send_message();
+        edit(&mut app);
+        app.state.project_input = "Make it blue".into();
+        finish_jobs(&mut app);
+        let texts: Vec<bool> = notes_of(&app, &ws).iter().map(|n| n.edit.is_some()).collect();
+        assert_eq!(texts, [false, false], "{:?}", notes_of(&app, &ws));
+        assert_eq!(app.state.project_input, "Make it blue");
+
+        // A correction on its way stays one, though Edit was pressed again.
+        app.attach(vec![picture(d.path(), "blue.png")]);
+        finish_jobs(&mut app);
+        app.send_message();
+        edit(&mut app);
+        app.state.project_input = "Make it navy".into();
+        finish_jobs(&mut app);
+        let first = &notes_of(&app, &ws)[0];
+        assert!(first.id == id && first.text.starts_with("Make it blue") && first.pictures.len() == 1, "{first:?}");
+        assert_eq!(app.state.project_input, "Make it navy");
+    }
+
+    /// A message whose pictures can't be copied, or whose project was left while they were, goes
+    /// back where it was written with its pictures, a correction as a correction.
+    #[test]
+    fn a_message_not_sent_after_copying_its_pictures_goes_back() {
+        let d = tempfile::tempdir().unwrap();
+        let runs = rebuild::StandIns::new();
+        let (mut app, a) = correcting_app(&d.path().join("a"), &runs);
+        let b = Workspace::create(&d.path().join("b"), "Beta", "A clock", TargetRef::None).unwrap();
+        let shot = picture(d.path(), "shot.png");
+        app.deliver(a.root.clone(), "Make it bleu".into(), Vec::new(), Ok(Vec::new()), None);
+        let id = notes_of(&app, &a)[0].id;
+        let send_correction = |app: &mut CraftApp| {
+            app.state.project_input = "half a thought".into();
+            app.edit_message(Some(id), "Make it bleu".into(), Vec::new());
+            app.state.project_input = "Make it blue".into();
+            app.state.project_attachments = vec![shot.clone()];
+            app.send_message();
+        };
+        send_correction(&mut app);
+        app.open_workspace(b);
+        finish_jobs(&mut app);
+        app.open_workspace(a.clone());
+        assert_eq!(the_box(&app), ("Make it blue", &[shot.clone()][..]));
+        assert!(app.correcting.is_some(), "still a correction");
+        app.cancel_edit();
+        assert_eq!(the_box(&app), ("half a thought", &[][..]));
+
+        // A new message that can't be copied joins what's been typed since instead of replacing it.
+        app.deliver(a.root.clone(), "Add a logo".into(), vec![shot.clone()], Err("disk full".into()), None);
+        assert_eq!(the_box(&app), ("Add a logo\nhalf a thought", &[shot][..]));
+    }
+
+    /// A corrected note the run never got to goes in the next one; the conversation keeps what it
+    /// first said.
+    #[test]
+    fn a_corrected_note_that_starts_the_next_run_keeps_its_original() {
+        let d = tempfile::tempdir().unwrap();
+        let runs = rebuild::StandIns::new();
+        let (mut app, ws) = correcting_app(d.path(), &runs);
+        let run = app.runs.get(&ws.root).unwrap();
+        let id = run.add_note("Make it bleu".into(), "Make it bleu".into(), Vec::new());
+        run.correct(Some(id), None, "Make it blue".into(), "Make it blue".into(), Vec::new()).unwrap();
+        assert!(runs.finish(&ws.root));
+        app.poll_run();
+        settle_conversation(&mut app);
+        let edited =
+            FeedItem::User(UserItem::edited("Make it blue".into(), Vec::new(), Edit { original: "Make it bleu".into(), delivery: EditDelivery::Replaced }));
+        assert_eq!(app.state.feed.iter().filter(|f| **f == edited).count(), 1, "{:?}", app.state.feed);
+        assert_eq!(app.runs.get_mut(&ws.root).unwrap().feed_now().last(), Some(&edited), "the run saves it that way too");
     }
 
     /// Counting again after a reset reads the new record but keeps a running build's clock.
@@ -4467,7 +4870,7 @@ mod tests {
             let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
             Ok(Done::Pasted { project, files, refused: None })
         });
-        app.pending_paste = Some(PendingPaste { job, root, send: false, attached: false });
+        app.pending_paste = Some(PendingPaste { job, root, send: false, correction: None, attached: false });
         // While it's read, it's the one paste: another Ctrl+V waits (`paste_pictures` checks this).
         assert!(app.pasting().is_some_and(|p| p.job == job));
         app.state.project_input = "Like this".into();
@@ -4543,8 +4946,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let big = d.path().join("big.png");
         std::fs::File::create(&big).unwrap().set_len(20 * 1024 * 1024 + 1).unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
-        app.restore_attachments(vec![big.clone()]);
+        app.open_workspace(ws.clone());
+        app.put_back(&ws.root, "Like this".into(), vec![big.clone()]);
         assert_eq!(app.state.project_attachments, vec![big]);
     }
 
@@ -4599,7 +5004,7 @@ mod tests {
         assert_eq!(app.state.project_input, "", "B sends without waiting for A's check");
         let pic = d.path().join("shot.png");
         std::fs::write(&pic, b"\x89PNG\r\n\x1a\n").unwrap();
-        app.pictures_checked(vec![pic], None, PictureTarget::Attach(Some(ra.clone())));
+        app.pictures_checked(vec![pic], None, PictureTarget::Attach(Some(ra.clone()), None));
         assert!(app.send_after_checks.contains(&ra), "A's Send is kept");
         assert!(app.state.project_attachments.is_empty(), "B's box is untouched");
 
@@ -4631,7 +5036,7 @@ mod tests {
         app.state.project_input = "Like this".into();
         app.send_message();
         assert!(app.send_after_checks.contains(&root));
-        app.pictures_checked(Vec::new(), Some("big.png".into()), PictureTarget::Attach(Some(root.clone())));
+        app.pictures_checked(Vec::new(), Some("big.png".into()), PictureTarget::Attach(Some(root.clone()), None));
         assert!(!app.send_after_checks.contains(&root));
         assert_eq!(app.state.project_input, "Like this");
         assert!(app.state.project_attachments.is_empty());
@@ -4728,7 +5133,7 @@ mod tests {
             let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
             Ok(Done::Pasted { project, files, refused: Some("big.png".into()) })
         });
-        app.pending_paste = Some(PendingPaste { job, root, send: false, attached: false });
+        app.pending_paste = Some(PendingPaste { job, root, send: false, correction: None, attached: false });
         app.state.project_input = "Like this".into();
         app.send_message();
         assert_eq!(app.state.project_input, "Like this", "it waits for the picture");

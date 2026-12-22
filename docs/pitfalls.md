@@ -1167,6 +1167,16 @@ own budget was compared with it, so a 390k budget on a service with a 1M window 
 (found in review of #1155). Apply a default's limit only on the path where no value was set, and
 test a set value above that limit.
 
+**One box holding two messages.** Correcting a sent message put its words in the prompt box and the
+draft aside, but everything else that writes to the box (switching projects, a picture still being
+read, a copy finishing, taking a note back, the saved draft) still took it for the next message, so
+drafts, pictures and corrections were lost or swapped (#2969). When a field starts to hold a second
+kind of thing, list every place that reads or writes it, and give work that finishes later the
+identity of what it was started for.
+The hand-over file had the same gap: the hook read a note and then renamed it, so a correction in
+between was reported as delivered while the builder had the old words. Take a file first, read it
+after, and never treat a removal that failed as a file that isn't there.
+
 **A question that started what it asked about.** The window probe skipped llama-swap's upstream
 route for an unloaded model, but went on to llama.cpp's `/props?model=…` on the same server, and
 llama-swap starts a model for that too: asking about a model with no window in the list unloaded

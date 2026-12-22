@@ -347,6 +347,8 @@ pub enum Done {
         text: String,
         attachments: Vec<PathBuf>,
         files: Result<Vec<PathBuf>, String>,
+        /// The sent message it corrects, taken from the box when it was sent.
+        correction: Option<project::Correcting>,
     },
     /// Pictures of the original were copied into the open project (how many were).
     PicturesAdded(Result<usize, String>),
@@ -626,6 +628,9 @@ pub struct CraftApp {
     /// A sent message the person is correcting in the prompt box (#2944), until they send or
     /// cancel it. Not kept with the UI state: it's about this run's notes.
     pub correcting: Option<project::Correcting>,
+    /// Corrections started in projects that aren't open now, waiting with what `state.unsent`
+    /// keeps of their prompt boxes.
+    set_aside: std::collections::BTreeMap<PathBuf, project::Correcting>,
     /// A picture still being pasted into the open project's prompt box (`paste_pictures`).
     pub pending_paste: Option<project::PendingPaste>,
     /// Picture-size checks still running for each project's prompt box, and for Make. Send and
@@ -844,6 +849,7 @@ impl CraftApp {
             runs: craft_anything_ai::rebuild::RunSet::new(craft_anything_engine::settings::BuildSettings::default().parallel),
             drafts: Default::default(),
             correcting: None,
+            set_aside: Default::default(),
             pending_paste: None,
             pending_attach_checks: Default::default(),
             pending_make_checks: 0,
@@ -993,13 +999,20 @@ impl CraftApp {
     }
 
     pub fn prefs(&self) -> Prefs {
+        // Only the words are kept, so a correction under way is kept as what's typed for the project.
         let mut unsent: std::collections::BTreeMap<PathBuf, String> =
-            self.state.unsent.iter().filter(|(_, (t, _))| !t.trim().is_empty()).map(|(r, (t, _))| (r.clone(), t.clone())).collect();
-        if let Some(ws) = &self.workspace
-            && !self.state.project_input.trim().is_empty()
-        {
-            unsent.insert(ws.root.clone(), self.state.project_input.clone());
+            self.state.unsent.iter().map(|(r, (t, _))| (r.clone(), project::unsent_words(self.set_aside.get(r), t))).collect();
+        for (root, c) in &self.set_aside {
+            unsent.entry(root.clone()).or_insert_with(|| c.kept_input.clone());
         }
+        // The box's own project: the open one, unless a correction is still to be moved with its own.
+        if let Some(root) = self.correcting.as_ref().map(|c| &c.root).or(self.workspace.as_ref().map(|w| &w.root)) {
+            let typed = project::unsent_words(self.correcting.as_ref(), &self.state.project_input);
+            if !typed.trim().is_empty() {
+                unsent.insert(root.clone(), typed);
+            }
+        }
+        unsent.retain(|_, t| !t.trim().is_empty());
         let m = &self.state.make;
         let make = (!m.request.trim().is_empty() || !m.url.trim().is_empty() || !m.pictures.is_empty()).then(|| m.clone());
         Prefs {
@@ -2467,7 +2480,7 @@ impl CraftApp {
             Done::ToAttach(files) => self.attach(files),
             Done::Pasted { project, files, refused } => self.pasted(project, files, refused),
             Done::PicturesChecked { files, refused, target } => self.pictures_checked(files, refused, target),
-            Done::Attached { root, text, attachments, files } => self.deliver(root, text, attachments, files),
+            Done::Attached { root, text, attachments, files, correction } => self.deliver(root, text, attachments, files, correction),
             Done::GameEngines(inv) => self.engines_found(inv),
             Done::GameFound { path, found } => {
                 // Only if that game is still the one picked.

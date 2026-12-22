@@ -230,10 +230,7 @@ impl CraftApp {
         self.settings.project_folders.retain(|f| workspace::normalized(f) != target);
         if let Some(ws) = self.workspace.as_ref().filter(|ws| !self.settings.lists_project(&ws.root)) {
             let root = ws.root.clone();
-            let typed = (std::mem::take(&mut self.state.project_input), std::mem::take(&mut self.state.project_attachments));
-            if !typed.0.trim().is_empty() || !typed.1.is_empty() {
-                self.state.unsent.insert(root, typed);
-            }
+            self.set_box_aside(&root);
             self.workspace = None;
             self.preview = None;
             self.state.feed.clear();

@@ -3474,6 +3474,11 @@ fn a_waiting_note_is_edited_from_the_keyboard_and_keeps_its_original() {
     assert!(h.state().correcting.is_some(), "still correcting: the Enter that pressed Edit sent nothing");
     assert!(h.get_by_label("Ask for a change").is_focused(), "the keyboard is in the box, on the words to fix");
     h.get_by_label("Correcting a message you sent. Send it to fix it.");
+    // Up doesn't put a past prompt, or the note itself, over the words being corrected.
+    h.key_press(egui::Key::Home);
+    h.key_press(egui::Key::ArrowUp);
+    h.run_steps(3);
+    assert_eq!(h.state().state.project_input, "Make them bleu");
     h.state_mut().state.project_input = "Make them blue".into();
     h.state_mut().send_message();
     h.run_steps(3);

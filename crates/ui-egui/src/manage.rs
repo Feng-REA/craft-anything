@@ -55,6 +55,10 @@ impl CraftApp {
                 if let Some(r) = &root {
                     self.usage.remove(r);
                     self.state.unsent.remove(r);
+                    self.set_aside.remove(r);
+                    if self.correcting.as_ref().is_some_and(|c| &c.root == r) {
+                        self.cancel_edit();
+                    }
                 }
                 let kept = v.get("your_files_kept").and_then(Value::as_bool).unwrap_or(false);
                 self.toast(tr(if kept { "Deleted. Your own files are still in the folder." } else { "Deleted." }), false);
