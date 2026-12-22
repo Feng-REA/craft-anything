@@ -783,6 +783,18 @@ impl<'a> D<'a> {
                 N::ClassBound { class: Box::new(class), protos }
             }
             b'p' => N::ExistentialMetatype(Box::new(self.pop_type()?)),
+            // `any P<Int>`: the protocols, then what is known about `Self`, the first with a `_` after it.
+            b'P' => {
+                let mut known = Vec::new();
+                let mut first = false;
+                while !first {
+                    first = self.pop_if(|n| matches!(n, N::FirstMarker)).is_some();
+                    known.push(self.pop_if(|n| matches!(n, N::Requirement(_))).ok_or("constrained existential without a requirement")?);
+                }
+                known.reverse();
+                let layout = self.pop_if(|n| matches!(n, N::Existential(_) | N::ClassBound { .. })).ok_or("expected an existential type")?;
+                N::Attributed { text: "any ", inner: Box::new(N::Bound { base: Box::new(layout), args: known }), wrapped: true }
+            }
             b'D' => {
                 self.pop_type()?;
                 N::DynamicSelf
@@ -2184,6 +2196,13 @@ impl<'a> D<'a> {
                         let i = n.checked_add(2).ok_or("overflow")?;
                         (param_name(0, i), 0, i)
                     }
+                    // The `Self` of `any P<Int>`, whose primary associated type is `Int`.
+                    b's' if kind == b't' => {
+                        let left = N::Member { base: Box::new(N::ConstrainedExistentialSelf), name: self.pop_assoc_name()? };
+                        self.add_sub(&left)?;
+                        let right = self.witness_type()?;
+                        return self.push(N::Requirement(format!("{} == {}", render(&left, 0), render(&right, 0))));
+                    }
                     _ => return Err("unsupported requirement kind".into()),
                 };
                 // Only a depth-0 parameter is one of the signature's own listed parameters.
@@ -2739,7 +2758,7 @@ fn weight(n: &N, depth: usize) -> usize {
             weight(ty, d).saturating_add(weight(proto, d)).saturating_add(weight(module, d)).saturating_add(constraints.iter().map(|c| c.len()).sum::<usize>())
         }
         N::Global { inner, prefix, suffix } => weight(inner, d).saturating_add(prefix.len()).saturating_add(suffix.len()),
-        N::Builtin(t) => t.len(),
+        N::Builtin(t) | N::Requirement(t) => t.len(),
         _ => 0,
     };
     kids.saturating_add(1)
@@ -2974,7 +2993,9 @@ fn render(n: &N, depth: usize) -> String {
         }
         N::Tuple(t) => params_text(&N::Tuple(t.clone()), &[], d),
         N::Func { .. } | N::Generic { .. } => func_text(n, &[], d),
-        N::Metatype(t) if matches!(**t, N::Opaque | N::OpaqueRef { .. }) => format!("({}).Type", render(t, d)),
+        N::Metatype(t) if matches!(**t, N::Opaque | N::OpaqueRef { .. } | N::Func { .. } | N::Attributed { wrapped: true, .. }) => {
+            format!("({}).Type", render(t, d))
+        }
         N::Metatype(t) => format!("{}.Type", render(t, d)),
         N::ExistentialMetatype(t) => format!("{}.Type", render(t, d)),
         N::ReprMetatype(t) => {
