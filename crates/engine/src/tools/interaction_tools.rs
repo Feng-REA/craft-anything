@@ -681,6 +681,7 @@ fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> b
         }
     }
     let mut folders = vec![from.to_path_buf()];
+    let mut looks = MAX_WILDCARD_LOOKS;
     let mut i = 0;
     while let Some(token) = tokens.get(i) {
         i += 1;
@@ -702,7 +703,18 @@ fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> b
             None => home.clone(),
         };
         let Some(target) = target else { continue };
-        let moved: Vec<PathBuf> = folders.iter().filter_map(|f| resolve_as_opened(f, &target.to_string_lossy())).collect();
+        let target = target.to_string_lossy();
+        let mut moved: Vec<PathBuf> = folders.iter().filter_map(|f| resolve_as_opened(f, &target)).collect();
+        if target.contains(WILDCARDS) {
+            // The shell moves to what the wildcard matches, through any link it matches, so the
+            // paths after it are opened from there.
+            for folder in folders.clone() {
+                match wildcard_folders(&folder.join(&*target), &mut looks) {
+                    Some(matched) => moved.extend(matched),
+                    None => return true,
+                }
+            }
+        }
         for m in moved {
             if !folders.contains(&m) {
                 folders.push(m);
@@ -725,7 +737,6 @@ fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> b
             }
         }
     }
-    let mut looks = MAX_WILDCARD_LOOKS;
     names.into_iter().filter_map(|name| expand_home(&name, home.as_deref())).any(|name| {
         let name = name.to_string_lossy();
         folders.iter().filter_map(|f| resolve_as_opened(f, &name)).any(|p| {
@@ -769,8 +780,13 @@ fn wildcard_opens(pattern: &Path, lands: &dyn Fn(&Path) -> bool, looks: &mut usi
             open.push((at.clone(), depth + 1));
         }
         let pattern = as_the_shell_matches(&text);
-        let Ok(entries) = std::fs::read_dir(&at) else { continue };
-        for entry in entries.flatten() {
+        let entries = match wildcard_listing(&at) {
+            Ok(Some(entries)) => entries,
+            Ok(None) => continue,
+            Err(()) => return true,
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { return true };
             let Some(left) = looks.checked_sub(1) else { return true };
             *looks = left;
             if !wildcard_matches(&pattern, &as_the_shell_matches_name(&entry.file_name().to_string_lossy())) {
@@ -795,10 +811,96 @@ fn wildcard_opens(pattern: &Path, lands: &dyn Fn(&Path) -> bool, looks: &mut usi
     false
 }
 
+/// A folder's entries for a wildcard to match: `Ok(None)` when there's nothing there to list (it
+/// doesn't exist or isn't a folder, which a folder the same command makes first also is), and
+/// `Err` when it can't be listed for any other reason. An earlier step of the same command could
+/// make such a folder listable (`chmod`), so what the wildcard opens then isn't known.
+fn wildcard_listing(at: &Path) -> Result<Option<std::fs::ReadDir>, ()> {
+    match std::fs::read_dir(at) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// The paths a `cd` to a wildcard (not yet resolved, so a `..` after a link is applied where the
+/// system applies it) may move the shell to. `None` when that isn't known: a folder on the way
+/// can't be listed, or it matches more than [`MAX_COMMAND_FOLDERS`] or more names than `looks`
+/// allows.
+fn wildcard_folders(pattern: &Path, looks: &mut usize) -> Option<Vec<PathBuf>> {
+    let parts: Vec<Component<'_>> = pattern.components().collect();
+    let mut open = vec![(PathBuf::new(), 0usize)];
+    let mut found = Vec::new();
+    while let Some((at, depth)) = open.pop() {
+        let Some(part) = parts.get(depth) else {
+            if !found.contains(&at) {
+                found.push(at);
+            }
+            if found.len() > MAX_COMMAND_FOLDERS {
+                return None;
+            }
+            continue;
+        };
+        let text = part.as_os_str().to_string_lossy();
+        match part {
+            Component::ParentDir => {
+                open.push((resolve_as_opened(&at, "..")?, depth + 1));
+                continue;
+            }
+            Component::CurDir => {
+                open.push((at, depth + 1));
+                continue;
+            }
+            Component::Normal(_) if text.contains(WILDCARDS) => {}
+            _ => {
+                open.push((at.join(part), depth + 1));
+                continue;
+            }
+        }
+        let any_depth = text == "**";
+        if any_depth {
+            open.push((at.clone(), depth + 1));
+        }
+        let pattern = as_the_shell_matches(&text);
+        let Some(entries) = wildcard_listing(&at).ok()? else { continue };
+        for entry in entries {
+            let entry = entry.ok()?;
+            *looks = looks.checked_sub(1)?;
+            if !wildcard_matches(&pattern, &as_the_shell_matches_name(&entry.file_name().to_string_lossy())) {
+                continue;
+            }
+            let path = entry.path();
+            // `cd` follows links, so a link is taken as the folder it may lead to.
+            let kind = entry.file_type().ok();
+            if kind.is_some_and(|k| k.is_file()) {
+                continue;
+            }
+            if any_depth && kind.is_some_and(|k| k.is_dir()) {
+                open.push((path.clone(), depth));
+            }
+            open.push((path, depth + 1));
+        }
+    }
+    Some(found)
+}
+
 /// A wildcard as the system's shell matches it against a name. cmd's `?` may also match nothing and
 /// its `*.*` a name without a dot, so on Windows both are read as `*`, which can only match more.
 fn as_the_shell_matches(pattern: &str) -> String {
-    if cfg!(windows) { pattern.to_lowercase().replace('?', "*").replace("*.*", "*") } else { pattern.to_string() }
+    shell_pattern(pattern, cfg!(windows))
+}
+
+/// [`as_the_shell_matches`] for a named system. On Windows a name with no extension also matches
+/// a trailing `.*` (`lnk.*` matches `lnk`), so that is read as `*` too.
+fn shell_pattern(pattern: &str, windows: bool) -> String {
+    if !windows {
+        return pattern.to_string();
+    }
+    let mut pattern = pattern.to_lowercase().replace('?', "*").replace("*.*", "*");
+    if let Some(stem) = pattern.strip_suffix(".*") {
+        pattern = format!("{stem}*");
+    }
+    pattern
 }
 
 /// A file's name for [`as_the_shell_matches`]: Windows ignores case.
@@ -866,38 +968,158 @@ fn glob_reaches(pattern: &Path, root: &Path, project: &Path) -> bool {
     true
 }
 
-/// Shell wildcard matching of one path part: `*` any run, `?` and a `[…]` class one character
-/// (the class is taken as any character, which can only match more).
-fn wildcard_matches(pattern: &str, name: &str) -> bool {
-    let mut pat: Vec<Option<char>> = Vec::new();
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '*' => pat.push(None),
-            '?' => pat.push(Some('\0')),
-            '[' => {
-                for n in chars.by_ref() {
-                    if n == ']' {
-                        break;
-                    }
+/// One piece of a wildcard: `*`, a character that matches any one character, a literal, or a
+/// bracket expression.
+enum WildcardPiece {
+    Run,
+    AnyOne,
+    Literal(char),
+    Class(BracketClass),
+}
+
+/// A complete bracket expression: its characters, ranges and named classes, and whether it is
+/// negated (`[!…]`, `[^…]`).
+struct BracketClass {
+    negated: bool,
+    chars: Vec<char>,
+    ranges: Vec<(char, char)>,
+    named: Vec<fn(char) -> bool>,
+}
+
+impl BracketClass {
+    fn matches(&self, c: char) -> bool {
+        // Named classes and ranges outside ASCII depend on the shell's locale: count them as a
+        // match either way.
+        if !c.is_ascii() && (!self.named.is_empty() || !self.ranges.is_empty()) {
+            return true;
+        }
+        let folded = |x: char| [x, x.to_ascii_lowercase(), x.to_ascii_uppercase()];
+        let inside = self.chars.contains(&c)
+            || self.named.iter().any(|class| class(c))
+            // Some locales order ranges by letter rather than by case: count both cases.
+            || self.ranges.iter().any(|(low, high)| folded(c).iter().any(|x| (low..=high).contains(&x)));
+        inside != self.negated
+    }
+}
+
+/// A POSIX named class (`[:alpha:]`), in the C locale.
+fn named_class(name: &str) -> Option<fn(char) -> bool> {
+    Some(match name {
+        "alpha" => |c: char| c.is_ascii_alphabetic(),
+        "digit" => |c: char| c.is_ascii_digit(),
+        "alnum" => |c: char| c.is_ascii_alphanumeric(),
+        "upper" => |c: char| c.is_ascii_uppercase(),
+        "lower" => |c: char| c.is_ascii_lowercase(),
+        "space" => |c: char| c.is_ascii_whitespace() || c == '\u{b}',
+        "blank" => |c: char| c == ' ' || c == '\t',
+        "punct" => |c: char| c.is_ascii_punctuation(),
+        "xdigit" => |c: char| c.is_ascii_hexdigit(),
+        "cntrl" => |c: char| c.is_ascii_control(),
+        "graph" => |c: char| c.is_ascii_graphic(),
+        "print" => |c: char| c.is_ascii_graphic() || c == ' ',
+        "word" => |c: char| c.is_ascii_alphanumeric() || c == '_',
+        _ => return None,
+    })
+}
+
+/// The bracket expression that starts after a `[` at `chars[start]`, and the index after its `]`.
+/// `None` when it has no closing `]` (the shell then reads the `[` as itself). A part it can't
+/// read exactly (an equivalence class `[=e=]`, a collating symbol `[.a.]`, an unknown class name,
+/// a reversed range) makes the whole expression match any character, since what it matches
+/// decides what the check looks at.
+fn bracket_class(chars: &[char], start: usize) -> Option<(WildcardPiece, usize)> {
+    let mut i = start;
+    let negated = matches!(chars.get(i), Some('!' | '^'));
+    if negated {
+        i += 1;
+    }
+    let mut class = BracketClass { negated, chars: Vec::new(), ranges: Vec::new(), named: Vec::new() };
+    let mut unsure = false;
+    let mut first = true;
+    loop {
+        let c = *chars.get(i)?;
+        if c == ']' && !first {
+            let piece = if unsure { WildcardPiece::AnyOne } else { WildcardPiece::Class(class) };
+            return Some((piece, i + 1));
+        }
+        first = false;
+        if c == '[' && matches!(chars.get(i + 1), Some(':' | '=' | '.')) {
+            let kind = chars.get(i + 1).copied().unwrap_or(':');
+            // The name runs to the matching `:]` (or `=]`, `.]`).
+            let name_start = i + 2;
+            let mut j = name_start;
+            while !(chars.get(j) == Some(&kind) && chars.get(j + 1) == Some(&']')) {
+                if j >= chars.len() {
+                    return None;
                 }
-                pat.push(Some('\0'));
+                j += 1;
             }
-            c => pat.push(Some(c)),
+            let name: String = chars.get(name_start..j).unwrap_or_default().iter().collect();
+            match (kind, named_class(&name)) {
+                (':', Some(class_fn)) => class.named.push(class_fn),
+                _ => unsure = true,
+            }
+            i = j + 2;
+            continue;
+        }
+        if chars.get(i + 1) == Some(&'-') && chars.get(i + 2).is_some_and(|end| *end != ']') {
+            let end = chars.get(i + 2).copied().unwrap_or(c);
+            if end == '[' {
+                // A range ending in a class or symbol isn't read here.
+                unsure = true;
+            } else if c <= end {
+                class.ranges.push((c, end));
+            } else {
+                unsure = true;
+            }
+            i += 3;
+            continue;
+        }
+        class.chars.push(c);
+        i += 1;
+    }
+}
+
+/// Shell wildcard matching of one path part: `*` any run, `?` one character, and a complete
+/// bracket expression ([`bracket_class`]): named classes, a leading `]` and negation.
+fn wildcard_matches(pattern: &str, name: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut pat: Vec<WildcardPiece> = Vec::new();
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        i += 1;
+        match c {
+            '*' => pat.push(WildcardPiece::Run),
+            '?' => pat.push(WildcardPiece::AnyOne),
+            '[' => match bracket_class(&chars, i) {
+                Some((piece, next)) => {
+                    pat.push(piece);
+                    i = next;
+                }
+                // Unclosed: the shell reads `[` as itself; any one character covers it.
+                None => pat.push(WildcardPiece::AnyOne),
+            },
+            c => pat.push(WildcardPiece::Literal(c)),
         }
     }
+    let one = |piece: &WildcardPiece, ch: char| match piece {
+        WildcardPiece::AnyOne => true,
+        WildcardPiece::Literal(c) => *c == ch,
+        WildcardPiece::Class(class) => class.matches(ch),
+        WildcardPiece::Run => false,
+    };
     let name: Vec<char> = name.chars().collect();
     let (mut p, mut n) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
-    while n < name.len() {
-        match (pat.get(p), name.get(n)) {
-            (Some(Some(c)), Some(ch)) if *c == '\0' || c == ch => {
-                p += 1;
-                n += 1;
-            }
-            (Some(None), _) => {
+    while let Some(&ch) = name.get(n) {
+        match pat.get(p) {
+            Some(WildcardPiece::Run) => {
                 star = Some((p, n));
                 p += 1;
+            }
+            Some(piece) if one(piece, ch) => {
+                p += 1;
+                n += 1;
             }
             _ => match star {
                 Some((sp, sn)) => {
@@ -909,7 +1131,7 @@ fn wildcard_matches(pattern: &str, name: &str) -> bool {
             },
         }
     }
-    pat.get(p..).is_some_and(|rest| rest.iter().all(Option::is_none))
+    pat.get(p..).is_some_and(|rest| rest.iter().all(|piece| matches!(piece, WildcardPiece::Run)))
 }
 
 /// The host of an http(s) address, lower case, without a leading `www.`.
@@ -2223,12 +2445,83 @@ mod tests {
             r"for /d %d in (*.*) do type %d\secret.txt",
             r"type LN?\secret.txt",
             r"type lnk?\secret.txt",
+            r"type lnk.*\secret.txt",
         ] {
             assert!(refused(command), "{command}");
         }
         for command in [r"type src\*.rs", "cargo build", "echo hello"] {
             assert!(!refused(command), "{command}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_room_follows_what_a_wildcard_matches() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("orig");
+        let peer = dir.path().join("peer");
+        for folder in [&game, &peer] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(game.join("file"), "x").unwrap();
+        let w = Workspace::create(&dir.path().join("projects"), "g", "Recreate this game", TargetRef::Local { path: game.clone() }).unwrap();
+        let app = w.app_dir();
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("src").join("main.rs"), "x").unwrap();
+        // A link to a folder beside the original, not to the original itself.
+        std::os::unix::fs::symlink(&peer, app.join("link")).unwrap();
+        let refused = |command: &str| off_limits_from(Some(&w), "Bash", &json!({"command": command}), Some(&app)).is_some();
+        assert!(!refused("cat link/../orig-not-here"), "the link alone isn't the original");
+        // A `cd` to a wildcard goes through the link it matches, so `..` lands beside it.
+        assert!(refused("cd l* && cat ../orig/file"));
+        assert!(refused("cd /nowhere-at-all || cd l?nk; cat ../orig/file"));
+        // Bracket expressions are read whole: named classes, a leading `]`, negation.
+        for command in ["cd l[[:alpha:]]nk && cat ../orig/file", "cd l[]i]nk && cat ../orig/file", "cd l[!x]nk && cat ../orig/file"] {
+            assert!(refused(command), "{command}");
+        }
+        // A folder the wildcard can't list now may be listable when it runs.
+        let long = "x".repeat(300);
+        assert!(refused(&format!("cat {long}/*/file")));
+        assert!(refused(&format!("cd {long}/* && ls")));
+        let locked = app.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::os::unix::fs::symlink(&game, locked.join("in")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(refused("chmod 755 locked && cat locked/*/file"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Ordinary wildcards in the project, and one in a folder the command makes, still go ahead.
+        for command in [
+            "cat src/*.rs",
+            "cd s* && cat *.rs",
+            "ls ./[[:alpha:]]*",
+            "cat src/[!x]ain.rs",
+            "rm -rf build/*",
+            "mkdir gen && cp src/* gen/ && ls gen/*",
+            "cd l* && ls",
+        ] {
+            assert!(!refused(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn bracket_expressions_and_windows_patterns_match_as_the_shell_does() {
+        for (pattern, name) in
+            [("l[[:alpha:]]nk", "link"), ("l[]i]nk", "link"), ("l[!x]nk", "link"), ("l[^x]nk", "link"), ("l[a-k]nk", "link"), ("l[]]nk", "l]nk"), ("x[", "x[")]
+        {
+            assert!(wildcard_matches(pattern, name), "{pattern} {name}");
+        }
+        for (pattern, name) in [("l[!i]nk", "link"), ("l[[:digit:]]nk", "link"), ("l[]x]nk", "link"), ("l[a-h]nk", "link")] {
+            assert!(!wildcard_matches(pattern, name), "{pattern} {name}");
+        }
+        // What isn't read exactly matches, since the check must not look away.
+        for pattern in ["l[[=i=]]nk", "l[[.i.]]nk", "l[[:bogus:]]nk", "l[z-a]nk", "l[!z-a]nk"] {
+            assert!(wildcard_matches(pattern, "link"), "{pattern}");
+        }
+        // cmd matches `lnk.*` to a name with no extension; a POSIX shell doesn't.
+        assert!(wildcard_matches(&shell_pattern("lnk.*", true), "lnk"));
+        assert!(wildcard_matches(&shell_pattern("LNK.*", true), "lnk.txt"));
+        assert!(!wildcard_matches(&shell_pattern("lnk.*", false), "lnk"));
     }
 
     #[cfg(unix)]
