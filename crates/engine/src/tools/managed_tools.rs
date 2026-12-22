@@ -630,7 +630,7 @@ fn native_lib(ctx: &Ctx<'_>, v: &Value) -> Result<NativeLib, ToolError> {
     let from_path = |p: &str| -> Result<NativeLib, ToolError> {
         let input = load_path(p, 2 << 30)?;
         let bin = craft_anything_formats::parse_binary(&input.bytes).map_err(|e| format_err(e, "an ELF, PE or Mach-O library"))?;
-        let mut exports: BTreeSet<String> = bin.exports.iter().map(|e| e.name.clone()).collect();
+        let mut exports: BTreeSet<String> = bin.exports.iter().map(|e| e.name.clone()).chain(bin.forwarded_exports.iter().map(|e| e.name.clone())).collect();
         // Mach-O exports carry a leading underscore.
         if matches!(bin.format, craft_anything_formats::Format::MachO) {
             exports = exports.into_iter().map(|e| e.strip_prefix('_').map(String::from).unwrap_or(e)).collect();
