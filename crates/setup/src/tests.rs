@@ -277,10 +277,11 @@ fn setup_keeps_the_settings_a_person_added_to_our_entry() {
     }
 }
 
-/// An entry on one line stays on one, and what isn't ours in it stays as it is written.
+/// An entry on one line stays on one, and what isn't ours in it stays as it is written, also when
+/// it is somewhere else in the file.
 #[test]
 fn setup_keeps_the_settings_in_a_one_line_yaml_entry() {
-    let old = "mcp_servers:\n  craft-anything: {env: {K: 'a, b', \"1\": no, command: x}, command: /old/craft-anything-cli, args: [mcp]} # mine\n";
+    let old = "keys: &keys {K: v}\nmcp_servers:\n  craft-anything: {env: {K: 'a, b', \"1\": no, command: x}, headers: *keys, command: /old/craft-anything-cli, args: [mcp]} # mine\n";
     let entry = serde_json::json!({"command": "/b/craft-anything-cli", "args": ["mcp"], "enabled": true});
     let hermes = clients(&Host::with_home("/h")).into_iter().find(|c| c.id == "hermes").unwrap();
     let want = old.replace("{env", "{enabled: true, env").replace("/old/craft-anything-cli", "\"/b/craft-anything-cli\"");

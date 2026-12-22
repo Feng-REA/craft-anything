@@ -445,9 +445,10 @@ fn merge_lines(text: &str, table: &str, name: &str, old: &Value, value: &Value) 
     let mut changed = value.as_object().cloned().unwrap_or_default();
     changed.retain(|k, v| old.get(k) != Some(v));
     if end == header + 1
+        && let Some(above) = lines.get(..header).map(|lines| lines.iter().map(|l| format!("{l}\n")).collect::<String>())
         && let Some((line, _)) = out.get_mut(header)
     {
-        let Some(new) = merge_inline(line, changed) else { return Ok(None) };
+        let Some(new) = merge_inline(&above, line, (table, name), changed) else { return Ok(None) };
         *line = new;
         return Ok(Some(format!("{bom}{}", join(&out))));
     }
@@ -482,15 +483,24 @@ fn merge_lines(text: &str, table: &str, name: &str, old: &Value, value: &Value) 
     Ok(Some(format!("{bom}{}", join(&out))))
 }
 
-/// `ours: {command: x, on: no} # c` with the `changed` fields set.
-fn merge_inline(line: &str, mut changed: Map<String, Value>) -> Option<String> {
+/// `ours: {command: x, on: no} # c`, the entry `table.name`, with the `changed` fields set. What is
+/// `above` it can hold the anchors its fields point to.
+fn merge_inline(above: &str, line: &str, (table, name): (&str, &str), mut changed: Map<String, Value>) -> Option<String> {
     let start = line.find('{')? + 1;
     let (mut fields, mut rest) = (Vec::new(), line.get(start..)?);
     loop {
-        // A field ends at the first sign before which it can be read by itself.
-        let (at, field) = rest.match_indices([',', '}']).find_map(|(at, _)| Some((at, parse(&format!("{{{}}}", rest.get(..at)?)).ok()?)))?;
+        // A field ends at the first sign before which it can be read: by itself, or after what is
+        // above when it points there.
+        let (at, entry) = rest.match_indices([',', '}']).find_map(|(at, _)| {
+            let field = rest.get(..at)?;
+            let entry = parse(&format!("{{{field}}}")).ok().or_else(|| {
+                let until = line.get(..line.len() - rest.len() + at).filter(|_| field.contains('*'))?;
+                Some(parse(&format!("{above}{until}}}")).ok()?[table][name].clone())
+            })?;
+            Some((at, entry))
+        })?;
         let text = rest.get(..at)?;
-        let ours = changed.keys().find(|k| field.get(k).is_some()).cloned().and_then(|k| changed.remove_entry(&k));
+        let ours = changed.keys().find(|k| entry.get(k).is_some()).cloned().and_then(|k| changed.remove_entry(&k));
         fields.push(match ours {
             Some((k, v)) => text.replace(text.trim(), &format!("{k}: {}", scalar(&v))),
             None => text.to_string(),
