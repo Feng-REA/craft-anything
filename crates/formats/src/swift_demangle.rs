@@ -2882,7 +2882,11 @@ fn func_text(ty: &N, labels: &[Option<String>], depth: usize) -> String {
             s.push_str(&render(result, depth + 1));
             s
         }
-        N::Generic { sig, ty } => format!("{}{}", render(sig, depth + 1), func_text(ty, labels, depth + 1)),
+        N::Generic { sig, ty } => {
+            // The parentheses of a function follow its signature at once, any other type after a space.
+            let gap = if matches!(**ty, N::Func { .. } | N::Generic { .. }) { "" } else { " " };
+            format!("{}{gap}{}", render(sig, depth + 1), func_text(ty, labels, depth + 1))
+        }
         other => render(other, depth + 1),
     }
 }

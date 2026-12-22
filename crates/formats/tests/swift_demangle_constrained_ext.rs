@@ -57,6 +57,9 @@ fn a_signature_names_as_many_parameters_as_it_declares() {
     // Each depth has a list of its own, and `z` is an empty one.
     assert_eq!(dm("$s4main4PairV1fyyqd__AA1PRd__r0__lF"), "main.Pair.f<A, B><A1 where A1: main.P>(A1) -> ()");
     assert_eq!(dm("$s4main1fyyxrz_lF"), "main.f<><A1>(A) -> ()");
+    // A type that isn't a function has a space before it.
+    assert_eq!(dm("$sxq_cr0_lu"), "<A, B>(B) -> A");
+    assert_eq!(dm("$sxq_cSgr0_lu"), "<A, B> ((B) -> A)?");
     // `swift-demangle` names the first 128 parameters of a depth.
     assert!(dm("$s4main1fyyxr126_lF").ends_with(", WE, XE>(A) -> ()"));
     assert!(dm("$s4main1fyyxr999_lF").ends_with(", WE, XE, ...>(A) -> ()"));
