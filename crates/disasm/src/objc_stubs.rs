@@ -21,7 +21,7 @@ const ARM64: [&[(u32, u32)]; 3] = [
     // adrp x1; ldr x1, [x1, selector]; adrp x16; ldr x16, [x16, objc_msgSend]; br x16
     &[(PAGE, 0x9000_0001), (OFFSET, 0xf940_0021), (PAGE, 0x9000_0010), (OFFSET, 0xf940_0210), (u32::MAX, 0xd61f_0200)],
     // For arm64e: …; adrp x17; add x17, x17, objc_msgSend; ldr x16, [x17]; braa x16, x17
-    &[(PAGE, 0x9000_0001), (OFFSET, 0xf940_0021), (PAGE, 0x9000_0011), (OFFSET, 0x9100_0231), (OFFSET, 0xf940_0230), (u32::MAX, 0xd71f_0a11)],
+    &[(PAGE, 0x9000_0001), (OFFSET, 0xf940_0021), (PAGE, 0x9000_0011), (OFFSET, 0x9100_0231), (u32::MAX, 0xf940_0230), (u32::MAX, 0xd71f_0a11)],
     // The short ones: …; b to the ordinary stub of objc_msgSend
     &[(PAGE, 0x9000_0001), (OFFSET, 0xf940_0021), (0xfc00_0000, 0x1400_0000)],
 ];
@@ -55,7 +55,7 @@ pub(crate) fn messages(img: &Image, mode: Mode, slots: &BTreeMap<u64, SlotInfo>)
         let mut consts = ArmConsts::default();
         while at < end {
             let Some(mut insn) = img.decode(at, false) else { break };
-            let Some(rest) = left.checked_sub(u64::from(insn.len)).filter(|_| insn.end() > at) else { break };
+            let Some(rest) = left.checked_sub(u64::from(insn.len)).filter(|_| insn.end() > at && insn.end() <= end) else { break };
             left = rest;
             at = insn.end();
             if mode == Mode::A64 {

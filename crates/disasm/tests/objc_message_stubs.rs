@@ -164,6 +164,7 @@ fn a_stub_that_does_something_else_gets_no_message() {
         ("half an address", with(&|s| s[3] = 0xb940_0210 | ((GOT as u32 & 0xfff) / 4) << 10)),
         ("something else first", with(&|s| s.insert(0, adrp(16)))),
         ("a jump to the pointer itself", vec![adrp(1), ldr(1, 1, REFS), branch(STUBS + 8, GOT)]),
+        ("the pointer in two steps", [selector(0), vec![0x9000_0011, 0x9100_0231 | 0xff8 << 10, 0xf940_0230 | 1 << 10, 0xd71f_0a11]].concat()),
         ("a jump to where code points", with(&|s| s.splice(2..4, [0x9000_0010, ldr(16, 16, SEND)]).for_each(drop))),
     ] {
         let (_, program) = analyze(arm64([stub, fast(1)], TEXTS));
@@ -173,6 +174,15 @@ fn a_stub_that_does_something_else_gets_no_message() {
     // The good one after it keeps its message.
     let (_, program) = analyze(arm64([with(&|s| s[4] = 0xd65f_03c0), fast(1)], TEXTS));
     assert_eq!(sent(&program), [None, LENGTH]);
+    // The section ends inside the jump of the second one, whose other half is in another section.
+    let (data, mut bin) = arm64([fast(0), fast(1)], TEXTS);
+    let stubs = bin.sections.iter_mut().find(|s| s.name == "__objc_stubs").unwrap();
+    let whole = Section { name: "__more".into(), ..stubs.clone() };
+    stubs.size = 32 + 18;
+    bin.sections.push(whole);
+    let (_, program) = analyze((data, bin));
+    assert_eq!(sent(&program), [WEIGH, None]);
+    assert!(incomplete(&program));
     // Code of this processor starts at every fourth byte.
     let (mut data, mut bin) = arm64([fast(0), fast(1)], TEXTS);
     let stubs = bin.sections.iter_mut().find(|s| s.name == "__objc_stubs").unwrap();
