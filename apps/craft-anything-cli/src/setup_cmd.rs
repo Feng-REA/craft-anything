@@ -80,13 +80,18 @@ pub fn setup(io: &mut Io<'_>, context: &crate::Context, a: &SetupArgs, f: Format
         Err(e) => return fail(io, &e, f),
     };
     let hermes = crate::ai_cmd::hermes_profile(context);
-    let req =
-        PlanRequest { clients: a.clients.clone(), all_detected: a.all_detected, command, include_skill: !a.no_skill, session_server: hermes.session_server };
+    let req = PlanRequest {
+        clients: a.clients.clone(),
+        all_detected: a.all_detected,
+        command,
+        include_skill: !a.no_skill,
+        session_server: hermes.session_server.clone(),
+    };
     let mut plan = match craft_anything_setup::plan(&host, &req) {
         Ok(p) => p,
         Err(e) => return fail(io, &e, f),
     };
-    if let Some(why) = hermes.conflict.filter(|_| plan.actions.iter().any(|a| a.client == "hermes")) {
+    if let Some(why) = hermes.note(&plan) {
         io.warning(&why);
         plan.notes.push(why);
     }
@@ -152,12 +157,7 @@ pub fn doctor(io: &mut Io<'_>, context: &crate::Context, a: &DoctorArgs, f: Form
     let host = context.host();
     let hermes = crate::ai_cmd::hermes_profile(context);
     let mut extra = crate::ai_cmd::doctor_checks(context);
-    if let Some(why) = hermes.conflict {
-        extra.push(
-            craft_anything_setup::Check::new("ai:hermes-profile", CheckStatus::Warn, why)
-                .fix("Use one mode for the Hermes AIs of this profile, or give them different profiles with -p in their arguments."),
-        );
-    }
+    extra.extend(hermes.check());
     let req = DoctorRequest { clients: a.clients.clone(), extra, session_server: hermes.session_server, ..DoctorRequest::default() };
     let report = craft_anything_setup::doctor(&host, &req);
     if human(f) {
