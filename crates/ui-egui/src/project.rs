@@ -1215,7 +1215,7 @@ fn checklist(ui: &mut Ui, steps: &[PlanStep], t: &Tokens, began: Option<std::tim
 pub struct Facts {
     pub root: PathBuf,
     /// craft.json as it was then: a running build changes it after the project was opened.
-    pub saved: Option<craft_anything_engine::workspace::Manifest>,
+    pub saved: Option<Box<craft_anything_engine::workspace::Manifest>>,
     /// A built website to open.
     pub site: bool,
     /// A built program to start.
@@ -1233,7 +1233,7 @@ impl Facts {
         let dir = ws.app_dir();
         let a = ws.assets();
         Facts {
-            saved: Workspace::open(&ws.root).ok().map(|w| w.manifest),
+            saved: Workspace::open(&ws.root).ok().map(|w| Box::new(w.manifest)),
             root: ws.root.clone(),
             site: rebuild::site_dir(&dir).is_some(),
             program: craft_anything_engine::outputs::launch_in(&dir, godot, cargo).is_some(),
