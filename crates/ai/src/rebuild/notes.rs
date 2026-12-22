@@ -145,9 +145,20 @@ pub fn retire(dir: &Path, discarded: &[Carried]) {
         // of any run even when it can't be removed.
         if std::fs::read(&taken).ok().and_then(|bytes| saved_left(&bytes)).is_some_and(|left| left == c.note) {
             crate::fsio::present(std::fs::remove_file(&taken), "Removing a discarded note");
-        } else if let Err(e) = std::fs::rename(&taken, &path) {
+        } else if let Err(e) = put_back(&taken, &path) {
             log::warn!("Couldn't put back the note {} in {} ({e})", c.id, dir.display());
         }
+    }
+}
+
+/// Return a note taken by mistake to its waiting name, unless a newer note took that name
+/// meanwhile: a hard link never replaces a file, so the newer note keeps its delivery.
+fn put_back(taken: &Path, path: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(taken, path) {
+        Ok(()) => std::fs::remove_file(taken),
+        // A file system without hard links: only a rename can return it.
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => std::fs::rename(taken, path),
+        Err(e) => Err(e),
     }
 }
 
@@ -306,6 +317,20 @@ mod tests {
         let discarded = [Carried { id: 1, note: note("old") }, Carried { id: 2, note: note("other") }];
         retire(&dir, &discarded);
         assert_eq!(take_uncarried(&dir, &[]), [note("new")], "only the exact discarded note goes");
+    }
+
+    #[test]
+    fn putting_a_note_back_never_replaces_a_newer_note_with_its_id() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = notes_dir(d.path());
+        let note = |text: &str| Left { text: text.into(), shown: text.into(), pictures: Vec::new(), added: Some(std::time::UNIX_EPOCH) };
+        hand_over(&dir, 1, "other", Some(&note("other"))).unwrap();
+        let taken = dir.join("1.discarded");
+        std::fs::rename(pending(&dir, 1), &taken).unwrap();
+        // Another process publishes a new note under the same id before the taken one returns.
+        hand_over(&dir, 1, "newer", Some(&note("newer"))).unwrap();
+        assert!(put_back(&taken, &pending(&dir, 1)).is_err());
+        assert_eq!(take_uncarried(&dir, &[]), [note("newer")]);
     }
 
     /// A note that can't be taken from its folder must not come back with a later run.
