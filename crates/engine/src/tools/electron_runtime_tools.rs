@@ -79,7 +79,7 @@ fn d_timeout() -> u64 {
     60
 }
 
-fn attach(ctx: &Ctx<'_>, endpoint: &Option<String>, dl: &Deadline) -> Result<Browser, ToolError> {
+fn attach(ctx: &mut Ctx<'_>, endpoint: &Option<String>, dl: &Deadline) -> Result<Browser, ToolError> {
     let ep = endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| web_common::engine_missing("no CDP endpoint was given"))?;
     Browser::resolve(ctx, Some(ep), &web_common::LaunchOptions { allow_launch: false, ..web_common::LaunchOptions::default() }, dl)
 }
@@ -133,7 +133,7 @@ fn js_electron_pages_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                 "url": web_common::sanitize_url(url),
                 "title": t.get("title").and_then(Value::as_str).unwrap_or_default(),
                 "is_renderer": !browser_only && is_electron_renderer(url),
-                "has_debugger": t.get("webSocketDebuggerUrl").is_some(),
+                "has_debugger": browser.endpoint.is_native() || t.get("webSocketDebuggerUrl").is_some(),
             })
         })
         .collect();

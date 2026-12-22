@@ -12,10 +12,12 @@
 
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::cancel::CancelToken;
+use craft_anything_platform::sync::Mutex;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Largest HTTP discovery response we accept (`/json/version`, `/json/list`).
@@ -33,29 +35,67 @@ const POLL: Duration = Duration::from_millis(200);
 // Endpoint
 
 /// A validated loopback CDP endpoint, e.g. `http://127.0.0.1:9222`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Endpoint {
     /// The canonical `http://host:port` with no trailing slash.
     pub origin: String,
     host: String,
     port: u16,
     addr: SocketAddr,
+    native: Option<Arc<NativeEndpoint>>,
 }
+
+/// Chrome's approval-gated browser socket. All page sessions share the approved connection.
+struct NativeEndpoint {
+    path: String,
+    client: Mutex<Option<CdpClient>>,
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint").field("origin", &self.origin).field("native", &self.native.is_some()).finish()
+    }
+}
+
+impl PartialEq for Endpoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.addr == other.addr && self.native.as_ref().map(|n| &n.path) == other.native.as_ref().map(|n| &n.path)
+    }
+}
+
+impl Eq for Endpoint {}
 
 impl Endpoint {
     pub fn port(&self) -> u16 {
         self.port
     }
+
+    pub fn is_native(&self) -> bool {
+        self.native.is_some()
+    }
+
+    fn native_client(&self, dl: &Deadline) -> Result<CdpClient, ToolError> {
+        let native = self.native.as_ref().ok_or_else(|| ToolError::internal("not a browser WebSocket endpoint"))?;
+        let mut root = native.client.lock().unwrap_or_else(PoisonError::into_inner);
+        if root.as_ref().is_none_or(|c| c.is_closed()) {
+            let target = WsTarget { addr: self.addr, host_header: format!("{}:{}", self.host, self.port), path: native.path.clone() };
+            let conn = WsConn::connect(&target, PAGE_MAX_MESSAGE, dl)
+                .map_err(|e| e.with_remediation("Check the browser’s remote-debugging setting and approve its connection request before the timeout."))?;
+            *root = Some(CdpClient::new(conn));
+        }
+        let client = root.as_ref().ok_or_else(|| ToolError::internal("browser connection was not initialized"))?;
+        Ok(client.shared(None))
+    }
 }
 
 fn endpoint_err(msg: impl Into<String>) -> ToolError {
-    ToolError::new(ErrorCode::BadSettings, msg).with_remediation(
-        "Give a loopback endpoint with an explicit port, e.g. http://127.0.0.1:9222, after starting the browser with --remote-debugging-port.",
-    )
+    ToolError::new(ErrorCode::BadSettings, msg)
+        .with_remediation("Give a loopback HTTP debugging endpoint or a browser WebSocket address from DevToolsActivePort.")
 }
 
 /// Parse a CDP endpoint. Only literal loopback hosts with an explicit port are accepted; no
-/// `localhost`, no LAN address, no https, no credentials, no path, query or fragment.
+/// `localhost`, no LAN address, no https, no credentials, query or fragment. Browser WebSocket paths
+/// identify approval-gated endpoints explicitly.
 pub fn parse_endpoint(url: &str) -> Result<Endpoint, ToolError> {
     let u = url.trim();
     if u.is_empty() {
@@ -64,8 +104,18 @@ pub fn parse_endpoint(url: &str) -> Result<Endpoint, ToolError> {
     if u.contains(['?', '#', '@']) || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(endpoint_err(format!("the CDP endpoint {u:?} must not contain credentials, a query, a fragment or spaces")));
     }
+    if let Some(rest) = u.strip_prefix("ws://") {
+        let (authority, path) = rest.split_once('/').ok_or_else(|| endpoint_err("the browser WebSocket address needs a path"))?;
+        let id = path
+            .strip_prefix("devtools/browser/")
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .ok_or_else(|| endpoint_err("expected a /devtools/browser/<id> WebSocket path"))?;
+        let mut endpoint = parse_endpoint(&format!("http://{authority}"))?;
+        endpoint.native = Some(Arc::new(NativeEndpoint { path: format!("/devtools/browser/{id}"), client: Mutex::new(None) }));
+        return Ok(endpoint);
+    }
     let Some(rest) = u.strip_prefix("http://") else {
-        return Err(endpoint_err(format!("the CDP endpoint {u:?} must start with http:// (plain, loopback)")));
+        return Err(endpoint_err(format!("the CDP endpoint {u:?} must start with http:// or ws:// (plain, loopback)")));
     };
     // Reject any path beyond a single trailing slash.
     let authority = match rest.split_once('/') {
@@ -81,7 +131,7 @@ pub fn parse_endpoint(url: &str) -> Result<Endpoint, ToolError> {
         .filter(|p| *p != 0)
         .ok_or_else(|| endpoint_err(format!("the CDP endpoint {u:?} has an invalid port")))?;
     let addr = loopback_addr(&host_raw, port)?;
-    Ok(Endpoint { origin: format!("http://{host_raw}:{port}"), host: host_raw, port, addr })
+    Ok(Endpoint { origin: format!("http://{host_raw}:{port}"), host: host_raw, port, addr, native: None })
 }
 
 /// Split `host:port` honouring `[ipv6]:port`. Returns (host, optional port text).
@@ -253,11 +303,20 @@ fn get_json(ep: &Endpoint, path: &str, dl: &Deadline) -> Result<Value, ToolError
 
 /// `GET /json/version`: browser product, protocol version and the browser-level WebSocket URL.
 pub fn json_version(ep: &Endpoint, dl: &Deadline) -> Result<Value, ToolError> {
+    if ep.is_native() {
+        let version = ep.native_client(dl)?.call("Browser.getVersion", json!({}), None, dl)?;
+        return Ok(json!({"Browser": version["product"], "Protocol-Version": version["protocolVersion"], "User-Agent": version["userAgent"]}));
+    }
     get_json(ep, "/json/version", dl)
 }
 
 /// `GET /json/list`: the debuggable targets.
 pub fn json_list(ep: &Endpoint, dl: &Deadline) -> Result<Vec<Value>, ToolError> {
+    if ep.is_native() {
+        let result = ep.native_client(dl)?.call("Target.getTargets", json!({}), None, dl)?;
+        let targets = result["targetInfos"].as_array().ok_or_else(|| ToolError::new(ErrorCode::GarbledOutput, "the browser returned no targetInfos"))?;
+        return Ok(targets.iter().map(|t| json!({"id": t["targetId"], "type": t["type"], "title": t["title"], "url": t["url"]})).collect());
+    }
     match get_json(ep, "/json/list", dl)? {
         Value::Array(a) => Ok(a),
         _ => Err(ToolError::new(ErrorCode::GarbledOutput, "the browser's /json/list answer was not an array")),
@@ -296,7 +355,7 @@ pub fn ws_target(ws_url: &str, ep: &Endpoint) -> Result<WsTarget, ToolError> {
     if port != ep.port() {
         return Err(endpoint_err(format!("the WebSocket URL is on port {port}, not the endpoint's port {}", ep.port())));
     }
-    Ok(WsTarget { addr, host_header: format!("{}:{port}", host_only(&host)), path: path.to_string() })
+    Ok(WsTarget { addr, host_header: format!("{host}:{port}"), path: path.to_string() })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -347,7 +406,7 @@ pub struct WsConn {
 impl WsConn {
     /// Open a WebSocket to `target`, performing the HTTP upgrade handshake, bounded by `dl`.
     pub fn connect(target: &WsTarget, max_message: usize, dl: &Deadline) -> Result<WsConn, ToolError> {
-        let ep = Endpoint { origin: String::new(), host: target.host_header.clone(), port: target.addr.port(), addr: target.addr };
+        let ep = Endpoint { origin: String::new(), host: target.host_header.clone(), port: target.addr.port(), addr: target.addr, native: None };
         let mut stream = connect_tcp(&ep, dl)?;
         let mut key_bytes = [0u8; 16];
         fill_random(&mut key_bytes);
@@ -578,9 +637,23 @@ fn message_too_big(max: usize) -> ToolError {
 // JSON-RPC over a WsConn
 
 /// A CDP command/event channel over one WebSocket. Buffers events seen while awaiting a reply.
-pub struct CdpClient {
+struct Transport {
     conn: WsConn,
     next_id: u64,
+}
+
+impl Transport {
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        id
+    }
+}
+
+pub struct CdpClient {
+    transport: Arc<Mutex<Transport>>,
+    shared: bool,
+    session: Option<String>,
     events: VecDeque<Value>,
     max_events: usize,
     dropped_events: u64,
@@ -609,7 +682,29 @@ pub struct CdpEvent {
 
 impl CdpClient {
     pub fn new(conn: WsConn) -> Self {
-        CdpClient { conn, next_id: 1, events: VecDeque::new(), max_events: 200_000, dropped_events: 0, answer_dialogs: false }
+        Self::from_transport(Arc::new(Mutex::new(Transport { conn, next_id: 1 })), false, None)
+    }
+
+    fn from_transport(transport: Arc<Mutex<Transport>>, shared: bool, session: Option<String>) -> Self {
+        CdpClient { transport, shared, session, events: VecDeque::new(), max_events: 200_000, dropped_events: 0, answer_dialogs: false }
+    }
+
+    fn shared(&self, session: Option<String>) -> Self {
+        Self::from_transport(self.transport.clone(), true, session)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.transport.lock().unwrap_or_else(PoisonError::into_inner).conn.closed
+    }
+
+    /// Attach on the approved browser socket; flattening routes page commands by sessionId.
+    fn attach(&mut self, target_id: &str, dl: &Deadline) -> Result<Self, ToolError> {
+        let result = self.call("Target.attachToTarget", json!({"targetId": target_id, "flatten": true}), None, dl)?;
+        let session = result["sessionId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolError::new(ErrorCode::GarbledOutput, "the browser did not return a target session"))?;
+        Ok(self.shared(Some(session.into())))
     }
 
     /// Answer every dialog the page opens by itself ([`dialog_answer`]) as soon as it's seen, so a
@@ -626,10 +721,14 @@ impl CdpClient {
     }
 
     /// Keep an event, answering it first when it's a dialog this client answers.
-    fn on_event(&mut self, v: Value) {
+    fn on_event(&mut self, v: Value, transport: &mut Transport) {
+        // A browser socket also receives events from other target sessions. Do not expose them
+        // or answer their dialogs on behalf of a page tool.
+        if self.shared && v["sessionId"].as_str() != self.session.as_deref() {
+            return;
+        }
         if self.answer_dialogs && v.get("method").and_then(Value::as_str) == Some(DIALOG_OPENING) {
-            let id = self.next_id;
-            self.next_id = self.next_id.wrapping_add(1);
+            let id = transport.next_id();
             let mut msg = json!({"id": id, "method": "Page.handleJavaScriptDialog", "params": dialog_answer(&v["params"])});
             if let (Some(s), Some(o)) = (v.get("sessionId").cloned(), msg.as_object_mut()) {
                 o.insert("sessionId".into(), s);
@@ -637,7 +736,7 @@ impl CdpClient {
             // The reply comes back as a stray id and is skipped. A send that fails leaves the page
             // waiting, and the caller's own deadline ends the wait as before.
             if let Ok(text) = serde_json::to_string(&msg) {
-                let _ = self.conn.send_text(&text, &Deadline::new(Duration::from_secs(5), CancelToken::default()));
+                let _ = transport.conn.send_text(&text, &Deadline::new(Duration::from_secs(5), CancelToken::default()));
             }
         }
         self.enqueue_event(v);
@@ -653,18 +752,24 @@ impl CdpClient {
 
     /// Send a command and wait for its reply, dispatching any events seen meanwhile into the queue.
     pub fn call(&mut self, method: &str, params: Value, session_id: Option<&str>, dl: &Deadline) -> Result<Value, ToolError> {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
+        let shared = self.transport.clone();
+        let mut transport = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = transport.next_id();
         let mut msg = json!({"id": id, "method": method, "params": params});
-        if let Some(s) = session_id
+        if let Some(s) = session_id.or(self.session.as_deref())
             && let Some(o) = msg.as_object_mut()
         {
             o.insert("sessionId".into(), json!(s));
         }
         let text = serde_json::to_string(&msg).map_err(|e| ToolError::internal(e.to_string()))?;
-        self.conn.send_text(&text, dl)?;
+        transport.conn.send_text(&text, dl)?;
         loop {
-            let raw = match self.conn.read_message(dl)? {
+            let raw = match transport.conn.read_message(dl).map_err(|mut e| {
+                if e.code == ErrorCode::TimedOut {
+                    e.message = format!("{method}: {}", e.message);
+                }
+                e
+            })? {
                 Some(r) => r,
                 None => return Err(ToolError::new(ErrorCode::EngineMissing, "the browser closed the connection before replying")),
             };
@@ -681,7 +786,7 @@ impl CdpClient {
             }
             // Anything else is an event or a reply to a different id: keep events, ignore stray replies.
             if v.get("method").is_some() {
-                self.on_event(v);
+                self.on_event(v, &mut transport);
             }
         }
     }
@@ -689,16 +794,18 @@ impl CdpClient {
     /// Pump incoming messages until the deadline passes, collecting events. Replies to prior
     /// commands are ignored. Used by observation windows.
     pub fn pump_until(&mut self, until: &Deadline) -> Result<(), ToolError> {
+        let shared = self.transport.clone();
+        let mut transport = shared.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if until.expired() {
                 return Ok(());
             }
-            match self.conn.read_message(until) {
+            match transport.conn.read_message(until) {
                 Ok(Some(raw)) => {
                     if let Ok(v) = serde_json::from_slice::<Value>(&raw)
                         && v.get("method").is_some()
                     {
-                        self.on_event(v);
+                        self.on_event(v, &mut transport);
                     }
                 }
                 Ok(None) => return Ok(()),
@@ -722,8 +829,46 @@ impl CdpClient {
     }
 
     pub fn close(&mut self, dl: &Deadline) {
-        self.conn.close(dl);
+        if let Some(session) = self.session.take() {
+            let _ = self.call("Target.detachFromTarget", json!({"sessionId": session}), None, dl);
+        } else if !self.shared {
+            self.transport.lock().unwrap_or_else(PoisonError::into_inner).conn.close(dl);
+        }
     }
+}
+
+impl Drop for CdpClient {
+    fn drop(&mut self) {
+        if self.session.is_some() {
+            self.close(&Deadline::new(Duration::from_secs(2), CancelToken::default()));
+        }
+    }
+}
+
+/// Open a page or renderer, using the same authorized browser socket in native mode.
+pub fn connect_target(ep: &Endpoint, target: &Value, max_message: usize, dl: &Deadline) -> Result<CdpClient, ToolError> {
+    if ep.is_native() {
+        let id = target["id"].as_str().ok_or_else(|| ToolError::new(ErrorCode::GarbledOutput, "the target has no id"))?;
+        return ep.native_client(dl)?.attach(id, dl);
+    }
+    let ws = target["webSocketDebuggerUrl"].as_str().ok_or_else(|| {
+        ToolError::new(ErrorCode::EngineMissing, "the target has no webSocketDebuggerUrl (another client may be attached)")
+            .with_remediation("Close other DevTools clients, or pick a different target.")
+    })?;
+    Ok(CdpClient::new(WsConn::connect(&ws_target(ws, ep)?, max_message, dl)?))
+}
+
+/// Send a browser-level command, retaining the approval-gated connection when present.
+pub fn browser_call(ep: &Endpoint, method: &str, params: Value, dl: &Deadline) -> Result<Value, ToolError> {
+    if ep.is_native() {
+        return ep.native_client(dl)?.call(method, params, None, dl);
+    }
+    let version = json_version(ep, dl)?;
+    let ws = version["webSocketDebuggerUrl"].as_str().ok_or_else(|| ToolError::new(ErrorCode::EngineMissing, "the browser has no debugger address"))?;
+    let mut client = CdpClient::new(WsConn::connect(&ws_target(ws, ep)?, 1 << 20, dl)?);
+    let result = client.call(method, params, None, dl);
+    client.close(dl);
+    result
 }
 
 fn cdp_error(method: &str, message: &str) -> ToolError {

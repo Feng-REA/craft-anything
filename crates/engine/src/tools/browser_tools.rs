@@ -1,6 +1,6 @@
 //! Browser tools over the Chrome DevTools Protocol (loopback CDP).
 //!
-//! Passive tools attach to a user-started browser (`--remote-debugging-port`) or, when asked,
+//! Passive tools attach to a user-started browser over loopback CDP or, when asked,
 //! launch a located Chromium headless; they observe only and never navigate, click or evaluate.
 //! The one active tool, [`web_walkthrough_record`], runs a scripted session and is consent-gated.
 //! Every connection is deadlined and cancellable, output is bounded, and captures are
@@ -22,7 +22,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "web_browser_connect",
             "Connect to a browser",
-            "Attach to a loopback CDP endpoint (a browser started with --remote-debugging-port) or launch a located Chromium headless, and report the product, protocol version and debuggable target count. A quick connectivity check before the other browser tools.",
+            "Attach to a loopback CDP endpoint (including a browser that requires the person’s approval) or launch a located Chromium headless, and report the product, protocol version and debuggable target count. A quick connectivity check before the other browser tools.",
             "Check Craft Anything can talk to a web browser for live inspection.",
             Toolset::Browser,
             Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
@@ -33,7 +33,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "web_pages_list",
             "List browser pages",
-            "List the debuggable targets (pages, workers, iframes) of a loopback CDP endpoint with their ids, kinds and origin-only URLs, plus the browser product and protocol version. Read-only discovery over HTTP; no WebSocket.",
+            "List the debuggable targets (pages, workers, iframes) of a loopback CDP endpoint with their ids, kinds and origin-only URLs, plus the browser product and protocol version. Read-only discovery over HTTP or the browser’s approved WebSocket connection.",
             "See which pages are open in a browser you can inspect.",
             Toolset::Browser,
             Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
@@ -152,7 +152,7 @@ fn d_timeout() -> u64 {
 
 /// How to obtain a browser; shared by every tool.
 pub(crate) fn resolve_browser(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     endpoint: Option<&str>,
     launch: bool,
     headless: bool,
@@ -186,7 +186,7 @@ pub(crate) fn window_deadline(ctx: &Ctx<'_>, watch_ms: u64, overall: &Deadline) 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectParams {
-    /// Loopback CDP endpoint, e.g. http://127.0.0.1:9222. Omit to launch a browser.
+    /// Loopback CDP endpoint or browser WebSocket address. Omit to launch a browser.
     #[serde(default)]
     pub cdp_endpoint: Option<String>,
     /// Launch a located Chromium when no endpoint is given.
@@ -210,7 +210,7 @@ fn web_browser_connect(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let p: ConnectParams = parse_params(params)?;
     let dl = deadline(ctx, p.timeout_secs)?;
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), p.launch, p.headless, p.no_sandbox, &dl)?;
-    let targets = cdp::json_list(&browser.endpoint, &dl).unwrap_or_default();
+    let targets = cdp::json_list(&browser.endpoint, &dl)?;
     let summary = format!(
         "Connected to {} ({}) at {}; {} debuggable target(s).",
         browser.product,
@@ -219,7 +219,7 @@ fn web_browser_connect(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         targets.len()
     );
     let ev = EvidenceBuilder::new("web_browser_connect", Subject { kind: "browser".into(), sha256: None, name: Some(browser.endpoint.origin.clone()) }, browser_env(ctx.session.clean_room(), &browser))
-        .params(json!({"cdp_endpoint": p.cdp_endpoint, "launched": browser.launched}))
+        .params(json!({"cdp_endpoint": browser.endpoint.origin, "launched": browser.launched}))
         .result(json!({"endpoint": browser.endpoint.origin, "product": browser.product, "protocol_version": browser.version, "launched": browser.launched, "targets": targets.len()}))
         .summary(summary)
         .confidence(Confidence::Observed)
@@ -248,13 +248,13 @@ pub struct ListTargetsParams {
     pub timeout_secs: u64,
 }
 
-fn target_row(t: &Value) -> Value {
+fn target_row(t: &Value, native: bool) -> Value {
     json!({
         "id": t.get("id").and_then(Value::as_str).unwrap_or_default(),
         "type": t.get("type").and_then(Value::as_str).unwrap_or_default(),
         "url": web_common::sanitize_url(t.get("url").and_then(Value::as_str).unwrap_or_default()),
         "title": t.get("title").and_then(Value::as_str).unwrap_or_default(),
-        "has_debugger": t.get("webSocketDebuggerUrl").is_some(),
+        "has_debugger": native || t.get("webSocketDebuggerUrl").is_some(),
     })
 }
 
@@ -265,7 +265,7 @@ fn web_pages_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
     // In the person's own browser only the study tab is listed, not their other tabs.
     let ours = |t: &&Value| browser.tab.as_deref().is_none_or(|id| t.get("id").and_then(Value::as_str) == Some(id));
-    let rows: Vec<Value> = targets.iter().filter(ours).take(2000).map(target_row).collect();
+    let rows: Vec<Value> = targets.iter().filter(ours).take(2000).map(|t| target_row(t, browser.endpoint.is_native())).collect();
     let pages = rows.iter().filter(|r| r["type"] == "page").count();
     let summary = format!("{} target(s) at {} ({} page(s)); {} {}.", rows.len(), browser.endpoint.origin, pages, browser.product, browser.version);
     let ev = EvidenceBuilder::new(
@@ -273,7 +273,7 @@ fn web_pages_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
         Subject { kind: "browser".into(), sha256: None, name: Some(browser.endpoint.origin.clone()) },
         browser_env(ctx.session.clean_room(), &browser),
     )
-    .params(json!({"cdp_endpoint": p.cdp_endpoint}))
+    .params(json!({"cdp_endpoint": browser.endpoint.origin}))
     .result(json!({"endpoint": browser.endpoint.origin, "product": browser.product, "protocol_version": browser.version, "targets": rows}))
     .summary(summary)
     .confidence(Confidence::Observed)

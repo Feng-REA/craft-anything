@@ -60,7 +60,7 @@ fn d_timeout() -> u64 {
 }
 
 fn connect(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     endpoint: Option<&str>,
     launch: bool,
     headless: bool,
