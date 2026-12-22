@@ -68,13 +68,18 @@ pub(crate) fn imports<'data, M: MachHeader>(file: &MachOFile<'data, M>, b: &mut 
     let endian = file.endian();
     let mut libraries = Vec::new();
     if let Ok(mut commands) = file.macho_load_commands() {
-        while let Ok(Some(command)) = commands.next() {
+        let mut next = commands.next();
+        while let Ok(Some(command)) = next {
             if links_library(command.cmd()) {
                 // The name comes after the command's own 24 bytes.
                 let name = command.dylib().ok().flatten().map(|d| d.dylib.name).filter(|name| name.offset.get(endian) >= 24);
                 let name = name.and_then(|name| command.string(endian, name).ok());
                 libraries.push(name.map(|n| String::from_utf8_lossy(n).into_owned()));
             }
+            next = commands.next();
+        }
+        if next.is_err() {
+            b.warnings.push("imports: a damaged load command hides the ones after it, and symbols or libraries with them".into());
         }
     }
     let two_level = file.macho_header().flags(endian) & macho::MH_TWOLEVEL != 0;
