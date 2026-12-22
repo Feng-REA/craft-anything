@@ -146,6 +146,11 @@ pub(crate) fn nothing_found_error(what: String, unlisted: &[(String, String)]) -
     }
 }
 
+/// What a tool says about files it couldn't read, as (path, reason), if any.
+pub(crate) fn unread_files_note(unread: &[(String, String)]) -> Option<String> {
+    (!unread.is_empty()).then(|| format!("{} file(s) couldn't be read, so what they hold is missing: {}", unread.len(), first_named(unread)))
+}
+
 /// A limitation naming the `.gitignore` files whose rules were skipped, if any.
 pub(crate) fn skipped_gitignores_limitation(skipped: &[(String, String)]) -> Option<Limitation> {
     if skipped.is_empty() {
@@ -820,15 +825,19 @@ pub(crate) fn require_read(inv: &Inventory) -> Result<(), ToolError> {
         .with_remediation("Check that the file is whole, for example that its download finished."))
 }
 
-/// A limitation naming the archives that couldn't be read, so what they hold is missing, if any.
-pub(crate) fn unread_limitation(inv: &Inventory) -> Option<Limitation> {
+/// Limitations naming the archives that couldn't be read and the files that couldn't be read out of
+/// one that could, so what they hold is missing.
+pub(crate) fn unread_limitations(inv: &Inventory) -> Vec<Limitation> {
     let unread = inv.containers.iter().filter_map(|c| {
         let path = c["path"].as_str()?.trim_end_matches("!/");
         Some((if path.is_empty() { inv.root.clone() } else { path.to_string() }, c["error"].as_str()?.to_string()))
     });
     let unread: Vec<_> = unread.collect();
     let message = || format!("{} archive(s) couldn't be read, so what they hold is missing: {}", unread.len(), first_named(&unread));
-    (!unread.is_empty()).then(|| Limitation::new("archives_not_read", message()))
+    let archives = (!unread.is_empty()).then(|| Limitation::new("archives_not_read", message()));
+    let files = inv.entries.iter().filter(|e| e.kind == "unread").map(|e| (e.path.clone(), e.note.clone().unwrap_or_default()));
+    let files = unread_files_note(&files.collect::<Vec<_>>()).map(|note| Limitation::new("unread_files", note));
+    archives.into_iter().chain(files).collect()
 }
 
 fn target_path(ctx: &Ctx<'_>, p: Option<&str>) -> Result<PathBuf, ToolError> {
@@ -926,8 +935,8 @@ fn core_archive_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         ));
     }
     lims.extend(unlisted_limitation(&unlisted));
-    let unread = unread_limitation(&inv);
-    let incomplete = inv.truncated || inv.unopened_nested > 0 || !unlisted.is_empty() || unread.is_some();
+    let unread = unread_limitations(&inv);
+    let incomplete = inv.truncated || inv.unopened_nested > 0 || !unlisted.is_empty() || !unread.is_empty();
     lims.extend(unread);
     lims.push(Limitation::new("no_disk_images", "Disk images (DMG), installers (PKG/MSI) and compressed tarballs are listed as single files, not opened."));
     let mut coverage = Coverage::page(page.len() as u64, total as u64, p.offset as u64);
@@ -1186,7 +1195,7 @@ fn core_archives_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     .result(d)
     .summary(summary)
     .confidence(Confidence::Derived);
-    let mut lims: Vec<Limitation> = [&l, &r].into_iter().filter_map(unread_limitation).collect();
+    let mut lims: Vec<Limitation> = [&l, &r].into_iter().flat_map(unread_limitations).collect();
     if l.truncated || r.truncated {
         lims.push(Limitation::new("truncated", "One inventory was cut short by a limit; files beyond it are not compared."));
     }
@@ -1576,6 +1585,28 @@ mod tests {
         // A list cut short isn't a complete one either.
         let cut = call(&e, "core_archive_show", json!({"path": good, "max_entries": 1})).unwrap();
         assert_eq!(cut["coverage"]["status"], "partial", "{cut}");
+    }
+
+    /// An ASAR starts with its list of files, so half a download still has that. The files whose
+    /// bytes are missing read as removed in the comparison with the whole archive.
+    #[test]
+    fn a_listed_file_whose_bytes_are_missing_isnt_a_removed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(crate::testing::session());
+        let inner = fx::zip_stored(&[("a.txt", b"hello")]);
+        let asar = fx::asar(&[("main.js", b"1"), ("inner.zip", &inner)]);
+        let (whole, cut) = (dir.path().join("whole.asar"), dir.path().join("cut.asar"));
+        std::fs::write(&whole, &asar).unwrap();
+        std::fs::write(&cut, &asar[..asar.len() - 5]).unwrap();
+        let answers = [json!({"left": whole, "right": cut}), json!({"left": cut, "right": whole})].map(|p| call(&e, "core_archives_compare", p).unwrap());
+        for compared in &answers {
+            assert_eq!(compared["result"]["counts"], json!({"added": 0, "removed": 0, "changed": 0, "moved": 0, "unchanged": 1}), "{compared}");
+        }
+        for evidence in answers.into_iter().chain([call(&e, "core_archive_show", json!({"path": cut})).unwrap()]) {
+            let said = evidence["limitations"].as_array().unwrap().iter().find(|l| l["code"] == "unread_files");
+            assert!(said.is_some_and(|l| l["message"].as_str().unwrap().contains("inner.zip (")), "{evidence}");
+            assert_eq!(evidence["coverage"]["status"], "partial", "{evidence}");
+        }
     }
 
     #[test]

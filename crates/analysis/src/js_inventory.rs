@@ -402,11 +402,13 @@ impl<'c> Inventorier<'c> {
     }
 }
 
-/// Whether a path is inside an archive that `inv` has but that couldn't be read, so nothing is known
-/// of it on that side.
-fn in_unread_archive(inv: &Inventory) -> impl Fn(&str) -> bool {
-    let unread: BTreeSet<&str> = inv.containers.iter().filter(|c| c["error"].is_string()).filter_map(|c| c["path"].as_str()).collect();
-    move |path| path.match_indices("!/").any(|(at, mark)| path.get(..at + mark.len()).is_some_and(|archive| unread.contains(archive)))
+/// Whether `inv` has a file at a path, or an archive around it, that couldn't be read, so nothing is
+/// known of it on that side.
+fn unread_in(inv: &Inventory) -> impl Fn(&str) -> bool {
+    let files: BTreeSet<&str> = inv.entries.iter().filter(|e| e.kind == "unread").map(|e| e.path.as_str()).collect();
+    let archives = inv.containers.iter().filter(|c| c["error"].is_string()).filter_map(|c| c["path"].as_str()?.strip_suffix("!/"));
+    let archives: BTreeSet<&str> = files.iter().copied().chain(archives).collect();
+    move |path| files.contains(path) || path.match_indices("!/").any(|(at, _)| path.get(..at).is_some_and(|archive| archives.contains(archive)))
 }
 
 /// Compare two inventories by path and content.
@@ -421,7 +423,7 @@ pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Val
     // Where a file may have moved: the right's new paths by content, each taken once, so two
     // copies don't both move to one file (#283).
     let mut move_to: BTreeMap<&str, std::collections::VecDeque<&str>> = BTreeMap::new();
-    let (unknown_left, unknown_right) = (in_unread_archive(l), in_unread_archive(r));
+    let (unknown_left, unknown_right) = (unread_in(l), unread_in(r));
     for x in rm.values().filter(|x| !lm.contains_key(x.path.as_str()) && !unknown_left(&x.path)) {
         if let Some(h) = x.sha256.as_deref() {
             move_to.entry(h).or_default().push_back(x.path.as_str());
