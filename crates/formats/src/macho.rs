@@ -55,10 +55,11 @@ fn links_library(cmd: u32) -> bool {
     matches!(cmd, 0xc | 0x20 | 0x8000_0018 | 0x8000_001f | 0x8000_0023)
 }
 
-/// The library a symbol's ordinal stands for. 0 is the file itself, 0xff the main program, and 0xfe
-/// every library, unless the file links so many that it is one of them.
-fn library_at(libraries: &[Option<String>], ordinal: usize) -> Option<String> {
-    if (1..0xff).contains(&ordinal) { libraries.get(ordinal - 1).cloned().flatten() } else { None }
+/// The library a symbol's ordinal stands for, in a file whose symbols name their library
+/// (`MH_TWOLEVEL`). 0 is the file itself, 0xff the main program, and 0xfe every library, unless the
+/// file links so many that it is one of them.
+fn library_at(libraries: &[Option<String>], two_level: bool, ordinal: usize) -> Option<String> {
+    if two_level && (1..0xff).contains(&ordinal) { libraries.get(ordinal - 1).cloned().flatten() } else { None }
 }
 
 /// Add the undefined symbols as imports. A library that can't be told costs only that detail:
@@ -69,7 +70,9 @@ pub(crate) fn imports<'data, M: MachHeader>(file: &MachOFile<'data, M>, b: &mut 
     if let Ok(mut commands) = file.macho_load_commands() {
         while let Ok(Some(command)) = commands.next() {
             if links_library(command.cmd()) {
-                let name = command.dylib().ok().flatten().and_then(|d| command.string(endian, d.dylib.name).ok());
+                // The name comes after the command's own 24 bytes.
+                let name = command.dylib().ok().flatten().map(|d| d.dylib.name).filter(|name| name.offset.get(endian) >= 24);
+                let name = name.and_then(|name| command.string(endian, name).ok());
                 libraries.push(name.map(|n| String::from_utf8_lossy(n).into_owned()));
             }
         }
@@ -91,7 +94,7 @@ pub(crate) fn imports<'data, M: MachHeader>(file: &MachOFile<'data, M>, b: &mut 
             continue;
         };
         let ordinal = usize::from(symbol.n_desc(endian) >> 8);
-        let library = if two_level { library_at(&libraries, ordinal) } else { None };
+        let library = library_at(&libraries, two_level, ordinal);
         b.imports.push(Import { name: String::from_utf8_lossy(name).into_owned(), library, ordinal: None, slot: None });
     }
     if undefined.next().is_some() {
@@ -341,8 +344,7 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
                     continue;
                 }
                 let Some((name, desc)) = sym_name(sym) else { continue };
-                let ord = usize::from(desc >> 8);
-                let library = library_at(&dylib_ordinals, ord);
+                let library = library_at(&dylib_ordinals, header_flags & macho::MH_TWOLEVEL != 0, usize::from(desc >> 8));
                 b.import_slots.push(ImportSlot { addr: s.addr.wrapping_add(i as u64 * entsize), name, library, kind });
             }
         }

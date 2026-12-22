@@ -6,8 +6,8 @@ const OBJECT: u32 = 1;
 const DYLIB: u32 = 6;
 const TWO_LEVEL: u32 = 0x80;
 
-/// The second library's load command puts its name outside itself.
-const LIBRARIES: [(&str, u32); 3] = [("/lib/one.dylib", 24), ("/lib/two.dylib", 0x1000), ("/lib/three.dylib", 24)];
+/// Two load commands say their name is where it can't be: outside the command, and in its fields.
+const LIBRARIES: [(&str, u32); 4] = [("/lib/one.dylib", 24), ("/lib/two.dylib", 0x1000), ("/lib/three.dylib", 24), ("/lib/four.dylib", 8)];
 
 /// A file that defines `_own`, leaves these symbols undefined (name, library ordinal, value), and
 /// links these libraries (name, where the load command says the name is).
@@ -58,14 +58,23 @@ fn imports(b: &Binary) -> Vec<(&str, Option<&str>)> {
 fn every_undefined_symbol_is_an_import_whatever_its_library_ordinal() {
     for layout in LAYOUTS {
         for (flags, one, three) in [(TWO_LEVEL, Some("/lib/one.dylib"), Some("/lib/three.dylib")), (0, None, None)] {
-            let undefined =
-                [("_in_itself", 0), ("_in_one", 1), ("_in_two", 2), ("_in_three", 3), ("_in_any", 0xfe), ("_in_the_program", 0xff), ("_past_the_last", 4)];
+            let undefined = [
+                ("_in_itself", 0),
+                ("_in_one", 1),
+                ("_in_two", 2),
+                ("_in_three", 3),
+                ("_in_four", 4),
+                ("_in_any", 0xfe),
+                ("_in_the_program", 0xff),
+                ("_past_the_last", 5),
+            ];
             let binary = parse_binary(&macho(layout, DYLIB, flags, &LIBRARIES, &undefined.map(|(name, ordinal)| (name, ordinal, 0)))).unwrap();
             let expected = [
                 ("_in_itself", None),
                 ("_in_one", one),
                 ("_in_two", None),
                 ("_in_three", three),
+                ("_in_four", None),
                 ("_in_any", None),
                 ("_in_the_program", None),
                 ("_past_the_last", None),
