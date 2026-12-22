@@ -1994,6 +1994,9 @@ Owner: open · Status: in progress
       questions (Codex, OpenCode and the other agents that can't be held to reading), and which
       AIs can, instead of refusing only after it's sent (#1695)
       — claimed: justinjohn0306, branch bugfix/r2.2-just-ask-says-first
+- [x] Offer Claude Opus 5.6 (`claude-opus-5-6`) in Claude Code's model list and where the API's live
+      list can't be fetched, and price it ($4 / $20 per million tokens, cache reads $0.20)
+      — claimed: himynamecore-pixel, branch feature/r2.2-claude-opus-5-6
 
 ### R2.4 Runtime study for apps and games (with consent)
 Owner: maintainers · Status: in progress
