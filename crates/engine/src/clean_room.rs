@@ -7,7 +7,7 @@
 //! a window, the controls on its screen, a recorded run, a phone's screen. Every other tool, a
 //! plugin's included, needs Deep mode, so a new tool is Deep-only until it's added here.
 
-use crate::{Availability, ToolSpec, Toolset};
+use crate::Availability;
 use craft_anything_evidence::{ErrorCode, ToolError};
 
 /// The tools that run in Clean room, by id. Tools of the AI and setup layers are listed here too.
@@ -154,20 +154,20 @@ const REASON: &str = "This looks inside the original (its code, files or page so
 const PLUGIN_REASON: &str = "This tool comes from a plugin. Clean room runs none of them, because it can't tell what a plugin reads.";
 const REMEDIATION: &str = "Turn on Deep mode: the switch in the title bar or Settings, `settings_set deep_mode true`, or `--deep` on the CLI.";
 
-fn reason(spec: &ToolSpec) -> &'static str {
-    if matches!(spec.toolset, Toolset::Custom(_)) { PLUGIN_REASON } else { REASON }
+fn reason(plugins: bool) -> &'static str {
+    if plugins { PLUGIN_REASON } else { REASON }
 }
 
-/// Why `spec` can't run in this mode, if it can't.
-pub(crate) fn availability(spec: &ToolSpec, clean_room: bool) -> Option<Availability> {
-    (clean_room && !allows(spec.id)).then(|| Availability::no(reason(spec), REMEDIATION))
+/// Why `id`, which is a plugin's or not, can't run in this mode, if it can't.
+pub(crate) fn availability(id: &str, plugins: bool, clean_room: bool) -> Option<Availability> {
+    (clean_room && !allows(id)).then(|| Availability::no(reason(plugins), REMEDIATION))
 }
 
 /// The error for a tool Clean room doesn't run; `details.reason` is `clean_room`.
-pub(crate) fn refusal(spec: &ToolSpec) -> ToolError {
-    ToolError::new(ErrorCode::FeatureMissing, reason(spec))
+pub(crate) fn refusal(id: &str, plugins: bool) -> ToolError {
+    ToolError::new(ErrorCode::FeatureMissing, reason(plugins))
         .with_remediation(REMEDIATION)
-        .with_details(serde_json::json!({"reason": "clean_room", "tool": spec.id}))
+        .with_details(serde_json::json!({"reason": "clean_room", "tool": id}))
 }
 
 /// How a report names the mode its findings were made in.
@@ -197,8 +197,6 @@ mod tests {
 
     #[test]
     fn looking_inside_needs_deep_mode() {
-        let r = crate::Registry::with_all_tools();
-        let spec = |id| r.get(id).unwrap();
         for id in [
             "core_target_open",
             "core_target_triage",
@@ -209,23 +207,44 @@ mod tests {
             "game_archives_list",
         ] {
             assert!(!allows(id), "{id} reads the original");
-            assert!(availability(spec(id), true).is_some_and(|a| !a.available));
-            assert!(availability(spec(id), false).is_none(), "Deep mode runs {id}");
+            assert!(availability(id, false, true).is_some_and(|a| !a.available));
+            assert!(availability(id, false, false).is_none(), "Deep mode runs {id}");
         }
-        assert!(availability(spec("web_site_capture"), true).is_none());
-        assert!(is_refusal(&refusal(spec("native_functions_list"))));
+        assert!(availability("web_site_capture", false, true).is_none());
+        assert!(is_refusal(&refusal("native_functions_list", false)));
     }
 
-    /// A plugin's tool isn't said to look inside the original, which nobody here knows.
+    /// A plugin's tool isn't said to look inside the original, which nobody here knows, whatever
+    /// group its plugin has the id of.
     #[test]
     fn a_plugins_tool_is_refused_for_being_a_plugins() {
-        let r = crate::Registry::with_all_tools();
-        let own = *r.get("native_functions_list").unwrap();
-        let plugins = ToolSpec { id: "specs_read", toolset: Toolset::Custom("specs"), ..own };
-        let said = |spec| (refusal(spec).message, availability(spec, true).unwrap().reason.unwrap());
-        let ((error, reason), (own_error, _)) = (said(&plugins), said(&own));
-        assert!(error.contains("plugin") && error == reason && is_refusal(&refusal(&plugins)), "{error}");
-        assert!(!own_error.contains("plugin"), "{own_error}");
+        use crate::registry::{RuntimeTool, custom_toolset};
+        fn read(_: &mut crate::Ctx<'_>, _: serde_json::Value) -> Result<crate::ToolOutput, ToolError> {
+            Ok(crate::ToolOutput::Value(serde_json::Value::Null))
+        }
+        let tool = |id: &str, group: &str| RuntimeTool {
+            id: id.into(),
+            title: "Read".into(),
+            summary: "Read a specification.".into(),
+            beginner: "Read a specification.".into(),
+            toolset: custom_toolset(group).unwrap(),
+            effects: crate::Effects::READ_ONLY,
+            requires: crate::Requires::Nothing,
+            schema: serde_json::json!({"type": "object"}),
+            run: read,
+        };
+        let mut s = crate::testing::session();
+        s.settings.deep_mode = false;
+        let e = crate::Engine::shared_with(s, Vec::new(), vec![tool("specs_read", "specs"), tool("core_specs_read", "core")]);
+        let said = |id: &str| {
+            let reason = e.availability(e.registry().get(id).unwrap(), &e.session()).reason.unwrap();
+            let error = e.call(id, serde_json::json!({}), crate::CallOptions::new(crate::Caller::Cli)).unwrap_err();
+            assert!(is_refusal(&error) && error.message == reason, "{error:?}");
+            reason
+        };
+        for (id, plugins) in [("specs_read", true), ("core_specs_read", true), ("native_functions_list", false)] {
+            assert_eq!(said(id).contains("plugin"), plugins, "{id}");
+        }
     }
 
     #[test]
