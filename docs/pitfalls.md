@@ -544,6 +544,12 @@ found; "Built by" then fell back to "Claude Code on github.com-work", an `~/.ssh
 for a second GitHub key, read as a computer to build on. Look programs up and start them with
 `which::search_path` (`Process` and `Launch` do), and leave git servers out of SSH hosts.
 
+**A folder name that stopped meaning one product.** Any file under a folder named `claude.app`
+was taken for the Claude desktop app. Claude Code 2.1.349's macOS installer began keeping each
+version in its own `claude.app` (`versions/bundles/<version>@<hash>/claude.app`) and linking
+`~/.local/bin/claude` there, so every Claude Code install was refused as the desktop app (#3046).
+A check by name needs the surrounding folders too, and a test with the other product's real path.
+
 **Found on Windows, but "isn't on your PATH" when run.** npm installs Gemini CLI, Codex and often
 Claude Code as `gemini.cmd`-style shims; `which` finds them through `PATHEXT`, but Rust starts
 only `.exe` files by bare name, so every build failed (#18). Through `cmd.exe` a prompt with line
@@ -1082,6 +1088,12 @@ the reference pictures and checked screenshot files on every repaint, and read t
 files on every frame a build event arrived; on a slow or network drive the window would freeze.
 Drawing reads only memory: anything from disk is read on a worker when something changes, and
 the screen shows the last result.
+
+**A saved status shown as the live one.** The Project screen reads the project from disk when a
+run starts and again when it ends. A follow-up to a Ready project kept that Ready in memory for
+the whole run, so the chip said Ready, all four stages said Done and the last run's plan said
+"Stopped here" while the builder worked (#3096). What a screen shows about a run that is going
+follows the run's own events; a saved status speaks only for a run that has ended.
 
 **A non-blocking read that falls back to defaults.** The app read the person's settings with
 `try_session().unwrap_or_default()` at startup, so a busy engine meant Clean room and no AI, and

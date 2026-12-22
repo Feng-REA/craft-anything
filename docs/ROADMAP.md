@@ -563,9 +563,17 @@ Every round spends the person's money or quota. One that can't do anything shoul
       `--max-budget-usd` and a turn it ends there asks on the same card, and an agent with no cap
       of its own is said in the feed, the limits card, the project page and Settings to be checked
       between turns, one of which may go over
-- [ ] Hold a coding agent run over SSH to the limit: ask the agent on the other computer what it
-      is billed to (its sign-in check, run over ssh) and hold it as a local one. Until then the
-      project page, Settings and the feed say the limit doesn't hold it
+- [x] Hold a coding agent run over SSH to the limit: ask the agent on the other computer what it
+      is billed to (its sign-in check, run over ssh) and hold it as a local one. Claude Code and
+      Codex answer with the same status check as a local one: an API-key answer counts its reported
+      spending against the project's limit (Claude Code also gets what is left as
+      `--max-budget-usd`), a plan answer doesn't, and an unreadable answer leaves the build unheld
+      and says so in the feed; Codex's host config is read first, so another provider's build is
+      unknown rather than counted as a plan; a signed-out Claude Code stops before it starts, as
+      locally, while a signed-out Codex leaves its own error because it may use another provider's
+      key. The project page and Settings say which remote builders are checked, and the feed
+      distinguishes an agent that can't be asked from an answer it couldn't read — branch
+      bugfix/r5.3-ssh-spending-limit
 - [x] Send an output bound on OpenAI-compatible services, so an answer can't run past the size
       its spending hold priced: every request to a remote one (OpenAI, Gemini, OpenRouter and any
       other service) carries the request's bound as `max_tokens` (`max_completion_tokens` at
@@ -2537,8 +2545,13 @@ Gaps found while using the app for real projects.
       run against real process groups, but not on a Mac with Brave
       — claimed: justinjohn0306, branch bugfix/r2.9-browser-ends-with-app (stopping private browsers)
 - [ ] Investigate the Brave Helper crash on launch (#810); needs macOS reproduction
-- [ ] Check whether a private browser outlives an abrupt exit on Windows (its Job Object may not
-      be killed when closed); add a watcher there if it does
+- [x] Check whether a private browser outlives an abrupt exit on Windows (its Job Object may not
+      be killed when closed); add a watcher there if it does. It did: a killed `web-site-open` run
+      left all 12 of Chromium's processes and the profile. The watcher now runs on Windows too: it
+      stops the child's process tree and every process running on the profile (which also finds a
+      browser the first process handed off to), then deletes the profile. Windows unit tests and
+      the same killed run, live
+      — claimed: DanielDiazTortolero, branch bugfix/r2.9-windows-browser-ends-with-app
 - [ ] Claude Code's Ultracode switch (a setting, not an effort level; the effort environment
       variable we use can't turn it on)
 - [x] A model the list doesn't offer (`opusplan`, `[1m]` variants, one another harness serves) can
@@ -3096,8 +3109,19 @@ per PR.
 An open lane: anyone may take these at any time.
 
 ### R3.3 Frida sessions for real
-Owner: open · Status: todo
-- [ ] Replace the in-memory session bookkeeping with real attach, resume and detach
+Owner: open · Status: in progress
+- [x] Replace the in-memory session bookkeeping with real attach, resume and detach: a session is
+      one live `frida` console (stdin a pipe we own; its last 20 000 lines, at most 16 MiB, kept) that attaches or spawns paused
+      (`--pause --kill-on-exit`); scripts load from one file it reloads (auto-reload off), each step
+      ends at a marker the console echoes, `frida_session_continue` sends `%resume`,
+      `frida_session_show` returns what hooks printed since the last look, and ending it exits the
+      console (a spawned program ends, an attached one is detached). Verified live with Frida 17.30.1
+      on Linux x64 (spawn of /bin/sleep; attach refused with Frida's reason) — branch
+      feature/r3.3-frida-sessions
+- [ ] Try a live session on a phone over USB and on a remote frida-server, and attach to a running
+      process where ptrace is allowed (the Linux container used had no ptrace permission)
+- [ ] Unload one script without running the session's other scripts again (Frida's console loads
+      them as one; a runner of our own on Frida's API would keep them apart)
 - [x] The Frida and adb output parsers cut a 64 KiB line at a byte index, so a multibyte character
       at the boundary keeps the whole line; cut at a character boundary and test both (#1095
       follow-up) — a shared `capped_line` helper walks back to a character boundary; regression
@@ -3429,10 +3453,13 @@ Owner: open · Status: in progress
       bounded and never panicking on hostile input (#175, first of three PRs)
       - claimed: ilijachrchev, branch feature/175-wasm-decode
       `disasm::wasm::decode_module`; not reachable from a tool yet (the third PR below).
-- [ ] Build WebAssembly basic blocks and a control-flow graph from the decoded bodies (block,
+- [x] Build WebAssembly basic blocks and a control-flow graph from the decoded bodies (block,
       loop, if/else, br, br_if, br_table, the br_on family, try_table and legacy try/catch), and
       a call graph from direct calls, with calls to imports kept as edges to the import (#175,
       second PR). Exception edges from `try_table` catches are not decoded as branches yet.
+      - claimed: AlexJoaquimPereira, branch feature/r3.11-wasm-cfg
+      `disasm::wasm::analyze_module`; handler targets are recorded on constructs, not CFG edges
+      yet. Not reachable from a tool yet (the third PR below).
 - [ ] List and show WebAssembly functions through the existing native function tools in Clean
       room, with honest coverage and no pseudo-C at first (#175, third PR); until then
       `image::mode_for` still maps WebAssembly to no mode.
@@ -3445,6 +3472,9 @@ Owner: open · Status: in progress
 - [x] Keep quoted Flutter marker strings as weak hints without identifying an unrelated native
       program as Flutter or directing the reader to its supposed Dart code (#2738).
       — claimed: Afloat16, branch bugfix/r3.12-flutter-marker-triage
+- [x] Look up demangled names once per native function search instead of rescanning the symbol
+      inventory for every function, preserving the first alias, user names and returned evidence (#2743).
+      — claimed: Afloat16, branch bugfix/r3.12-native-search-symbol-lookup
 - [x] Read Python 3.14 marshal TYPE_SLICE (`:`) as a non-sequence value (`Value::Other`) instead of a 3-element sequence, so slice constants are no longer mistaken for tuples.
       — claimed: Chr0mium24, branch bugfix/r3.12-python-3-14-slices-type-slice-are-exposed-as
 - [ ] Read released Python 3.15 bytecode and its marshal frozen-dictionary constants,
