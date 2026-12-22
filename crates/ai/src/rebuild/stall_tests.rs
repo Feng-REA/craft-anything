@@ -3,6 +3,64 @@ use crate::agent::tests::{Scripted, turn};
 use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
 use crate::model::{Block, ChatModel, Delta, Msg, Stop, StopReason, TurnRequest, TurnResult};
 
+#[test]
+fn offline_builder_does_not_offer_an_old_site() {
+    // The switch is process-wide. Run the scenario in a child so other tests keep normal builds.
+    if std::env::var_os("CRAFT_ANYTHING_ISOLATED_BUILD").is_none() {
+        let run = craft_anything_platform::Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", "rebuild::tests::stall::offline_builder_does_not_offer_an_old_site"])
+            .env("CRAFT_ANYTHING_ISOLATED_BUILD", "unavailable")
+            .timeout(Duration::from_secs(60))
+            .run()
+            .unwrap();
+        assert!(run.success && run.stdout_text().contains("1 passed"), "{} {}", run.stdout_text(), run.stderr_text());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Old site", "Build a website", TargetRef::None).unwrap();
+    std::fs::create_dir_all(ws.app_dir().join("dist")).unwrap();
+    std::fs::write(ws.app_dir().join("dist/index.html"), "old").unwrap();
+    ws.manifest.checks.push(CheckResult::new(CheckResult::BUILD, 1, true, "Built before isolation"));
+    ws.save().unwrap();
+    let mut worker = check_worker(&ws, false);
+    let registry = worker.engine.registry();
+    let command = registry.get("build_command_run").unwrap();
+    assert!(command.summary.contains("node --run build") && !command.summary.contains("npm install"));
+    assert_eq!(registry.input_schema(command)["properties"]["command"]["enum"], json!(["node --run build"]));
+    let seen = Arc::default();
+    let model = Scripted { turns: [turn(vec![Block::Text { text: "The check passed.".into() }], StopReason::EndTurn)].into(), seen: Arc::clone(&seen) };
+    let slot =
+        ModelSlot { name: "Scripted".into(), model: Box::new(model), local: true, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
+    let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
+    let entry = crate::BackendEntry {
+        config: crate::BackendConfig {
+            name: "Scripted".into(),
+            kind: BackendKind::OpenaiCompatible,
+            model: "scripted".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
+        options: Default::default(),
+    };
+    let result = worker.run(&mut ws, entry, Some(api), None, super::super::KeptHistory::default(), &RunOptions::default());
+    let requests = seen.lock().unwrap();
+    let prompt = requests[0].iter().map(Msg::text).collect::<String>();
+    assert!(prompt.contains("node --run build") && !prompt.contains("npm install"), "{prompt}");
+    assert_eq!(requests.len(), 1, "no retries to produce output the tool discards");
+    assert!(result.unwrap_err().message.contains("preview"));
+    let mut reopened = Workspace::open(&ws.root).unwrap();
+    assert!(!reopened.manifest.awaiting_check && !reopened.manifest.checks.last().unwrap().passed);
+    assert!(preview(&reopened).is_err());
+    let opts = CallOptions::new(Caller::Cli).with_consent(craft_anything_engine::Consent::Granted);
+    assert_eq!(worker.engine.call("project_preview", json!({"project": ws.root}), opts).unwrap_err().code, ErrorCode::NotSupported);
+    assert_eq!(std::fs::read_to_string(ws.app_dir().join("dist/index.html")).unwrap(), "old");
+    reopened.manifest.checks.push(CheckResult::new(CheckResult::BUILD, 3, false, "Build failed"));
+    assert!(preview(&reopened).is_err());
+    reopened.manifest.checks.push(CheckResult::new(CheckResult::BUILD, 4, true, "Built normally"));
+    assert!(preview(&reopened).is_ok());
+}
+
 /// A kind whose one check always says the build isn't there yet (as a website with an empty
 /// app/ does, #736). The builder is scripted to answer every turn without writing a file.
 struct NeverBuilt;

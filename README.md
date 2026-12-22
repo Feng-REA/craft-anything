@@ -279,6 +279,11 @@ While set, the built-in `build_command_run` accepts **only** `node --run build` 
 isolation instead of retrying on the host. Unset the variable and restart to restore normal commands.
 This does not isolate other tools, automatic project checks, or external agents' own commands.
 
+The built-in builder plans for a check only. It skips the usual automatic build and comparison
+after its turn. Even a successful check leaves no new site to serve. Preview stays unavailable
+for that project until a later rebuild passes a check. To produce a preview, review the
+project and its dependencies first, then run a normal rebuild only if you trust them.
+
 The check uses a read-only copy of `package.json` and, if present, `index.html`, `build.js`,
 `build.mjs` and `build.cjs` from `app/`. Keep credentials out of these inputs. There is no install
 step or network access. Write to `CRAFT_BUILD_OUT` inside the check; output files, temporary files

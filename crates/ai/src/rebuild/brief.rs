@@ -12,7 +12,7 @@ Rules:
 - Rebuild the layout, styling and behaviour yourself from the evidence. Don't copy logos, photos, brand names or long passages of text unless the person confirms they own the original or have permission (ask once with core_person_ask if it matters); otherwise use neutral placeholders: simple shapes or gradients for images, short sample copy for text.
 - Use the core_person_ask tool (craft-anything MCP server) only for choices that really change the result. Give 2-4 short choices. Never ask about technical details you can decide yourself.
 - Build what the person asked for. If part of it won't fit this version (for example online co-op, a whole game mode or another platform), ask with core_person_ask before leaving it out, with the smaller version as one of the choices; never drop it silently.
-- Never start dev servers, watchers or anything that doesn't exit (npm run dev, npm start, vite, cargo watch). Craft Anything serves and checks the build itself.
+- Never start dev servers, watchers or anything that doesn't exit (npm run dev, npm start, vite, cargo watch). Craft Anything serves and checks published builds itself.
 - Finish with 3-5 plain sentences for the person: what you built, what differs from the original or is still unknown, and one idea for what to ask next. No code and no file paths in that summary.";
 
 /// The method's opening line, before its steps.
@@ -122,10 +122,10 @@ const NOISE_SIGHTED: &str = "they aren't compared, so match how they look, not t
 const NOISE_BLIND: &str = "they aren't compared";
 
 /// Clean room: what the builder has of a website, all of it what a visitor sees.
-fn website_from_outside(sees: bool) -> String {
+fn website_from_outside(sees: bool, comparison: &str) -> String {
     format!(
         "capture/ holds what a visitor of the live site sees, recorded in Clean room: README.md (start here: its colours, fonts, spacing and the layout at each width), capture.json (design tokens with colours in hex, spacing and content widths, the layout measured at each width (`layouts`: page width, heading and text sizes, each section's padding, gap, content column and items per row), a layout outline with positions in CSS pixels, headings, links, form outlines, picture sizes and the visible text), screenshot-<width>.png for each width (desktop, tablet and phone; {shots}), and noise-<width>.png where parts of the page change by themselves (white squares: carousels, videos, animations; {noise}). Clean room: the page's HTML, CSS and scripts weren't read and must not be: don't open or fetch the original site or its files, and don't look at its code (the tools that would are off, and fetching it is refused). {work}\n\n\
-     Match it exactly, not roughly: take colours, fonts, text sizes, padding, gaps, corner radii and content widths from capture.json as exact values (make them the project's theme tokens rather than a library's defaults), use the same font families (or the closest free ones), {switch} (sections stack, columns per row and the navigation switch), and never let the page scroll sideways on a phone. Craft Anything measures your build the same way at every width and tells you each difference.",
+     Match it exactly, not roughly: take colours, fonts, text sizes, padding, gaps, corner radii and content widths from capture.json as exact values (make them the project's theme tokens rather than a library's defaults), use the same font families (or the closest free ones), {switch} (sections stack, columns per row and the navigation switch), and never let the page scroll sideways on a phone.{comparison}",
         shots = sight(sees, SHOTS_SIGHTED, SHOTS_BLIND),
         noise = sight(sees, NOISE_SIGHTED, NOISE_BLIND),
         work = sight(sees, "Work from these pictures and measurements.", "Work from these measurements."),
@@ -170,7 +170,7 @@ const FLATPAK_NOTE: &str = "Craft Anything is running as a Flatpak here, and its
 /// The first message to the builder: the request, the evidence, the kind's goal and stack steps,
 /// the shared rules, then the kind's own sections. `extra`: what the person also said.
 pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) -> String {
-    assemble(kind, cx, None, extra)
+    assemble(kind, cx, None, extra, false)
 }
 
 /// The brief for a run that is one stage of the build (#2186): the same request, goal, stack
@@ -178,7 +178,7 @@ pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) ->
 /// doesn't study the original (Code, Compile, Test) isn't told what was captured of it or the
 /// kind's study sections (a game's decompiling notes), only the kind's current settings.
 pub(super) fn stage_brief(kind: &dyn TargetKind, cx: &BriefCx, stage: BuildStage, extra: Option<&str>) -> String {
-    assemble(kind, cx, Some(stage), extra)
+    assemble(kind, cx, Some(stage), extra, false)
 }
 
 /// The brief a build run starts from when it has no session to carry on: the whole method for the
@@ -190,8 +190,22 @@ pub(super) fn run_brief(kind: &dyn TargetKind, cx: &BriefCx, first: bool, extra:
     }
 }
 
+/// A resumed builder may remember normal install and preview instructions from another run.
+pub(super) fn offline_brief(kind: &dyn TargetKind, cx: &BriefCx, first: bool, resumed: bool, extra: Option<&str>) -> String {
+    let body = if !first && resumed {
+        let request = extra.unwrap_or("Continue the unfinished work.");
+        format!("The person asks: \"{request}\". If this is a question, answer without changing files. Otherwise, {OFFLINE_STEP}")
+    } else {
+        assemble(kind, cx, cx.ws.manifest.build_stage.filter(|_| !first), extra, true)
+    };
+    format!(
+        "Before planning, apply these limits even if an earlier run could build normally. build_command_run: {} Use build_file_write and build_file_edit for source changes and build_checklist for the plan. Do not work around the limits or treat an old build as current. Report what you checked and what remains unverified. There is no automatic build, comparison or preview after this turn.{BLIND_BUILDER}\n\n{body}",
+        craft_anything_engine::tools::build_tools::OFFLINE_COMMAND
+    )
+}
+
 /// [`brief`] with the whole method (`stage` none) or [`stage_brief`] with one stage's part.
-fn assemble(kind: &dyn TargetKind, cx: &BriefCx, stage: Option<BuildStage>, extra: Option<&str>) -> String {
+fn assemble(kind: &dyn TargetKind, cx: &BriefCx, stage: Option<BuildStage>, extra: Option<&str>, offline: bool) -> String {
     let ws = cx.ws;
     let m = &ws.manifest;
     let target = match &m.target {
@@ -200,12 +214,13 @@ fn assemble(kind: &dyn TargetKind, cx: &BriefCx, stage: Option<BuildStage>, extr
         TargetRef::None => "nothing specific (build from the request)".into(),
     };
     let sees = cx.sees_pictures;
+    let comparison = if offline { "" } else { " Craft Anything measures your build the same way at every width and tells you each difference." };
     let capture = match &m.target {
-        TargetRef::Website { .. } if !cx.deep => website_from_outside(sees),
+        TargetRef::Website { .. } if !cx.deep => website_from_outside(sees, comparison),
         TargetRef::Local { .. } if !cx.deep => program_from_outside(sees),
         TargetRef::Website { .. } => format!(
             "capture/ holds what we recorded from the live site: README.md (start here: its colours, fonts, spacing, breakpoints and the layout at each width), capture.json (design tokens with colours in hex, spacing and content widths, the widths its CSS switches layout at (`breakpoints`), the layout measured at each width (`layouts`: page width, heading and text sizes, each section's padding, gap, content column and items per row), a layout outline with positions in CSS pixels, headings, links, form shapes, asset lists with its font files, and the visible text), screenshot-<width>.png for each width (desktop, tablet and phone; {shots}), noise-<width>.png where parts of the page change by themselves (white squares: carousels, videos, animations; {noise}), and page.html (the rendered HTML).\n\n\
-             Match it exactly, not roughly: take colours, fonts, text sizes, padding, gaps, corner radii and content widths from capture.json as exact values (make them the project's theme tokens rather than a library's defaults), load the same font families, change the layout at the same breakpoints {matches} (sections stack, columns per row and the navigation switch where the original's do), and never let the page scroll sideways on a phone. Craft Anything measures your build the same way at every width and tells you each difference.
+             Match it exactly, not roughly: take colours, fonts, text sizes, padding, gaps, corner radii and content widths from capture.json as exact values (make them the project's theme tokens rather than a library's defaults), load the same font families, change the layout at the same breakpoints {matches} (sections stack, columns per row and the navigation switch where the original's do), and never let the page scroll sideways on a phone.{comparison}
 
              Deep mode: every craft-anything tool is yours, so learn how it works, not only how it looks, before you build. capture/how-it-works.md already has what its JavaScript is made of (modules, routes, the requests it makes, the libraries it uses) and ten seconds of what the start page did (requests, console, WebSocket messages). The original is open in Craft Anything's private browser (web_site_open opens another page of it); ask web_page_show (its structure, scripts, network requests and console), web_listeners_list on a control (what clicking it runs, and where that code is), web_coverage_measure while you use it (which code runs and which requests it makes) and web_walkthrough_record to click or type through a flow and record every step; web_scripts_save, js_app_map and js_sources_restore read its code as an app. Rebuild the behaviour you learn in your own code; never paste the original's code into app/.{standin}",
             shots = sight(sees, SHOTS_SIGHTED, SHOTS_BLIND),
@@ -226,6 +241,8 @@ fn assemble(kind: &dyn TargetKind, cx: &BriefCx, stage: Option<BuildStage>, extr
     let studying = stage.is_none_or(studies);
     let capture = if studying { format!("{capture}\n\n") } else { String::new() };
     let method = match stage {
+        Some(BuildStage::Code | BuildStage::Compile | BuildStage::Test) if offline => OFFLINE_STEP.to_string(),
+        None if offline => format!("{HOW_TO_WORK}\n1) {}\n2) {MAP_STEP}\n3) {OFFLINE_STEP}\n4) {WRAP_UP_STEP}", investigate_step(cx.deep)),
         Some(stage) => stage_steps(stage, cx.deep),
         None => steps(cx.deep),
     };
@@ -237,10 +254,17 @@ fn assemble(kind: &dyn TargetKind, cx: &BriefCx, stage: Option<BuildStage>, extr
         m.request,
         ws.root.display(),
         goal,
-        stack_and_library_steps(m, cx.editor),
+        if offline {
+            format!("Keep the project's stack ({}). Plan for source changes and offline verification only.", m.stack)
+        } else {
+            stack_and_library_steps(m, cx.editor)
+        },
     );
     if studying {
         for section in kind.brief_sections(cx) {
+            if offline && section == kinds::website::HOW_TO_RUN {
+                continue;
+            }
             s.push_str(&format!("\n\n{section}"));
         }
         if let Some(note) = pictures_note(ws, kind, sees) {
@@ -263,6 +287,8 @@ fn assemble(kind: &dyn TargetKind, cx: &BriefCx, stage: Option<BuildStage>, extr
     }
     s
 }
+
+const OFFLINE_STEP: &str = "Work on the source in app/. Run the offline check only if the build script can use the staged inputs alone. If it needs anything else, explain the limitation and stop.";
 
 /// The person's own files, when the project started in a folder that had them: the app to edit
 /// in place, or material to start from.

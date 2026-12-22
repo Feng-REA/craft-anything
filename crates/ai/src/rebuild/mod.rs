@@ -653,7 +653,7 @@ impl Drop for RebuildRun {
 
 /// Serve a workspace's built site for previewing (without running the workflow).
 pub fn preview(ws: &Workspace) -> Result<StaticServer, ToolError> {
-    let site = site_dir(&ws.app_dir()).ok_or_else(|| {
+    let site = craft_anything_engine::outputs::preview_site(ws)?.ok_or_else(|| {
         ToolError::new(ErrorCode::NotFound, "There's no built website to show yet.").with_remediation("Ask for a rebuild, or open the project folder.")
     })?;
     serve_dir(&site).map_err(|e| ToolError::io(site.display(), e))
@@ -1228,6 +1228,7 @@ impl Worker {
         // A coding agent resumes its own session; our loop resumes its kept transcript.
         let resumable = api.as_ref().is_none_or(crate::agent::ApiConversation::resumed);
         let api_loop = api.is_some();
+        let check_only = api_loop && craft_anything_engine::tools::build_tools::check_only();
         // Agent apps open pictures with their Read tool; the API loop sends text only, so its
         // builder is told what to use instead (R5.4: models that can see get pictures later).
         let sees_pictures = !api_loop;
@@ -1277,6 +1278,13 @@ impl Worker {
         // The project's settings as they are now, for an agent that carries on its session.
         let now = || kind.follow_up_sections(&cx).iter().map(|s| format!("\n\n{s}")).collect::<String>() + &pictures_reminder(ws, sees_pictures);
         let mut prompt = match &opts.message {
+            _ if check_only => {
+                let mut b = offline_brief(kind, &cx, first, has_history, opts.message.as_deref());
+                if !first && has_history {
+                    b.push_str(&now());
+                }
+                b
+            }
             // An agent with a saved session gets the follow-up; one without (an API loop) starts
             // from the brief with the request added.
             Some(m) if !first && has_history => follow_up(m, kind, api_loop) + &now(),
@@ -1387,7 +1395,7 @@ impl Worker {
                     ws.manifest.stack = s.name.clone();
                     ws.manifest.toolchain = None;
                 }
-                ws.manifest.awaiting_check = true;
+                ws.manifest.awaiting_check = !check_only;
                 ws.save()?;
                 // Keep the finished turn before scanning: a cancellation during the scan
                 // must not make Try again repeat work that only needs its checks.
@@ -1414,6 +1422,22 @@ impl Worker {
                 }
             }
             round += 1;
+            // The check ran on a copy. Don't run a host build, reuse a previous round or
+            // serve an old output directory. Keep the reason with the project for manual preview.
+            if check_only {
+                self.stop.check()?;
+                let note = craft_anything_engine::outputs::OFFLINE_NOTE;
+                let mut skipped = CheckResult::new(CheckResult::OFFLINE, round, false, note);
+                skipped.skipped = true;
+                ws.manifest.checks.push(skipped);
+                ws.manifest.number_checks();
+                ws.manifest.awaiting_check = false;
+                ws.save()?;
+                if let Some(check) = ws.manifest.checks.last() {
+                    self.emit(RunEvent::Checked(check.clone()));
+                }
+                return Err(ToolError::unsupported(note));
+            }
             let checking = if ws.manifest.target == TargetRef::None { "Checking the build…" } else { "Checking the build against the original…" };
             self.step(ws, Step::Check, Status::Checking, checking)?;
             let checks = self.checks_with_a_retry(ws, kind, round)?;

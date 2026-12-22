@@ -418,6 +418,8 @@ impl CheckResult {
     pub const BUILD: &'static str = "build";
     /// The built site was served and its screenshots compared with the original's.
     pub const WEB_VISUAL: &'static str = "web-visual";
+    /// The built-in builder could only check a temporary copy. No project output was verified.
+    pub const OFFLINE: &'static str = "offline-check-only";
 
     pub fn new(check: &str, round: u32, passed: bool, note: impl Into<String>) -> CheckResult {
         CheckResult {

@@ -34,6 +34,18 @@ const MAX_SEARCHED: usize = 20_000;
 /// Longest piece of a matching line a search returns.
 const MATCH_LINE: usize = 300;
 
+/// The operator selects this for the whole process. Even an empty value requires isolation.
+fn isolated_runner() -> Option<PathBuf> {
+    std::env::var_os("CRAFT_ANYTHING_ISOLATED_BUILD").map(PathBuf::from)
+}
+
+/// The built-in builder must know this before it plans installs or promises a preview.
+pub fn check_only() -> bool {
+    isolated_runner().is_some()
+}
+
+pub const OFFLINE_COMMAND: &str = "Offline check only: the only command is `node --run build` in a generated app/ on Windows ARM64. It reads a copy of package.json and any index.html, build.js, build.mjs and build.cjs. No installs or network. Output in CRAFT_BUILD_OUT is discarded. Success reports the script's exit status and publishes no preview files.";
+
 pub fn specs() -> Vec<ToolSpec> {
     let spec = |id, title, summary, beginner, effects, schema, run| ToolSpec {
         id,
@@ -104,10 +116,14 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "build_command_run",
             "Run a build command",
-            "Run a command in app/ (npm install, npm run build, cargo build, the game engine's build…) and return its exit code and the end of its output. Common build commands go ahead; dev servers and watchers are refused (they never exit); anything else asks the person. A command that names no time limit stops after 20 minutes; timeout_secs asks for longer, up to the ceiling the person sets (build.command_limit_minutes, 2 hours unless they changed it).",
-            "Runs a build step.",
+            if check_only() {
+                OFFLINE_COMMAND
+            } else {
+                "Run a command in app/ (npm install, npm run build, cargo build, the game engine's build…) and return its exit code and the end of its output. Common build commands go ahead; dev servers and watchers are refused (they never exit); anything else asks the person. A command that names no time limit stops after 20 minutes; timeout_secs asks for longer, up to the ceiling the person sets (build.command_limit_minutes, 2 hours unless they changed it)."
+            },
+            if check_only() { "Checks a temporary copy without publishing a preview." } else { "Runs a build step." },
             Effects::LAUNCHES_PROCESS.union(Effects::WRITES_FILESYSTEM).union(Effects::EXECUTES_FOREIGN_CODE),
-            schema_of::<CommandParams>,
+            command_schema,
             build_command_run,
         ),
     ]
@@ -216,6 +232,14 @@ pub struct CommandParams {
     /// ceiling, 7200 unless they changed it).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+}
+
+fn command_schema() -> Value {
+    let mut schema = schema_of::<CommandParams>();
+    if check_only() {
+        schema["properties"]["command"] = json!({"type": "string", "enum": ["node --run build"]});
+    }
+    schema
 }
 
 /// The workspace this session is building, from the inbox a rebuild run attached.
@@ -528,10 +552,7 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
 }
 
 fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    // The operator selects this for the entire process. Neither the project nor a tool call
-    // can switch a rejected command back to the host shell. Even an empty value is an opt-in.
-    let runner = std::env::var_os("CRAFT_ANYTHING_ISOLATED_BUILD").map(PathBuf::from);
-    build_command_with(ctx, params, runner.as_deref())
+    build_command_with(ctx, params, isolated_runner().as_deref())
 }
 
 fn build_command_with(ctx: &mut Ctx<'_>, params: Value, runner: Option<&Path>) -> Result<ToolOutput, ToolError> {
@@ -609,6 +630,7 @@ fn build_command_with(ctx: &mut Ctx<'_>, params: Value, runner: Option<&Path>) -
     if runner.is_some() {
         v["ran_in"] = json!("read-only copy of app/");
         v["isolated"] = json!(true);
+        v["artifacts_published"] = json!(false);
         v["note"] = json!("Offline check only. Temporary build output was discarded; no files were installed in the project.");
         return Ok(ToolOutput::Value(v));
     }
@@ -1022,6 +1044,7 @@ mod tests {
         assert_eq!(result["exit_code"], 0, "{result}");
         assert_eq!(result["succeeded"], true);
         assert_eq!(result["isolated"], true);
+        assert_eq!(result["artifacts_published"], false);
         assert!(result["stdout"].as_str().unwrap().contains("offline marker"));
         assert!(result["stderr"].as_str().unwrap().contains("diagnostic"));
         // Node --run reports a failed script as 1, not the nested shell's exit code.
