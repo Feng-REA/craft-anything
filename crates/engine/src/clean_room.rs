@@ -7,7 +7,7 @@
 //! a window, the controls on its screen, a recorded run, a phone's screen. Every other tool, a
 //! plugin's included, needs Deep mode, so a new tool is Deep-only until it's added here.
 
-use crate::Availability;
+use crate::{Availability, ToolSpec, Toolset};
 use craft_anything_evidence::{ErrorCode, ToolError};
 
 /// The tools that run in Clean room, by id. Tools of the AI and setup layers are listed here too.
@@ -150,16 +150,24 @@ pub fn allows(id: &str) -> bool {
 }
 
 const REASON: &str = "This looks inside the original (its code, files or page source), which Clean room never does.";
+/// For a plugin's tool, which may have nothing to do with the original.
+const PLUGIN_REASON: &str = "This tool comes from a plugin. Clean room runs none of them, because it can't tell what a plugin reads.";
 const REMEDIATION: &str = "Turn on Deep mode: the switch in the title bar or Settings, `settings_set deep_mode true`, or `--deep` on the CLI.";
 
-/// Why `id` can't run in this mode, if it can't.
-pub(crate) fn availability(id: &str, clean_room: bool) -> Option<Availability> {
-    (clean_room && !allows(id)).then(|| Availability::no(REASON, REMEDIATION))
+fn reason(spec: &ToolSpec) -> &'static str {
+    if matches!(spec.toolset, Toolset::Custom(_)) { PLUGIN_REASON } else { REASON }
+}
+
+/// Why `spec` can't run in this mode, if it can't.
+pub(crate) fn availability(spec: &ToolSpec, clean_room: bool) -> Option<Availability> {
+    (clean_room && !allows(spec.id)).then(|| Availability::no(reason(spec), REMEDIATION))
 }
 
 /// The error for a tool Clean room doesn't run; `details.reason` is `clean_room`.
-pub(crate) fn refusal(id: &str) -> ToolError {
-    ToolError::new(ErrorCode::FeatureMissing, REASON).with_remediation(REMEDIATION).with_details(serde_json::json!({"reason": "clean_room", "tool": id}))
+pub(crate) fn refusal(spec: &ToolSpec) -> ToolError {
+    ToolError::new(ErrorCode::FeatureMissing, reason(spec))
+        .with_remediation(REMEDIATION)
+        .with_details(serde_json::json!({"reason": "clean_room", "tool": spec.id}))
 }
 
 /// How a report names the mode its findings were made in.
@@ -189,6 +197,8 @@ mod tests {
 
     #[test]
     fn looking_inside_needs_deep_mode() {
+        let r = crate::Registry::with_all_tools();
+        let spec = |id| r.get(id).unwrap();
         for id in [
             "core_target_open",
             "core_target_triage",
@@ -199,11 +209,23 @@ mod tests {
             "game_archives_list",
         ] {
             assert!(!allows(id), "{id} reads the original");
-            assert!(availability(id, true).is_some_and(|a| !a.available));
-            assert!(availability(id, false).is_none(), "Deep mode runs {id}");
+            assert!(availability(spec(id), true).is_some_and(|a| !a.available));
+            assert!(availability(spec(id), false).is_none(), "Deep mode runs {id}");
         }
-        assert!(availability("web_site_capture", true).is_none());
-        assert!(is_refusal(&refusal("native_functions_list")));
+        assert!(availability(spec("web_site_capture"), true).is_none());
+        assert!(is_refusal(&refusal(spec("native_functions_list"))));
+    }
+
+    /// A plugin's tool isn't said to look inside the original, which nobody here knows.
+    #[test]
+    fn a_plugins_tool_is_refused_for_being_a_plugins() {
+        let r = crate::Registry::with_all_tools();
+        let own = *r.get("native_functions_list").unwrap();
+        let plugins = ToolSpec { id: "specs_read", toolset: Toolset::Custom("specs"), ..own };
+        let said = |spec| (refusal(spec).message, availability(spec, true).unwrap().reason.unwrap());
+        let ((error, reason), (own_error, _)) = (said(&plugins), said(&own));
+        assert!(error.contains("plugin") && error == reason && is_refusal(&refusal(&plugins)), "{error}");
+        assert!(!own_error.contains("plugin"), "{own_error}");
     }
 
     #[test]
