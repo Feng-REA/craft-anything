@@ -1631,7 +1631,7 @@ impl<'a> D<'a> {
                 let mut list = Vec::new();
                 let mut count = 0usize;
                 while self.pop_if(|n| matches!(n, N::EmptyList)).is_none() {
-                    if count > 64 || lists.len() > 64 {
+                    if count > 64 || lists.len() > MAX_RENDER_DEPTH {
                         return Err("too many generic arguments".into());
                     }
                     if self.pop_if(|n| matches!(n, N::FirstMarker)).is_some() {
