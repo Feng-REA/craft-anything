@@ -219,6 +219,21 @@ fn damaged_records_are_counted_and_the_others_still_listed() {
 }
 
 #[test]
+fn records_past_the_end_of_the_file_are_counted() {
+    let mut kit = Kit::default();
+    let module = kit.context(MODULE, None, b"Kit");
+    for name in ["One", "Two", "Three", "Four"] {
+        kit.ty(STRUCT, module, name);
+    }
+    let (mut data, bin, _) = kit.image();
+    let records = bin.sections.iter().find(|s| s.name == "__swift5_types").and_then(|s| s.file_offset).unwrap();
+    data.truncate(records as usize + 6);
+    let found = declared_types(&data, &parse_binary(&data).unwrap());
+    assert_eq!(listed(&found), [("structs", "Kit.One")]);
+    assert!(found.warnings.iter().any(|w| w.starts_with("3 ")), "{:?}", found.warnings);
+}
+
+#[test]
 fn damaged_bytes_never_panic() {
     let mut kit = Kit::default();
     let module = kit.context(MODULE, None, b"Kit");

@@ -170,18 +170,20 @@ pub fn declared_types(data: &[u8], bin: &Binary) -> SwiftTypes {
     }
     let records = Records::new(data, bin);
     let (mut seen, mut paths) = (BTreeSet::new(), BTreeSet::new());
-    let (mut text, mut damaged) = (0usize, 0usize);
+    let (mut text, mut damaged) = (0usize, 0u64);
     'all: for s in bin.sections.iter().filter(|s| matches!(s.name.as_str(), "__swift5_types" | "__swift5_types2" | "__swift5_protos")) {
-        // Part of a record at the end.
-        damaged += usize::from(!s.size.is_multiple_of(4));
-        for at in (0..s.size.min(s.file_size) / 4).map(|i| s.addr.saturating_add(i * 4)) {
+        // The file can end before the section does, and the section in the middle of a record. A
+        // damaged size can be any number.
+        let whole = s.size.min(s.file_size) / 4;
+        damaged += (s.size.div_ceil(4) - whole).min(u32::MAX.into());
+        for at in (0..whole).map(|i| s.addr.saturating_add(i * 4)) {
             if records.pointers_left.get() == 0 || text >= MAX_TEXT {
                 out.warnings.push(format!("the list stops after {} types: this file has too many Swift type records", out.types.len()));
                 break 'all;
             }
             let Some(target) = records.relative(at) else {
                 // A record the linker emptied is all zero.
-                damaged += usize::from(records.u32(at) != Some(0));
+                damaged += u64::from(records.u32(at) != Some(0));
                 continue;
             };
             let Some(addr) = records.descriptor(target & !3, target & 3 == 1).filter(|_| target & 2 == 0) else {
