@@ -554,6 +554,17 @@ fn finish_with_gaps(
     Ok(ToolOutput::evidence(b.build()?))
 }
 
+/// The most characters of a server's own error text kept in a result; the server decides its length.
+const MAX_REASON_CHARS: usize = 300;
+
+/// `why` cut to [`MAX_REASON_CHARS`], with an ellipsis when some of it was left out.
+fn short_reason(why: &str) -> String {
+    match why.char_indices().nth(MAX_REASON_CHARS) {
+        Some((end, _)) => format!("{}…", why.get(..end).unwrap_or_default()),
+        None => why.to_string(),
+    }
+}
+
 fn engines_jeb_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ClientParams = parse_params(params)?;
     let ep = endpoint_from_settings(ctx)?;
@@ -568,7 +579,8 @@ fn engines_jeb_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         },
         Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
         Err(e) => Err(e.message),
-    };
+    }
+    .map_err(|why| short_reason(&why));
     if let Err(why) = &listed {
         log::warn!("the JEB server's tool list couldn't be read: {why}");
     }
@@ -729,6 +741,8 @@ mod tests {
         Lacking,
         /// A JSON-RPC error.
         Refused,
+        /// A JSON-RPC error with a megabyte of text.
+        RefusedAtLength,
     }
 
     /// A fake JEB MCP server. Returns its URL and the session ids it saw on tool calls.
@@ -782,9 +796,9 @@ mod tests {
                             json!({"tools": [{"name": "get_client_information"}, {"name": "open_project"}, {"name": "list_units"}, {"name": "decompile_code_item"}]})
                         }
                         Listing::Lacking => json!({"tools": [{"name": "get_client_information"}]}),
-                        Listing::Refused => {
-                            let msg =
-                                serde_json::to_string(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "listing failed"}})).unwrap();
+                        Listing::Refused | Listing::RefusedAtLength => {
+                            let why = if matches!(listing, Listing::Refused) { "listing failed".to_string() } else { "é".repeat(1 << 20) };
+                            let msg = serde_json::to_string(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": why}})).unwrap();
                             let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{msg}", msg.len());
                             let _ = s.write_all(resp.as_bytes());
                             continue;
@@ -873,6 +887,20 @@ mod tests {
         assert_eq!(v["coverage"]["status"], "partial");
         let limits = v["limitations"].as_array().unwrap();
         assert!(limits.iter().any(|l| l["code"] == "tools_list_unread"), "{limits:?}");
+    }
+
+    #[test]
+    fn a_long_error_for_the_tool_list_is_cut_short() {
+        let (url, _) = fake_server_listing(false, Listing::RefusedAtLength);
+        let v = call(&engine(Some(url)), "engines_jeb_check", json!({})).unwrap();
+        let error = v["result"]["tools_list_error"].as_str().unwrap();
+        assert_eq!(error.chars().count(), MAX_REASON_CHARS + 1);
+        assert!(error.ends_with('…'));
+        let limits = v["limitations"].as_array().unwrap();
+        let unread = limits.iter().find(|l| l["code"] == "tools_list_unread").unwrap();
+        assert!(unread.to_string().chars().count() < 2 * MAX_REASON_CHARS, "{unread}");
+        assert!(v.to_string().len() < 20_000, "the whole record stays small");
+        assert_eq!(short_reason("listing failed"), "listing failed");
     }
 
     #[test]
