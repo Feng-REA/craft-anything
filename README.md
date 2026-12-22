@@ -286,6 +286,14 @@ and caches are discarded, not published. The result reports the exit code and co
 The runtime can create its own windows; the policy isolates window handles and denies clipboard
 access and synthetic input. This requires native process isolation, tested on Windows 11 25H2.
 
+**After an interrupted check.** A cleanup error names the staging folder. If the app closed
+abruptly, a `craft-check-…` folder may remain in the Windows temporary directory used by the
+account that ran the check (usually `%TEMP%`). It can contain source files, output and caches.
+Close Craft Anything and confirm all checks and their runners have stopped. Verify the folder's
+owner, creation time and location against your run. Remove only that specific folder if you're
+sure it belongs to the interrupted check. Don't follow links, run its contents or delete folders
+by prefix. If in doubt, leave it in place and ask your administrator.
+
 ## Downloads
 
 On GitHub, the [latest release](https://github.com/storytold/craft-anything/releases/latest) has every build listed below, and [all releases](https://github.com/storytold/craft-anything/releases) has earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.

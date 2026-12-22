@@ -69,10 +69,32 @@ pub fn check(runner: &Path, app: &Path, limit: Duration, cancel: Cancel) -> Resu
     if !runner.is_absolute() {
         return Err(unavailable("Set CRAFT_ANYTHING_ISOLATED_BUILD to the absolute path of wxc-exec.exe."));
     }
+    with_staging(|root| check_in(root, runner, app, limit, cancel, start))
+}
+
+/// Close even when staging, the probe or the run failed. A cleanup failure must reach the
+/// operator even when cancellation means the caller has stopped reading tool results.
+fn with_staging(check: impl FnOnce(&Path) -> Result<Output, ToolError>) -> Result<Output, ToolError> {
+    let temp = tempfile::Builder::new().prefix("craft-check-").tempdir().map_err(|e| ToolError::io("Creating the isolated build folder", e))?;
+    let result = check(temp.path());
+    let name = temp.path().file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if let Err(e) = temp.close() {
+        let message = format!("Could not remove the isolated build folder {name} in the temporary directory: {e}");
+        log::warn!("{message}");
+        let error = match result {
+            Err(cause) => ToolError::new(ErrorCode::CleanupFailed, format!("{} {message}", cause.message)).with_details(json!({"check_error": cause})),
+            Ok(_) => ToolError::new(ErrorCode::CleanupFailed, message),
+        };
+        return Err(
+            error.with_remediation("After all checks stop, verify the folder belongs to this check before removing it. See the offline build instructions.")
+        );
+    }
+    result
+}
+
+fn check_in(root: &Path, runner: &Path, app: &Path, limit: Duration, cancel: Cancel, start: Instant) -> Result<Output, ToolError> {
     let system = std::env::var("SystemRoot").map_err(|_| unavailable("Missing SystemRoot."))?;
     let programs = std::env::var_os("ProgramFiles").map(PathBuf::from).ok_or_else(|| unavailable("Missing ProgramFiles."))?;
-    let temp = tempfile::Builder::new().prefix("craft-check-").tempdir().map_err(|e| ToolError::io("Creating the isolated build folder", e))?;
-    let root = temp.path();
     if !root.is_absolute() || root.to_str().is_none() || !Path::new(&system).is_absolute() {
         return Err(unavailable("The system and temporary folders must have absolute Unicode paths."));
     }
@@ -164,9 +186,43 @@ pub fn check(runner: &Path, app: &Path, limit: Duration, cancel: Cancel) -> Resu
         return Err(unavailable("This host cannot provide the required isolation without fallback or warnings."));
     }
     let result = run(false)?;
-    temp.close().map_err(|e| ToolError::new(ErrorCode::CleanupFailed, format!("Could not remove the isolated build folder: {e}")))?;
     if result.code == Some(-1) {
         return Err(ToolError::new(ErrorCode::ProgramFailed, format!("The isolated build check failed: {}", result.end_text())));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_early_failure_removes_staged_files_and_keeps_the_cause() {
+        let mut staged = PathBuf::new();
+        let error = with_staging(|root| {
+            staged = root.to_owned();
+            fs::write(root.join("input"), "copy").unwrap();
+            Err(unavailable("probe failed"))
+        })
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::FeatureMissing);
+        assert!(!staged.try_exists().unwrap());
+    }
+
+    #[test]
+    fn cancellation_reports_a_locked_staging_folder() {
+        let mut staged = PathBuf::new();
+        let mut held = None;
+        let error = with_staging(|root| {
+            staged = root.to_owned();
+            held = Some(fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(root.join("held")).unwrap());
+            Err(ToolError::cancelled())
+        })
+        .unwrap_err();
+        drop(held);
+        fs::remove_dir_all(&staged).unwrap();
+        assert_eq!(error.code, ErrorCode::CleanupFailed);
+        assert!(error.message.contains(staged.file_name().unwrap().to_str().unwrap()));
+        assert_eq!(error.details.unwrap()["check_error"]["code"], json!(ErrorCode::Cancelled));
+    }
 }
