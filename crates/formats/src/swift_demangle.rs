@@ -433,7 +433,11 @@ impl<'a> D<'a> {
             }
             let pos_rem = (new_pos % (old_len as i128 + 1)) as usize;
             pos_idx = pos_rem as isize;
-            let ch = char::from_u32(char_val).ok_or("invalid code point")?;
+            // ASCII that can't stand in a plain Swift name, such as the `<` of a C++ template or a
+            // space, is encoded 0xD800 higher, where Unicode has no characters of its own. No name
+            // holds a NUL, which marks a local declaration here.
+            let code = if (0xD801..0xD880).contains(&char_val) { char_val - 0xD800 } else { char_val };
+            let ch = char::from_u32(code).ok_or("invalid code point")?;
             if pos_rem <= output.len() {
                 output.insert(pos_rem, ch);
             } else {

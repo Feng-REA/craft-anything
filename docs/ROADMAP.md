@@ -4752,6 +4752,10 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-const-isolated
 - [x] Decode Swift punycode-encoded identifiers (the `00` prefix) using modified Punycode so identifiers containing non-ASCII characters demangle.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-punycode
+- [x] Swift identifiers with spaces or punctuation in them decode: a C++ template used from Swift
+      (`std.__1.basic_string<CChar, …>`) and a name in backticks. Their ASCII is encoded from U+D800
+      up, which was reported invalid.
+      — claimed: haranishi, branch bugfix/r3.12-swift-identifier-punctuation
 
 - [x] Decode Swift generic-parameter names past `Z` as `AB`, `BB`, etc. (was `A1`, `B1`).
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-generic-names
