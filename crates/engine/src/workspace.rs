@@ -828,10 +828,11 @@ pub struct ProjectUsage {
     /// The highest build attempt id given out. A new run's tally takes the next one, so a live
     /// tally can be told apart from an older attempt even when their figures happen to match.
     pub last_attempt: u64,
-    /// The plan's usage limits as the coding agent of the last recorded turn reported them (#941).
-    /// `None` until a turn is recorded. It is a snapshot replaced by later turns, not a count, so
-    /// an older build that drops it when it saves loses nothing the next turn doesn't bring back;
-    /// the format version stays the same for that reason.
+    /// The plan's usage limits as the coding agent of the last recorded turn reported them (#941),
+    /// brought up to date when that agent answers a question. `None` until one of them is recorded.
+    /// It is a snapshot replaced by later turns, not a count, so an older build that drops it when
+    /// it saves loses nothing the next turn doesn't bring back; the format version stays the same
+    /// for that reason.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanUsage>,
 }

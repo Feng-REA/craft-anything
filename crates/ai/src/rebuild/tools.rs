@@ -351,20 +351,36 @@ fn keep_answer(ws: &Workspace, question: &str, answered: &super::question::Answe
 /// waits the lock's two seconds, so a run saving beside the question never makes it drop the cost.
 const QUESTION_USAGE_TRIES: u32 = 3;
 
-/// Add a question's reported cost to the project's usage, as a build turn's cost is added. A busy
-/// lock is waited out; a failure that remains is returned so the caller can say the total is short.
+/// Add a question's reported cost and plan limits to the project's usage, as a build turn's are. A
+/// busy lock is waited out; a failure that remains is returned so the caller can say the total is
+/// short. When only limits couldn't be saved, that is logged: no cost is missing from the total.
 fn record_question_usage(ws: &Workspace, answered: &super::question::Answered) -> Result<(), ToolError> {
-    let Some(cost) = answered.cost_usd.filter(|cost| cost.is_finite() && *cost > 0.0) else { return Ok(()) };
+    let cost = answered.cost_usd.filter(|cost| cost.is_finite() && *cost > 0.0);
+    if cost.is_none() && answered.limits.is_empty() {
+        return Ok(());
+    }
     let mut attempt = 1;
     loop {
-        match ProjectUsage::update(&ws.root, |u| u.add_turn(0, 0, Some(cost), answered.cost_is_estimate)) {
+        match ProjectUsage::update(&ws.root, |u| {
+            u.add_turn(0, 0, cost, answered.cost_is_estimate);
+            save_question_limits(u, answered);
+        }) {
             Ok(_) => return Ok(()),
             Err(e) if e.code == ErrorCode::TimedOut && attempt < QUESTION_USAGE_TRIES => attempt += 1,
             Err(e) => {
-                log::warn!("Couldn't record the question's cost in {}: {}", ws.root.display(), e.message);
-                return Err(e);
+                log::warn!("Couldn't record the question's usage in {}: {}", ws.root.display(), e.message);
+                return if cost.is_some() { Err(e) } else { Ok(()) };
             }
         }
+    }
+}
+
+/// Save the plan limits reported while answering. Limits last saved from another agent stay until
+/// a build turn replaces them: a run may be using that agent, which reports a window only when it
+/// changes.
+fn save_question_limits(u: &mut ProjectUsage, answered: &super::question::Answered) {
+    if !answered.limits.is_empty() && u.plan.as_ref().is_none_or(|p| p.agent == answered.backend) {
+        u.plan = Some(PlanUsage::record(u.plan.take(), &answered.backend, &answered.limits, crate::cli_agents::unix_now()));
     }
 }
 
@@ -642,6 +658,7 @@ mod tests {
             backend: "Claude".into(),
             cost_usd,
             cost_is_estimate,
+            limits: Vec::new(),
             builder_notice: None,
             builder_replacement: None,
         }
@@ -662,6 +679,29 @@ mod tests {
         record_question_usage(&ws, &answered(None, true)).unwrap();
         record_question_usage(&ws, &answered(Some(0.0), true)).unwrap();
         assert!((ws.usage().known().unwrap().cost_usd - 0.05).abs() < 1e-9, "no cost is no change");
+    }
+
+    /// #941: a question's plan limits are saved without a cost, joined to its own agent's earlier
+    /// ones only, and a question that reports none records none.
+    #[test]
+    fn a_questions_plan_limits_never_touch_another_agents() {
+        let window = |name: &str, used| LimitWindow { window: name.into(), used: Some(used), ..Default::default() };
+        let limited = |windows: &[LimitWindow]| crate::rebuild::question::Answered { limits: windows.to_vec(), ..answered(None, true) };
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let plan = || ws.usage().known().unwrap().plan;
+        record_question_usage(&ws, &answered(Some(0.02), true)).unwrap();
+        assert_eq!(plan(), None, "nothing reported, nothing recorded");
+        record_question_usage(&ws, &limited(&[window("five_hour", 0.2), window("seven_day", 0.1)])).unwrap();
+        record_question_usage(&ws, &limited(&[window("five_hour", 0.6)])).unwrap();
+        let saved = plan().unwrap();
+        assert_eq!((saved.agent.as_str(), saved.windows.as_slice()), ("Claude", [window("five_hour", 0.6), window("seven_day", 0.1)].as_slice()));
+        assert!((ws.usage().known().unwrap().cost_usd - 0.02).abs() < 1e-9, "limits add no cost");
+
+        let builders = PlanUsage::record(None, "Another", &[window("five_hour", 0.9)], 5);
+        ProjectUsage::update(&ws.root, |u| u.plan = Some(builders.clone())).unwrap();
+        record_question_usage(&ws, &limited(&[window("seven_day", 0.3)])).unwrap();
+        assert_eq!(plan(), Some(builders), "another agent's figures stay as they were");
     }
 
     /// A run saving usage beside a question must not make the question drop its cost: the first
@@ -696,6 +736,9 @@ mod tests {
         assert!(v["usage_not_kept"].as_str().is_some_and(|why| why.contains("usage.json")), "{v}");
         assert_eq!(std::fs::read(ws.root.join(craft_anything_engine::workspace::USAGE_FILE)).unwrap(), broken, "the unreadable record is left alone");
         assert_eq!(questions::load(&ws).len(), 1, "the answer is in the project");
+        let limits = vec![LimitWindow { window: "five_hour".into(), ..Default::default() }];
+        let v = keep_answer(&ws, "why?", &crate::rebuild::question::Answered { limits, ..answered(None, false) }, 0, false);
+        assert_eq!(v["usage_not_kept"], Value::Null, "no cost was lost, so none is reported missing: {v}");
     }
 
     #[test]

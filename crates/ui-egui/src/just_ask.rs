@@ -99,6 +99,11 @@ impl CraftApp {
         match result {
             Ok(v) => {
                 let (Some(root), Some(q)) = (v["project"].as_str().map(PathBuf::from), v["question"].as_str()) else { return };
+                // The question may have saved a cost and plan limits: only the record is read
+                // again, so a running build's clock goes on from its start.
+                if let Some(clock) = self.usage.get_mut(&root) {
+                    clock.read(&root);
+                }
                 let a = &v["answered"];
                 let answer = Answer {
                     text: a["answer"].as_str().unwrap_or_default().to_string(),
@@ -258,6 +263,32 @@ mod tests {
             "usage_not_kept": "Another writer is saving this project's usage."
         })));
         assert!(app.state.toasts.iter().any(|(t, err)| *err && t.contains("cost") && t.contains("Another writer")), "{:?}", app.state.toasts);
+    }
+
+    /// #941: the cost and plan limits a question saved show as soon as it's answered, and a build
+    /// running beside it keeps its time.
+    #[test]
+    fn an_answered_question_shows_what_it_saved_in_the_projects_usage() {
+        use craft_anything_engine::workspace::{LimitWindow, PlanUsage, ProjectUsage};
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let d = tempfile::tempdir().unwrap();
+        let since = Some(std::time::Instant::now());
+        app.usage.insert(d.path().to_path_buf(), crate::usage::ProjectClock { since, ..crate::usage::ProjectClock::load(d.path()) });
+        let windows = [LimitWindow { window: "five_hour".into(), used: Some(0.82), ..Default::default() }];
+        ProjectUsage::update(d.path(), |u| {
+            u.add_turn(0, 0, Some(0.5), true);
+            u.plan = Some(PlanUsage::record(None, "Claude", &windows, 1));
+        })
+        .unwrap();
+        app.question_done(Ok(serde_json::json!({
+            "project": d.path(),
+            "question": "where?",
+            "answered": {"answer": "In app.", "from": "the_files", "backend": "Claude", "cost_usd": 0.5}
+        })));
+        let clock = &app.usage[d.path()];
+        assert!(matches!(clock.limits(2), Some(crate::usage::PlanLimits::Rows { rows, .. }) if rows.len() == 1), "{clock:?}");
+        assert!(clock.cost().is_some(), "{clock:?}");
+        assert_eq!(clock.since, since, "the running build's clock goes on");
     }
 
     #[test]

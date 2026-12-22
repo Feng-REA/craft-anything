@@ -56,6 +56,11 @@ pub struct Answered {
     /// The cost is the agent's own estimate at API prices, not a key's charge.
     #[serde(default)]
     pub cost_is_estimate: bool,
+    /// The plan's limit windows the agent reported while answering, to save with the project's
+    /// usage (#941). Empty when another AI than the project's builder answered: its plan isn't the
+    /// one the builds use.
+    #[serde(skip)]
+    pub limits: Vec<LimitWindow>,
     /// English notice for headless callers, when another AI replaced the saved builder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub builder_notice: Option<String>,
@@ -70,11 +75,16 @@ fn answered_from(session: Option<&str>, resumes: bool) -> AnsweredFrom {
     if session.is_some() && resumes { AnsweredFrom::BuildersSession } else { AnsweredFrom::TheFiles }
 }
 
+/// Whether `asked` is the AI that builds this project now. Another AI of the same kind may be
+/// another account or another computer, so the name decides.
+fn is_builder(cfg: &crate::AiConfig, ws: &Workspace, asked: &crate::BackendConfig) -> bool {
+    builder_backend(cfg, project_builder(cfg, ws)).is_ok_and(|b| b.config.name == asked.name)
+}
+
 /// The builder's saved session, when `asked` is the builder. Another AI of the same kind (another
 /// account, another computer) doesn't have it, and not finding it must not make the project forget it.
 fn builders_session(cfg: &crate::AiConfig, ws: &Workspace, asked: &crate::BackendConfig, deep: bool) -> Option<String> {
-    let builder = builder_backend(cfg, project_builder(cfg, ws)).ok()?;
-    (builder.config.name == asked.name).then(|| ws.manifest.agent_session_for_mode(&asked.model, deep).map(str::to_string)).flatten()
+    is_builder(cfg, ws, asked).then(|| ws.manifest.agent_session_for_mode(&asked.model, deep).map(str::to_string)).flatten()
 }
 
 /// The AI that would answer a question about a project whose saved builder is `saved` (`chosen`
@@ -196,7 +206,10 @@ pub fn ask(
         conv.send(&prompt(from));
         answered = collect(conv.as_mut(), cancel, WAIT);
     }
-    let (answer, cost_usd, cost_is_estimate) = answered?;
+    let (answer, cost_usd, cost_is_estimate, mut limits) = answered?;
+    if !is_builder(&cfg, ws, &entry.config) {
+        limits.clear();
+    }
     // A copy of a session reports the whole session's running cost, not this question's (a
     // live run said $22.67 for a few cents of cache reads): the difference from the builder's
     // kept total is what the question added.
@@ -212,7 +225,7 @@ pub fn ask(
     } else {
         (cost_usd, cost_is_estimate)
     };
-    Ok(Answered { answer, from, backend: entry.config.name.clone(), cost_usd, cost_is_estimate, builder_notice, builder_replacement })
+    Ok(Answered { answer, from, backend: entry.config.name.clone(), cost_usd, cost_is_estimate, limits, builder_notice, builder_replacement })
 }
 
 /// The builder's session, kept in the project, put back where its agent looks when this computer
@@ -247,17 +260,20 @@ fn forget_lost_session(root: &Path, lost: &str) -> Result<bool, ToolError> {
     Ok(true)
 }
 
-/// The answer's text and cost, once its turn is done. `cost_is_estimate` says whether the cost is
-/// the agent's own estimate rather than a key's charge.
-fn collect(conv: &mut dyn Conversation, cancel: &CancelToken, wait: Duration) -> Result<(String, Option<f64>, bool), ToolError> {
+/// The answer's text and cost, once its turn is done, and the plan's limit windows reported
+/// during it. `cost_is_estimate` says whether the cost is the agent's own estimate rather than a
+/// key's charge.
+fn collect(conv: &mut dyn Conversation, cancel: &CancelToken, wait: Duration) -> Result<(String, Option<f64>, bool, Vec<LimitWindow>), ToolError> {
     let start = Instant::now();
     let mut text = String::new();
+    let mut limits = Vec::new();
     let mut idle_since: Option<Instant> = None;
     loop {
         for e in conv.poll() {
             match e {
                 AgentEvent::TextDelta { text: t } => text.push_str(&t),
-                AgentEvent::TurnDone { cost_usd, cost_is_estimate, .. } => return Ok((text.trim().to_string(), cost_usd, cost_is_estimate)),
+                AgentEvent::PlanUsage { windows } => limits.extend(windows),
+                AgentEvent::TurnDone { cost_usd, cost_is_estimate, .. } => return Ok((text.trim().to_string(), cost_usd, cost_is_estimate, limits)),
                 AgentEvent::Error { message, remediation, .. } => {
                     let e = ToolError::new(ErrorCode::ProgramFailed, message);
                     return Err(match remediation {
@@ -283,7 +299,7 @@ fn collect(conv: &mut dyn Conversation, cancel: &CancelToken, wait: Duration) ->
             if text.trim().is_empty() {
                 return Err(ToolError::new(ErrorCode::ProgramFailed, "The AI stopped without answering.").with_remediation("Ask again."));
             }
-            return Ok((text.trim().to_string(), None, false));
+            return Ok((text.trim().to_string(), None, false, limits));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -605,7 +621,7 @@ mod tests {
             cost_is_estimate: false,
         };
         let mut ok = Scripted(vec![words("They're in "), words("app/src."), done]);
-        assert_eq!(collect(&mut ok, &CancelToken::default(), WAIT).unwrap(), ("They're in app/src.".to_string(), Some(0.02), false));
+        assert_eq!(collect(&mut ok, &CancelToken::default(), WAIT).unwrap(), ("They're in app/src.".to_string(), Some(0.02), false, Vec::new()));
         let mut bad = Scripted(vec![AgentEvent::Error { message: "not signed in".into(), remediation: Some("Sign in".into()), log: None }]);
         let e = collect(&mut bad, &CancelToken::default(), WAIT).unwrap_err();
         assert_eq!((e.message.as_str(), e.remediation.as_deref()), ("not signed in", Some("Sign in")));

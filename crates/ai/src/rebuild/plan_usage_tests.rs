@@ -39,6 +39,32 @@ fn a_builder_turn_saves_the_plan_limits_its_agent_reported() {
     assert_eq!(usage.input_tokens, 120, "the turn's tokens are saved with it");
 }
 
+/// A question through its tool saves the limits its agent reported, though this answer has no cost.
+/// Another AI asked first (#3102) leaves nothing: its plan isn't the one the builds use.
+#[test]
+fn a_question_saves_the_builders_plan_limits_but_not_another_ais() {
+    let (dir, mut ws) = project();
+    let program = dir.path().join("claude");
+    std::fs::write(&program, format!("#!/bin/sh\ncat >/dev/null\n{}", say(LIMITED_TURN))).unwrap();
+    std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let mut session = craft_anything_engine::testing::session();
+    let agent = |name: &str| format!("[[backends]]\nname = \"{name}\"\nkind = \"agent_cli\"\nmodel = \"claude-code\"\ncommand = \"{}\"\n", program.display());
+    session.settings.ai = toml::from_str(&format!("{}\n{}", agent("Builder"), agent("Other"))).unwrap();
+    let engine = Engine::shared(session, crate::rebuild::tools::specs());
+    ws.set_person(|m| m.builder = Some("Builder".into())).unwrap();
+    let ask = |backend: Option<&str>| {
+        let params = serde_json::json!({"project": ws.root, "question": "where is it?", "backend": backend});
+        let answer = engine.call(crate::rebuild::tools::QUESTION_TOOL, params, CallOptions::new(Caller::Cli)).unwrap().to_json();
+        assert!(answer["result"]["answered"]["cost_usd"].is_null(), "{answer}");
+        ProjectUsage::read(&ws.root).known().unwrap().plan
+    };
+    assert_eq!(ask(Some("Other")), None);
+    let plan = ask(None).expect("the builder's limits are saved");
+    assert_eq!(plan.agent, "Builder");
+    let used = |name: &str| plan.windows.iter().find(|w| w.window == name).and_then(|w| w.used);
+    assert_eq!((used("five_hour"), used("seven_day")), (Some(0.82), Some(0.4)));
+}
+
 /// A turn whose agent says nothing about limits still records whose turn it was, so the app can
 /// say that agent doesn't report them rather than showing nothing.
 #[test]
