@@ -1256,7 +1256,7 @@ pub fn value_trace(img: &Image, prog: &Program, f: &Function, o: &ValueTraceOpts
     });
     let mut r = Report::new(result, summary, Confidence::Derived);
     r.limitations.push(Limitation::new("register_level", "values are tracked through registers only; memory and stack slots are not followed"));
-    r.limitations.extend(undecoded_instructions([f]));
+    r.limitations.extend(undecoded_instructions(seen.iter().filter_map(|a| prog.functions.get(a))));
     if du.truncated {
         r.limitations.push(Limitation::new("truncated", "hit max_nodes or max_edges"));
     }

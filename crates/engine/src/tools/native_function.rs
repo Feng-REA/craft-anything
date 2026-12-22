@@ -628,7 +628,14 @@ fn native_instruction_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             Confidence::Observed,
         )
     };
-    let e = ev(ctx, "native_instruction_show", params_json(&p))?.result(result).summary(summary).confidence(conf).location(Location::address(a)).build()?;
+    let unknown = f.filter(|_| result["kind"] == "invalid").and_then(|f| an::undecoded_instructions([f]));
+    let e = ev(ctx, "native_instruction_show", params_json(&p))?
+        .result(result)
+        .summary(summary)
+        .confidence(conf)
+        .limitations(unknown)
+        .location(Location::address(a))
+        .build()?;
     Ok(ToolOutput::evidence(e))
 }
 
@@ -670,7 +677,9 @@ fn native_call_site_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
             vec![Limitation::new("indirect_target_unknown", "the target is computed at run time (register or table); static analysis can't pin it")],
         ),
         (_, _, Some(_)) if insn.as_ref().is_some_and(|i| i.kind != Kind::Undecoded) => ("not_a_call", vec![], vec![]),
-        (_, _, _) => ("not_code", vec![], vec![]),
+        // The function goes on behind it, so it's code.
+        (_, _, Some(_)) if f.is_some() => ("unresolved", vec![], an::undecoded_instructions(f).into_iter().collect()),
+        _ => ("not_code", vec![], vec![]),
     };
     if f.is_none() && status != "not_code" {
         lims.push(Limitation::new("outside_function", "the site isn't inside a discovered function"));
@@ -928,6 +937,8 @@ mod tests {
             ("native_function_study", &helper, false),
             ("native_api_show", &helper, false),
             ("native_value_flow_show", &helper, false),
+            // It calls `helper`.
+            ("native_value_flow_show", &json!({"function": "main"}), false),
             ("native_call_graph_show", &json!({"address": "helper"}), false),
             ("native_call_path_find", &json!({"start": "helper"}), false),
             ("native_functions_list", &json!({}), false),
@@ -952,6 +963,13 @@ mod tests {
         for (file, not_compared) in [(&left, 1), (&right, 0)] {
             assert_eq!(call(&e, "app_builds_line_up", json!({"left": file, "right": file}))["result"]["counts"]["not_compared"], not_compared);
         }
+        // On arm64 the function goes on behind such an instruction, and one can ask about it alone.
+        let (mut arm64, layout64) = tk::elf64(tk::ElfArch::Aarch64, true);
+        let unknown = usize::try_from(tk::ELF_TEXT_OFF + tk::a64::HELPER).unwrap() + 4;
+        arm64[unknown..unknown + 4].copy_from_slice(&0x04a1_0000u32.to_le_bytes());
+        let (e64, place) = (engine_with("arm64", &arm64), json!({"address": format!("{:#x}", layout64.code_va + tk::a64::HELPER + 4)}));
+        assert!(says(&e64, "native_instruction_show", &place).0.is_some() && says(&e64, "native_call_site_resolve", &place).0.is_some());
+        assert_eq!(call(&e64, "native_call_site_resolve", place)["result"]["status"], "unresolved");
         // Several functions at once: the number and the place are of those asked for.
         cut[at - 0x44 + 15] = 0x06;
         let e = engine_with("two", &cut);

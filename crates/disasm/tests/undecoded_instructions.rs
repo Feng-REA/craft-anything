@@ -1,6 +1,7 @@
 //! Instructions the decoder doesn't know: an ARM function goes on behind them, and what is
 //! said about the function says that they are there.
 
+use craft_anything_disasm::dataflow::def_use;
 use craft_anything_disasm::{Flow, Image, Limits, Mode, NoControl, Program, Term, pseudo};
 use craft_anything_formats::{Arch, Binary, ImportSlot, Segment, Symbol, SymbolKind};
 use std::sync::Arc;
@@ -185,6 +186,19 @@ fn an_x86_function_that_stops_at_an_unknown_instruction_says_so() {
     assert!(prog.undecoded_limitation().is_some());
     let (_, whole) = analyze(Mode::X64, vec![0x85, 0xff, 0x74, 0x01, 0x90, 0xc3], &[0]);
     assert!(whole.undecoded_limitation().is_none() && whole.functions[&BASE].undecoded_limitation().is_none());
+}
+
+#[test]
+fn a_value_may_come_from_an_instruction_the_decoder_does_not_know() {
+    // mov r0, #5; ubfx r0, r0, #5, #6 twice; mov r1, #1; bl; bx lr
+    let words = [0xe3a0_0005, 0xe7e5_02d0, 0xe7e5_02d0, 0xe3a0_1001, 0xeb00_0000, 0xe12f_ff1e, 0xe12f_ff1e];
+    let (img, prog) = analyze(Mode::A32, a32(&words), &[0, 24]);
+    let flow = def_use(&img, &prog, &prog.functions[&BASE], 100, 100);
+    let at = |id: usize| flow.nodes[id].addr;
+    let into_call = |r: &str| flow.edges.iter().filter(|e| at(e.to) == Some(BASE + 16) && e.register == r).filter_map(|e| at(e.from)).collect::<Vec<_>>();
+    // Only the last unknown one is named, and it's no argument that the function sets.
+    assert_eq!([into_call("r0"), into_call("r1"), into_call("r2")], [vec![BASE, BASE + 8], vec![BASE + 12], vec![BASE + 8]]);
+    assert_eq!(flow.effects[0].inputs, ["r0", "r1"]);
 }
 
 #[test]
