@@ -4438,6 +4438,10 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch feature/r3.12-jvm-bootstrap-references
 - [x] Find the method parameter terminator outside object type names in JVM descriptors.
       — claimed: Afloat16, branch bugfix/r3.12-java-descriptor-boundary
+- [x] A Java class whose name starts with `L`, such as `Logger`, is found by that name. The letter
+      was cut off as if the name were a descriptor (`LLogger;`), so `java_class_show` reported no
+      such class and `java_class_users_find` no references.
+      — claimed: haranishi, branch bugfix/r3.12-java-class-names-starting-with-l
 - [x] Report incomplete Java class attribute tables while keeping readable attributes.
       — claimed: Plastic-time, branch bugfix/r3.12-java-truncated-attributes
 - [x] Return exception type names (a method's declared `throws` list and each `Code` exception-table catch type) as dotted names (e.g. `java.io.IOException`), instead of internal slashed names.

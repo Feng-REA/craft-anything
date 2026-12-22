@@ -295,8 +295,7 @@ impl Source {
 /// `com.example.Foo`, `Lcom/example/Foo;` or `com/example/Foo` → `com/example/Foo`.
 fn normalize_internal(name: &str) -> String {
     let n = name.trim();
-    let n = n.strip_prefix('L').map(|s| s.strip_suffix(';').unwrap_or(s)).unwrap_or(n);
-    n.replace('.', "/")
+    n.strip_prefix('L').and_then(|s| s.strip_suffix(';')).unwrap_or(n).replace('.', "/")
 }
 
 fn class_not_found(src: &Source, name: &str) -> ToolError {
@@ -812,6 +811,14 @@ mod tests {
 
     fn v_conf(v: &serde_json::Value) -> String {
         v["confidence"].as_str().unwrap_or_default().to_string()
+    }
+
+    /// Only the `L…;` of a descriptor goes: a class may have a name that starts with L.
+    #[test]
+    fn a_class_name_keeps_its_first_letter() {
+        for (given, name) in [("Logger", "Logger"), ("LLogger;", "Logger"), ("Lib.Logger", "Lib/Logger"), (" Lcom/example/Hello; ", "com/example/Hello")] {
+            assert_eq!(super::normalize_internal(given), name, "{given}");
+        }
     }
 
     #[test]
