@@ -756,7 +756,7 @@ impl Manifest {
     /// can continue it when the agent said (`place`). Another session, or none, forgets where the
     /// old one lived; the same one keeps what was known when the agent says nothing this time.
     pub fn keep_agent_session(&mut self, session: Option<String>, place: Option<(PathBuf, bool)>) {
-        if session != self.agent_session {
+        if session.is_none() || session != self.agent_session {
             self.agent_session_dir = None;
             self.agent_session_resumes = None;
         }
@@ -765,6 +765,15 @@ impl Manifest {
             self.agent_session_resumes = Some(resumes);
         }
         self.agent_session = session;
+    }
+
+    /// Take the saved session and where it lives from `other` (what's on disk).
+    pub fn take_agent_session(&mut self, other: &Manifest) {
+        self.agent_session = other.agent_session.clone();
+        self.agent_session_by = other.agent_session_by.clone();
+        self.agent_session_deep = other.agent_session_deep;
+        self.agent_session_dir = other.agent_session_dir.clone();
+        self.agent_session_resumes = other.agent_session_resumes;
     }
 
     /// The session `agent` saved in this mode. One saved before the mode was kept counts as
@@ -3879,6 +3888,11 @@ mod tests {
         assert_eq!(place(&ws.manifest), (Some(dir.clone()), Some(true)));
         ws.manifest.keep_agent_session(None, Some((dir, true)));
         assert_eq!((ws.manifest.agent_session.as_deref(), place(&ws.manifest)), (None, (None, None)), "no session has no place");
+        // A craft.json with a place and no session (edited by hand, say) is put right too.
+        ws.manifest.agent_session_dir = Some(ws.root.clone());
+        ws.manifest.agent_session_resumes = Some(true);
+        ws.manifest.keep_agent_session(None, None);
+        assert_eq!(place(&ws.manifest), (None, None));
     }
 
     /// A saved session is history only in the mode it ran in; one from before the mode was kept

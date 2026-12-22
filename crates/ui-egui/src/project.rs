@@ -1214,6 +1214,8 @@ fn checklist(ui: &mut Ui, steps: &[PlanStep], t: &Tokens, began: Option<std::tim
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
     pub root: PathBuf,
+    /// craft.json as it was then: a running build changes it after the project was opened.
+    pub saved: Option<craft_anything_engine::workspace::Manifest>,
     /// A built website to open.
     pub site: bool,
     /// A built program to start.
@@ -1231,6 +1233,7 @@ impl Facts {
         let dir = ws.app_dir();
         let a = ws.assets();
         Facts {
+            saved: Workspace::open(&ws.root).ok().map(|w| w.manifest),
             root: ws.root.clone(),
             site: rebuild::site_dir(&dir).is_some(),
             program: craft_anything_engine::outputs::launch_in(&dir, godot, cargo).is_some(),
@@ -1278,6 +1281,11 @@ impl CraftApp {
             self.facts_reader.job = None;
         }
         if let Some(f) = facts.filter(|f| self.workspace.as_ref().is_some_and(|w| w.root == f.root)) {
+            // A running build saves its session after each turn; the open project's copy of
+            // craft.json is otherwise read again only when the build ends.
+            if let (Some(ws), Some(saved)) = (self.workspace.as_mut(), &f.saved) {
+                ws.manifest.take_agent_session(saved);
+            }
             self.facts = f;
         }
     }
@@ -1709,7 +1717,8 @@ fn builder_session(ui: &mut Ui, m: &craft_anything_engine::workspace::Manifest, 
     if m.agent_session_resumes == Some(false) {
         let agent = agent.unwrap_or_else(|| tr("The builder"));
         let text = trf("{agent} can't continue this conversation, so the next request starts a new one from the project.", &[("agent", &agent)]);
-        ui.label(RichText::new(text).color(t.warning));
+        // The words say it; the warning colour is too faint for text on a light theme.
+        ui.label(RichText::new(text).color(t.text));
     }
 }
 
@@ -4142,6 +4151,23 @@ mod tests {
         app.open_workspace(ws.clone());
         assert!(!app.last_run.contains_key(&ws.root), "the newer saved attempt replaces the stale live tally");
         assert_eq!(last_run_words(&app, &ws.root).as_deref(), Some("This run used 12k tokens, about $0.25."));
+    }
+
+    /// #2280: the builder's session shows up while the build still runs, not only when it ends.
+    #[test]
+    fn a_session_saved_by_a_running_build_reaches_the_open_project() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.workspace = Some(ws.clone());
+        let mut worker = Workspace::open(&ws.root).unwrap();
+        worker.manifest.keep_agent_session(Some("ses_1".into()), Some((ws.root.clone(), false)));
+        worker.save().unwrap();
+        let facts = Facts::read(&ws, None, &CargoEnv::default());
+        app.facts_read(0, Some(facts));
+        let m = &app.workspace.as_ref().unwrap().manifest;
+        assert_eq!((m.agent_session.as_deref(), m.agent_session_resumes), (Some("ses_1"), Some(false)));
+        assert_eq!(m.agent_session_dir.as_deref(), Some(ws.root.as_path()));
     }
 
     /// A delayed TurnDone from an older attempt cannot supersede newer saved usage.

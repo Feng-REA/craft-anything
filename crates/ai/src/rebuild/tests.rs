@@ -6348,6 +6348,8 @@ cat >/dev/null
             self_check: None,
             reset_progress_after_notes: false,
             taken_in_turn: Vec::new(),
+            spend: Default::default(),
+            gate: None,
         }
     };
     let builder = |can_load: &str, resume: Option<String>, ws: &Workspace| {

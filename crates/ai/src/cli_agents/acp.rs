@@ -274,9 +274,11 @@ impl AcpCore {
     }
 
     /// Where the agent files the open session: the folder it was opened in, and whether the agent
-    /// said at `initialize` that it can load it again. None until a session is open.
+    /// said at `initialize` that it can load it again. None until a session is open: a saved one the
+    /// agent hasn't agreed to load yet isn't.
     pub fn session_place(&self) -> Option<crate::SessionPlace> {
-        self.session.as_ref().map(|_| crate::SessionPlace { dir: self.cwd.clone(), resumes: self.can_load })
+        let loading = self.pending.values().any(|p| *p == Pending::LoadSession);
+        self.session.as_ref().filter(|_| !loading).map(|_| crate::SessionPlace { dir: self.cwd.clone(), resumes: self.can_load })
     }
 
     /// The session a builder's turn was to continue can't be had ([`crate::Conversation::session_lost`]).
@@ -1198,6 +1200,22 @@ mod tests {
             assert_eq!(c.session_place(), None, "no session yet, so no place");
             c.line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_1"}}"#);
             assert_eq!(c.session_place(), Some(crate::SessionPlace { dir: cwd, resumes: can_load }));
+        }
+    }
+
+    /// A turn can end (cancelled) while the saved session is still being loaded.
+    #[test]
+    fn a_session_still_being_loaded_has_no_place_until_the_agent_accepts_it() {
+        for (answer, accepted) in
+            [(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#, true), (r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"gone"}}"#, false)]
+        {
+            let mut c = core(Some("ses_1"));
+            c.start();
+            let load = sent(&c.line(r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true}}}"#));
+            assert_eq!(load[0]["method"], "session/load");
+            assert_eq!(c.session_place(), None, "not accepted yet");
+            c.line(answer);
+            assert_eq!(c.session_place().is_some(), accepted);
         }
     }
 
