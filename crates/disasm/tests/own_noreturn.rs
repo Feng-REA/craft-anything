@@ -2,7 +2,7 @@
 //! on after the call when its body returns, wherever it stands in the file.
 
 use craft_anything_disasm::{Control, Image, Limits, NoControl, Program};
-use craft_anything_formats::ImportSlot;
+use craft_anything_formats::{Arch, Binary, ImportSlot, Symbol, SymbolKind};
 use craft_anything_testkit::program_facts::elf_with_functions;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -61,12 +61,38 @@ fn a_name_counts_only_when_the_body_does_not_return() {
         // Both return, but not to their caller.
         ("longjmp", ret.clone(), "other", hlt.clone(), false),
         ("_Unwind_Resume", ret.clone(), "other", hlt.clone(), false),
+        // Two names for one address.
+        ("_Unwind_Resume", vec![], "abort", ret.clone(), false),
+        ("err", vec![], "abort", ret.clone(), true),
     ] {
         assert_eq!(caller_goes_on(&image(&[("run", call(0, 1)), (callee, body), (other, last)])), goes_on, "{callee} before {other}");
     }
     // The same when the caller comes after it.
     assert!(caller_goes_on(&image(&[("err", ret), ("run", call(1, 0))])));
     assert!(!caller_goes_on(&image(&[("err", hlt), ("run", call(1, 0))])));
+}
+
+#[test]
+fn a_return_with_a_condition_is_a_return() {
+    // bxeq lr; popeq {r4, pc}; moveq pc, lr; and moveq r0, r1.
+    for (word, goes_on) in [(0x012f_ff1eu32, true), (0x08bd_8010, true), (0x01a0_f00e, true), (0x01a0_0001, false)] {
+        // `run`: push {r4, lr}; bl 0x1010; pop {r4, pc}. `err` is at 0x1010, with a bkpt behind the word.
+        let code: Vec<u8> = [0xe92d_4010, 0xeb00_0001, 0xe8bd_8010, 0, word, 0xe120_0070].into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut bin = Binary::raw(Arch::Arm, 0x1000, code.len() as u64, 0);
+        let function = |name: &str, addr| Symbol {
+            name: name.into(),
+            demangled: None,
+            addr,
+            size: 0,
+            kind: SymbolKind::Function,
+            global: true,
+            weak: false,
+            defined: true,
+            dynamic: false,
+        };
+        bin.symbols = vec![function("run", 0x1000), function("err", 0x1010)];
+        assert_eq!(caller_goes_on(&Image::from_binary(Arc::from(code), bin)), goes_on, "{word:#010x}");
+    }
 }
 
 #[test]

@@ -264,14 +264,18 @@ fn own_noreturn(ctx: &Ctx<'_>, known: &BTreeSet<u64>, ctl: &dyn Control) -> Resu
     let mut never = BTreeSet::new();
     // Where a body starts, and its size when the file says it.
     let mut named: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut elsewhere = BTreeSet::new();
     for s in ctx.img.bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Function && is_noreturn(&s.name)) {
         let entry = clean_code_addr(ctx.mode, s.addr);
         never.insert(entry);
-        if !returns_elsewhere(&s.name) {
+        if returns_elsewhere(&s.name) {
+            elsewhere.insert(entry);
+        } else {
             let size = named.entry(entry).or_default();
             *size = s.size.max(*size);
         }
     }
+    named.retain(|entry, _| !elsewhere.contains(entry));
     let mut room = ctx.limits.max_total_insns;
     // A name that goes can be what another one rested on. The rounds are few because a file could
     // hold a chain of any length.
@@ -331,7 +335,14 @@ fn can_return(
             match flow {
                 Flow::Return => return Ok(Some(true)),
                 Flow::Stop => {}
-                Flow::Next => goes_on = true,
+                Flow::Next => {
+                    goes_on = true;
+                    // In 32-bit ARM code a return, or a jump through a register, can have a condition.
+                    let leaves = |i: Insn| i.kind == Kind::Branch || i.writes.iter().any(|w| w == "r15");
+                    if matches!(ctx.mode, Mode::A32 | Mode::T32) && ctx.img.decode(a, false).is_some_and(leaves) {
+                        return Ok(Some(true));
+                    }
+                }
                 Flow::Jump { target } | Flow::Cond { target } => {
                     goes_on = matches!(flow, Flow::Cond { .. });
                     import = ctx.stubs.get(&target);
