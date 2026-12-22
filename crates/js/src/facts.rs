@@ -1423,15 +1423,21 @@ pub(crate) fn require_spec(call: &CallExpression<'_>) -> Option<String> {
 /// Whether a method is called on a web server or one of its routers. `r` is what the callee stands
 /// for: `express().get` for the `app.get` of `const app = express()`, so what is written counts too.
 fn is_server(r: &Ref, call: &CallExpression<'_>) -> bool {
-    let on = r.segs.iter().rev().nth(1).map_or("", String::as_str);
+    let mut before = r.segs.iter().rev().skip(1);
+    let on = before.next().map_or("", String::as_str);
     let object = call.callee.get_inner_expression().as_member_expression().map(|m| m.object());
     let written = object.and_then(|o| o.get_identifier_reference()).map_or("", |id| id.name.as_str());
-    let made = on.ends_with(')') && matches!(r.module.as_deref(), Some("express" | "fastify" | "koa-router" | "@koa/router" | "polka" | "restify"));
+    // `express()`, but not what that gives back: `express().get('cache')`.
+    let made = on.ends_with(')')
+        && !before.any(|call| call.ends_with(')'))
+        && matches!(r.module.as_deref(), Some("express" | "fastify" | "koa-router" | "@koa/router" | "polka" | "restify"));
+    // These send requests, whatever the variable is called.
+    let client = matches!(r.module.as_deref(), Some("ky" | "got" | "superagent" | "supertest" | "undici"));
     // A path alone asks for something: a setting of Express, or a client that is called `server`.
     let handled = call.arguments.len() > 1 || r.segs.last().is_some_and(|last| last == "route");
     // What a call returned as `api` is as often a client, so that name counts only for the value itself.
     matches!(on, "app" | "router" | "server" | "fastify" | "api" | "routes")
-        || handled && (made || matches!(written, "app" | "router" | "server" | "fastify" | "routes"))
+        || handled && !client && (made || matches!(written, "app" | "router" | "server" | "fastify" | "routes"))
 }
 
 fn is_effect(name: &str, module: Option<&str>) -> bool {

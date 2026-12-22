@@ -43,7 +43,9 @@ fn calls_to_a_service_and_settings_are_no_routes() {
         "const notes = createClient();\nnotes.get('/notes');",
         "const app = require('express')();\napp.get('title');\napp.get('/title');",
         "const site = require('express')();\nsite.locals.cache.put('/notes', list);",
-        "import server from 'ky';\nserver.get('/notes');",
+        "const site = require('express')();\nconst cache = site.get('cache');\ncache.put('/notes', list);",
+        "import server from 'ky';\nserver.get('/notes');\nserver.post('/notes', { json: note });",
+        "const server = require('got').extend(options);\nserver.post('/notes', { json: note });",
     ] {
         assert!(routes(src).is_empty(), "{src}");
     }
