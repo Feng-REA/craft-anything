@@ -43,7 +43,7 @@ pub fn apply(feed: &mut Vec<FeedItem>, e: &RunEvent) {
                 }
             }
         }
-        RunEvent::Agent(AgentEvent::Status { text }) => match feed.last_mut() {
+        RunEvent::Agent(AgentEvent::Status { text } | AgentEvent::Note { text }) => match feed.last_mut() {
             Some(FeedItem::Work { notes, .. }) => notes.push(text.clone()),
             _ => feed.push(FeedItem::Work { tools: Vec::new(), notes: vec![text.clone()] }),
         },

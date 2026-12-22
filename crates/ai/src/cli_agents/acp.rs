@@ -359,7 +359,7 @@ impl AcpCore {
         self.session_has_history = self.opened_with_history;
         let mut out = Vec::new();
         if first && ACP_OWN_MODEL_AGENTS.contains(&self.agent.as_str()) {
-            out.push(Out::Event(AgentEvent::Status { text: self.own_model_note() }));
+            out.push(Out::Event(AgentEvent::Note { text: self.own_model_note() }));
         }
         out.extend(self.flush());
         out
@@ -368,7 +368,9 @@ impl AcpCore {
     /// Which model an agent that keeps its own ([`ACP_OWN_MODEL_AGENTS`]) said it's using, from the
     /// session it opened; when it didn't say, that it uses its profile's, unnamed rather than guessed.
     fn own_model_note(&self) -> String {
-        match self.current_model.trim() {
+        // Newer agents report it as a session option instead of in `models`.
+        let reported = Some(self.current_model.clone()).filter(|m| !m.trim().is_empty()).or_else(|| Self::config_current(&self.config_options, "model"));
+        match reported.as_deref().unwrap_or_default().trim() {
             "" => format!("{} didn't say which model it's using: it uses the one in its own profile, not the model picked here.", self.agent_name),
             model => format!("{} is using {model}, from its own profile.", self.agent_name),
         }

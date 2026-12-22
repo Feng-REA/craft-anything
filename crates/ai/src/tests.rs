@@ -2627,7 +2627,7 @@ done
     assert!(conversation.is_busy(), "the steps arrive while the turn is still running");
     assert!(!events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })), "{events:?}");
     assert!(
-        events.iter().any(|e| matches!(e, AgentEvent::Status { text } if text.contains("is using nous/hermes-test") && text.contains("own profile"))),
+        events.iter().any(|e| matches!(e, AgentEvent::Note { text } if text.contains("is using nous/hermes-test") && text.contains("own profile"))),
         "the model Hermes reported is named: {events:?}"
     );
 
@@ -2648,7 +2648,7 @@ fn hermes_over_acp_without_a_model_says_so_rather_than_guessing() {
     let notes: Vec<String> = out
         .into_iter()
         .filter_map(|o| match o {
-            cli_agents::acp::Out::Event(AgentEvent::Status { text }) => Some(text),
+            cli_agents::acp::Out::Event(AgentEvent::Note { text }) => Some(text),
             _ => None,
         })
         .collect();
@@ -2658,7 +2658,19 @@ fn hermes_over_acp_without_a_model_says_so_rather_than_guessing() {
     other.start();
     other.line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
     let out = other.line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#);
-    assert!(!out.iter().any(|o| matches!(o, cli_agents::acp::Out::Event(AgentEvent::Status { .. }))));
+    assert!(!out.iter().any(|o| matches!(o, cli_agents::acp::Out::Event(AgentEvent::Status { .. } | AgentEvent::Note { .. }))));
+}
+
+/// A Hermes that reports its model only as a session option (`configOptions`) is still named.
+#[test]
+fn hermes_over_acp_names_a_model_reported_as_a_session_option() {
+    let mcp = cli_agents::McpCommand { command: "craft-anything-cli".into(), args: vec!["mcp".into()], notes: None };
+    let mut core = cli_agents::acp::AcpCore::new("Hermes", "hermes", "Hermes Agent", std::env::temp_dir(), mcp, None);
+    core.start();
+    core.line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+    let out = core.line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","configOptions":[{"id":"model","currentValue":"nous/from-options"}]}}"#);
+    let named = |o: &cli_agents::acp::Out| matches!(o, cli_agents::acp::Out::Event(AgentEvent::Note { text }) if text.contains("is using nous/from-options"));
+    assert!(out.iter().any(named), "{out:?}");
 }
 
 /// The answer bound a request sent, in whichever field it went.

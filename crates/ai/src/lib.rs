@@ -479,6 +479,11 @@ pub enum AgentEvent {
     Status {
         text: String,
     },
+    /// Something worth keeping in the conversation (which model an agent reported), where a
+    /// [`AgentEvent::Status`] is replaced by the next one and gone once the answer starts.
+    Note {
+        text: String,
+    },
     /// A replacement for the builder's live checklist, without starting a tool call.
     PlanUpdated {
         steps: Vec<craft_anything_engine::feed::PlanStep>,

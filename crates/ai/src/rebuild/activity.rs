@@ -224,7 +224,7 @@ impl Activity {
             RunEvent::Agent(a) => match a {
                 // The raw stream's own text (#547): not a line of the activity log.
                 AgentEvent::TextDelta { .. } | AgentEvent::Raw { .. } => {}
-                AgentEvent::Status { .. } | AgentEvent::Output { .. } => new.extend(agent_line(a)),
+                AgentEvent::Status { .. } | AgentEvent::Note { .. } | AgentEvent::Output { .. } => new.extend(agent_line(a)),
                 AgentEvent::PlanUpdated { .. } => new.push((LineKind::Note, "Updated its checklist".into())),
                 AgentEvent::ToolStarted { tool, .. } if tool == "TodoWrite" => new.push((LineKind::Note, "Updated its checklist".into())),
                 AgentEvent::ToolStarted { tool, .. } if tool == "build_checklist" => {}
@@ -312,7 +312,7 @@ impl Activity {
 /// CLI prints these too, through [`logged`], so a run reads the same in a terminal as in the log.
 pub fn agent_line(e: &AgentEvent) -> Option<(LineKind, String)> {
     match e {
-        AgentEvent::Status { text } => Some((LineKind::Note, text.clone())),
+        AgentEvent::Status { text } | AgentEvent::Note { text } => Some((LineKind::Note, text.clone())),
         AgentEvent::Output { text } => Some((LineKind::Output, text.clone())),
         // A cost isn't said here: a resumed agent's figure can't be tied to one turn.
         AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, .. } => {

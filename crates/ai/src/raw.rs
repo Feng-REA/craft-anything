@@ -243,7 +243,7 @@ impl RawLog {
     fn record_other(&mut self, e: &AgentEvent) {
         match e {
             AgentEvent::TextDelta { .. } | AgentEvent::Output { .. } => {}
-            AgentEvent::Status { text } => {
+            AgentEvent::Status { text } | AgentEvent::Note { text } => {
                 self.push(RawKind::Note, None, None, text);
             }
             AgentEvent::PlanUpdated { steps } => {

@@ -35,6 +35,12 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
                 chat.push(ChatItem::Status(text));
             }
         }
+        AgentEvent::Note { text } => {
+            end_streaming(chat);
+            // Above the status, which goes on saying what's happening until the answer starts.
+            let at = chat.len() - usize::from(matches!(chat.last(), Some(ChatItem::Status(_))));
+            chat.insert(at, ChatItem::Note(text));
+        }
         AgentEvent::ToolStarted { call_id, tool, .. } => {
             end_streaming(chat);
             chat.push(ChatItem::Tool { call_id, tool, ok: None, summary: String::new(), evidence_id: None, evidence: None });
@@ -523,7 +529,7 @@ fn item_ui(ui: &mut Ui, item: &ChatItem, beginner: bool, dense: bool, open: bool
                 }
             });
         }
-        ChatItem::Status(text) => {
+        ChatItem::Status(text) | ChatItem::Note(text) => {
             activity_row(ui, RichText::new(text).italics().color(t.text_dim).size(theme::CAPTION));
         }
         ChatItem::Tool { tool, ok, summary, evidence, .. } => {
@@ -803,6 +809,25 @@ mod tests {
             let commands = &h.output().platform_output.commands;
             assert!(commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == text)), "{commands:?}");
         }
+    }
+
+    /// The model Hermes reports over ACP is said before its answer and stays in the chat after it
+    /// (#1688): a status there was replaced by the next one and removed when the answer began.
+    #[test]
+    fn a_note_outlives_the_statuses_and_the_answer() {
+        let note = ChatItem::Note("Hermes Agent is using nous/hermes-test, from its own profile.".into());
+        let ChatItem::Note(text) = note.clone() else { return };
+        let mut chat = vec![ChatItem::User("hi".into())];
+        apply_event(&mut chat, AgentEvent::Status { text: "Starting Hermes…".into() });
+        apply_event(&mut chat, AgentEvent::Note { text });
+        assert_eq!(chat[1..], [note.clone(), ChatItem::Status("Starting Hermes…".into())]);
+        apply_event(&mut chat, AgentEvent::Status { text: "Reading".into() });
+        apply_event(&mut chat, AgentEvent::TextDelta { text: "Hello".into() });
+        apply_event(
+            &mut chat,
+            AgentEvent::TurnDone { backend: "Hermes".into(), input_tokens: 0, output_tokens: 0, tokens_unknown: true, cost_usd: None, cost_is_estimate: false },
+        );
+        assert_eq!(chat[1..], [note, ChatItem::Assistant { text: "Hello".into(), backend: Some("Hermes".into()), streaming: false }]);
     }
 
     #[test]

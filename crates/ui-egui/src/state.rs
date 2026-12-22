@@ -149,6 +149,8 @@ pub enum ChatItem {
         streaming: bool,
     },
     Status(String),
+    /// A line that stays, unlike a status: which model an agent reported.
+    Note(String),
     Tool {
         call_id: String,
         tool: String,

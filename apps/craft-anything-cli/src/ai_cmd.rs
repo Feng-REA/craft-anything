@@ -231,7 +231,7 @@ pub fn chat(cli: &Cli, a: &ChatArgs) -> u8 {
             }
             match &ev {
                 AgentEvent::TextDelta { text } if !jsonl => write_raw(text),
-                AgentEvent::Status { text } if !jsonl => eprintln!("· {text}"),
+                AgentEvent::Status { text } | AgentEvent::Note { text } if !jsonl => eprintln!("· {text}"),
                 AgentEvent::ToolStarted { tool, .. } if !jsonl => eprintln!("→ {tool}"),
                 AgentEvent::ToolFinished { tool, ok, summary, evidence_id, .. } if !jsonl => {
                     let ev = evidence_id.as_deref().map(|e| format!(" [{e}]")).unwrap_or_default();
