@@ -20,9 +20,10 @@ fn project(objects: Vec<Value>) -> serde_json::Value {
 #[test]
 fn an_ordered_set_lists_its_items_by_their_number() {
     for class in ["NSOrderedSet", "NSMutableOrderedSet"] {
-        let mut set = vec![("$class".into(), Value::Uid(2))];
+        // The first one has no number: it isn't left out, but comes last.
+        let mut set = vec![("$class".into(), Value::Uid(2)), ("NS.object.end".into(), Value::Integer(11))];
         set.extend([10, 2, 0, 9, 1, 3, 4, 5, 6, 7, 8].map(|n| (format!("NS.object.{n}"), Value::Integer(n))));
-        assert_eq!(project(vec![Value::Dict(set), class_dict(class)])["items"], json!([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), "{class}");
+        assert_eq!(project(vec![Value::Dict(set), class_dict(class)])["items"], json!([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]), "{class}");
     }
 }
 

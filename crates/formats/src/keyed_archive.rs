@@ -192,9 +192,10 @@ fn collect_uids(v: &Value, out: &mut Vec<u64>, depth: usize) {
 }
 
 /// The items of an ordered set, which has them as `NS.object.0`, `NS.object.1`, … in any order.
+/// One with something else than a number comes last.
 fn numbered(set: &Value) -> Vec<&Value> {
     let Value::Dict(d) = set else { return Vec::new() };
-    let mut items: Vec<(u64, &Value)> = d.iter().filter_map(|(k, v)| Some((k.strip_prefix("NS.object.")?.parse().ok()?, v))).collect();
+    let mut items: Vec<(u64, &Value)> = d.iter().filter_map(|(k, v)| Some((k.strip_prefix("NS.object.")?.parse().unwrap_or(u64::MAX), v))).collect();
     items.sort_by_key(|(n, _)| *n);
     items.into_iter().map(|(_, v)| v).collect()
 }
