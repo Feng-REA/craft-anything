@@ -3625,6 +3625,11 @@ Owner: open · Status: in progress
 - [x] An application graph counts the edges its cap drops, reports an `edge_cap` limitation, and
       `js_app_map` marks coverage partial when the graph was cut by its node or edge cap.
       — claimed: AlexJoaquimPereira, branch bugfix/r3.12-app-graph-edge-cap
+- [x] A saved `js_app_map` answer that holds one page of its files is completed with the options the
+      map was made with (extra folders, limits on files, bytes and nodes), which its record now
+      holds. With the default ones the map was another, and tools that compare or follow it said the
+      app had changed
+      — claimed: haranishi, branch bugfix/r3.12-saved-app-maps-with-options
 - [x] `js_app` resolves only the first 2,000 imports of a module and drops every
       `ModuleFacts.truncated` kind, so later dependencies lose their edge and role and no
       limitation says a list was cut; resolve every retained import, report facts truncation, and
