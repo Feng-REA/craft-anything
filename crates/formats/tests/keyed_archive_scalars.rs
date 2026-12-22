@@ -38,7 +38,10 @@ fn dictionary_keys_that_read_the_same_are_all_kept() {
     assert_eq!(dictionary("1", &["int", "text"])["entries"], json!([{"key": 1, "value": "int"}, {"key": "1", "value": "text"}]));
     assert_eq!(dictionary("2", &["int", "text"])["entries"], json!({"1": "int", "2": "text"}));
     assert_eq!(dictionary("2", &["int", "text"]).get("$note"), None);
-    assert_eq!(dictionary("2", &["int"])["$note"], "keys: 2, values: 1", "a damaged one says what it lost");
+    // A damaged one keeps what has no partner, and says so.
+    let damaged = dictionary("2", &["int"]);
+    assert_eq!((&damaged["entries"], &damaged["$note"]), (&json!([{"key": 1, "value": "int"}, {"key": "2", "value": null}]), &json!("keys: 2, values: 1")));
+    assert_eq!(dictionary("2", &["int", "text", "more"])["entries"][2], json!({"key": null, "value": "more"}));
 }
 
 /// Inline `NS.string` and `Value::Real` `NS.time` continue to project as expected.

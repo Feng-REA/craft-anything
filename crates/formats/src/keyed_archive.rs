@@ -163,8 +163,16 @@ impl KeyedArchive {
 
     /// Project the object graph below `idx` into JSON. Inline containers beyond the depth limit become `{"$note": "projection limit"}`.
     pub fn project(&self, idx: u64) -> Json {
-        let mut p = Projector { a: self, expanded: HashSet::new(), nodes: 0, bytes_left: MAX_REFERENCED_BYTES };
-        p.uid(idx, 0)
+        self.projector().uid(idx, 0)
+    }
+
+    /// The same for a value that stands in `$top` itself.
+    pub fn project_value(&self, value: &Value) -> Json {
+        self.projector().value(value, 0)
+    }
+
+    fn projector(&self) -> Projector<'_> {
+        Projector { a: self, expanded: HashSet::new(), nodes: 0, bytes_left: MAX_REFERENCED_BYTES }
     }
 }
 
@@ -300,11 +308,12 @@ impl<'a> Projector<'a> {
                 let vals = self.list(obj.get("NS.objects"), depth);
                 let counts = (keys.len(), vals.len());
                 let text = |key: &Json| key.as_str().map_or_else(|| key.to_string(), str::to_string);
-                let entries = if keys.iter().map(text).collect::<HashSet<_>>().len() == keys.len() {
+                let entries = if counts.0 == counts.1 && keys.iter().map(text).collect::<HashSet<_>>().len() == keys.len() {
                     keys.iter().map(text).zip(vals).collect()
                 } else {
-                    // Keys that read the same, such as 1 and "1".
-                    keys.into_iter().zip(vals).map(|(key, value)| json!({"key": key, "value": value})).collect::<Json>()
+                    // Keys that read the same, such as 1 and "1", or one without a partner.
+                    let (mut keys, mut vals) = (keys.into_iter(), vals.into_iter());
+                    (0..counts.0.max(counts.1)).map(|_| json!({"key": keys.next(), "value": vals.next()})).collect::<Json>()
                 };
                 let mut dictionary = json!({"$class": c, "$index": idx, "entries": entries});
                 if counts.0 != counts.1 {

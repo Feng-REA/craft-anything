@@ -921,7 +921,7 @@ fn apple_archive_decode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let object = a.root(p.root.as_deref());
     let value = values.iter().find(|(k, _)| k == wanted).or_else(|| values.first().filter(|_| p.root.is_none() && object.is_none()));
     let (root_name, root, tree) = match (value, object) {
-        (Some((name, value)), _) => (name.clone(), None, value.to_json()),
+        (Some((name, value)), _) => (name.clone(), None, a.project_value(value)),
         (None, Some((name, object))) => (name, Some(object), a.project(object)),
         (None, None) => {
             let names = a.top.iter().map(|(k, _)| k.as_str()).chain(values.iter().map(|(k, _)| k.as_str()));
@@ -1680,6 +1680,12 @@ mod tests {
         let path = archive(vec![("other", fx::P::Uid(1)), ("root", fx::P::Data(vec![7; 3]))]);
         let r = call(&e, "apple_archive_decode", json!({"path": path}))["result"].clone();
         assert_eq!((&r["root"], &r["tree"]["$data"], r["top"].to_string().contains("BwcH")), (&json!("root"), &json!("BwcH"), false));
+        // A list leads to its objects, and stops where a saved answer couldn't be read back.
+        let path = archive(vec![("list", (0..140).fold(fx::P::Uid(1), |inner, _| fx::P::Array(vec![inner])))]);
+        let deep = call(&e, "apple_archive_decode", json!({"path": path}));
+        assert!(serde_json::from_str::<serde_json::Value>(&deep.to_string()).is_ok_and(|read| read["result"]["tree"][0][0].is_array()));
+        let path = archive(vec![("list", fx::P::Array(vec![fx::P::Uid(1)]))]);
+        assert_eq!(call(&e, "apple_archive_decode", json!({"path": path}))["result"]["tree"][0]["title"], "Groceries");
     }
 
     #[test]
