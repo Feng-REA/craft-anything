@@ -1316,6 +1316,8 @@ fn kind_label(b: &BackendConfig) -> String {
 
 /// On a card that is ready because its key is in the environment: lists the service's models.
 const CHOOSE_MODEL: &str = "Choose a model";
+/// Beside the reason why that list didn't come.
+const TRY_AGAIN: &str = "Try again";
 
 /// How a card that asks for a key looks: its field, and the button that adds it.
 pub(crate) struct KeyCard {
@@ -1325,11 +1327,11 @@ pub(crate) struct KeyCard {
     pub connect: &'static str,
 }
 
-/// The AI a card adds, with the model picked on it when there is one to be seen. The card is done
-/// with then, so its list is forgotten.
-pub(crate) fn card_config(app: &mut CraftApp, d: &Detected) -> BackendConfig {
+/// The AI a card adds, with the model picked on it when there is one to be seen. The pick stays: the
+/// card is there until the AI is added, and a second press adds the same.
+pub(crate) fn card_config(app: &CraftApp, d: &Detected) -> BackendConfig {
     let mut config = d.suggestion.clone();
-    if let Some(choice) = app.card_models.remove(&config.name)
+    if let Some(choice) = app.card_models.get(&config.name)
         && choice.shown()
         && !choice.chosen().is_empty()
     {
@@ -1395,15 +1397,31 @@ pub(crate) fn key_controls(app: &mut CraftApp, ui: &mut Ui, d: &Detected, card: 
     } else {
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), height), egui::Layout::right_to_left(egui::Align::Center), actions);
     }
+    let mut again = None;
     if listing {
-        model_pick::status_line(ui, model_pick::choice_mut(app, &slot), None);
+        let choice = model_pick::choice_mut(app, &slot);
+        // With the key in the environment nothing can be typed that would ask again.
+        let failed = key.is_empty() && choice.error.is_some();
+        let words = widgets::label_galley(ui, &tr(TRY_AGAIN), theme::CAPTION, Tokens::get(ui.ctx()).text).size().x;
+        let width = ui.available_width() - if failed { words + gap } else { 0.0 };
+        let line = Vec2::new(ui.available_width(), model_pick::STATUS_H);
+        ui.allocate_ui_with_layout(line, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            model_pick::status_line_w(ui, choice, None, width, false);
+            if failed {
+                again = Some(widgets::caption_link(ui, TRY_AGAIN)).filter(egui::Response::clicked);
+            }
+        });
     }
-    if choose {
-        model_pick::choice_mut(app, &slot).want(ask_with(String::new()));
+    if choose || again.is_some() {
+        let choice = model_pick::choice_mut(app, &slot);
+        choice.want(ask_with(String::new()));
+        // This link goes while the list is on its way.
+        choice.focus_field = again.is_some_and(|link| link.has_focus());
         ui.ctx().request_repaint();
     }
     if connect {
         let config = card_config(app, d);
+        app.card_models.remove(&name);
         // The key goes to the keychain; the app keeps no copy of it.
         app.key_inputs.remove(&name);
         app.add_backend(config, Some(key));
@@ -3461,8 +3479,11 @@ mod model_options_tests {
     /// The model of the AI that the card's own button adds.
     fn added_model(h: &mut egui_kittest::Harness<'_, CraftApp>, button: &str) -> String {
         use egui_kittest::kittest::{NodeT, Queryable};
-        h.get_all_by_label(button).find(|n| !n.accesskit_node().is_disabled()).expect("the card is ready").click();
-        h.run_steps(2);
+        // Twice, as a double click does: the card is there until the AI is added.
+        for _ in 0..2 {
+            h.get_all_by_label(button).find(|n| !n.accesskit_node().is_disabled()).expect("the card is ready").click();
+            h.run_steps(2);
+        }
         let started = std::time::Instant::now();
         while !h.state().jobs.list.is_empty() && started.elapsed() < std::time::Duration::from_secs(5) {
             for finished in h.state_mut().jobs.poll() {
@@ -3505,6 +3526,34 @@ mod model_options_tests {
             h.run_steps(2);
             assert_eq!(added_model(&mut h, add), "other/model", "{add} takes the model picked");
             assert!(!h.state().hub.saved_backend_key("OpenRouter").unwrap(), "the key stays in the environment");
+        }
+    }
+
+    /// A list that didn't come can be asked for again: with the key in the environment there is
+    /// nothing to type that would do it.
+    #[test]
+    fn a_card_asks_again_for_a_list_that_did_not_come() {
+        use craft_anything_engine::evidence::{ErrorCode, ToolError};
+        use egui_kittest::kittest::Queryable;
+
+        for first_run in [false, true] {
+            let (_tmp, mut h) = ready_card(first_run);
+            h.get_by_label("Choose a model").click();
+            h.run_steps(3);
+            let (seq, below) = (h.state().card_models["OpenRouter"].awaiting.expect("the models were asked for"), card_model(&h).rect());
+            assert!(h.query_by_label("Try again").is_none());
+            let refused = ToolError::new(ErrorCode::TimedOut, "no answer");
+            crate::model_pick::listed(h.state_mut(), &crate::model_pick::Slot::Card("OpenRouter".into()), seq, Err(refused));
+            h.run_steps(2);
+            assert!(h.query_by_label("no answer").is_some() && card_model(&h).rect() == below, "the reason is told in its place");
+            h.get_by_label("Try again").focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(3);
+            assert_ne!(h.state().card_models["OpenRouter"].awaiting, Some(seq), "a new request");
+            assert!(h.query_by_label("Try again").is_none() && card_model(&h).is_focused(), "the model field has the focus of the link that is gone");
+            models_arrive(&mut h, &["usual/model", "other/model"]);
+            assert!(card_model(&h).is_focused());
         }
     }
 

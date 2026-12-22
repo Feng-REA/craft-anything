@@ -82,6 +82,8 @@ pub struct ModelChoice {
     pub wanted: bool,
     /// The typing field has the keyboard focus: the list that takes its place gets it.
     field_focused: bool,
+    /// The typing field takes the keyboard focus, from a link that is gone once it is pressed.
+    pub focus_field: bool,
     /// "Custom model or alias…" is chosen.
     pub custom: bool,
     /// What was typed for it (also used when there is no list).
@@ -113,9 +115,10 @@ impl ModelChoice {
     }
 
     /// The link that asks for the list was pressed: ask with nothing typed, so with the key in the
-    /// environment, and without the wait that typing gets.
+    /// environment, and without the wait that typing gets. Also once more, after a list didn't come.
     pub fn want(&mut self, ask: Ask) {
         self.wanted = true;
+        self.asked = None;
         self.typed = Some((ask, f64::NEG_INFINITY));
     }
 
@@ -276,6 +279,9 @@ pub(crate) fn model_picker(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt
         let r = field(ui, &mut choice.typed_model, "Model", "model name", width);
         // So a list that comes doesn't put a model of its own in the place of the one that stands here.
         choice.custom = !choice.typed_model.trim().is_empty();
+        if std::mem::take(&mut choice.focus_field) {
+            r.request_focus();
+        }
         choice.field_focused = r.has_focus();
         return r.rect;
     }
@@ -336,14 +342,9 @@ pub fn row_label(id: &str, note: Option<&ListedModel>) -> String {
 }
 
 /// One line that always keeps its height: the models being looked for, how many were found, or
-/// why not; `test` (a test's outcome) takes the line when there is one.
-pub(crate) fn status_line(ui: &mut Ui, choice: &ModelChoice, test: Option<&TestLine>) {
-    let width = ui.available_width();
-    status_line_w(ui, choice, test, width, false);
-}
-
-/// [`status_line`] in a given width, so it can share a row with buttons. `checkpoints` counts what
-/// was found as ComfyUI checkpoints rather than models.
+/// why not; `test` (a test's outcome) takes the line when there is one. In a given width, so it can
+/// share a row with buttons. `checkpoints` counts what was found as ComfyUI checkpoints rather than
+/// models.
 pub(crate) fn status_line_w(ui: &mut Ui, choice: &ModelChoice, test: Option<&TestLine>, width: f32, checkpoints: bool) {
     let t = Tokens::get(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(0.0), STATUS_H), egui::Sense::hover());
