@@ -29,9 +29,12 @@ fn punctuation_in_an_identifier_is_read() {
         dm("_$s3cxx6insideySdSo5depotO0042RackCIntdepotCrateCDouble_HuFIiijHbAxraDeaVF"),
         "cxx.inside(__C.depot.Rack<CInt, depot.Crate<CDouble>>) -> Swift.Double"
     );
-    // Constructed: `a`, one code point and `b`. U+D87E stands for `~`. U+D800 would be a NUL, which
-    // no name holds, and nothing from U+D880 up to U+DFFF is a character.
+    // Constructed: `a`, one code point and `b`. U+D87E stands for `~`. The first and the last of the
+    // range are names of their own here. U+D800 would be a NUL, which no name holds, and nothing
+    // from U+D880 up to U+DFFF is a character.
     assert_eq!(dm("$s4main007ab_soJkSivp"), "main.a~b : Swift.Int");
+    assert_eq!(dm("$s4main004jbJbSivp"), "main.\u{1} : Swift.Int");
+    assert_eq!(dm("$s4main004EeJbSivp"), "main.\u{7f} : Swift.Int");
     for s in ["$s4main007ab_zdJkSivp", "$s4main007ab_yoJkSivp", "$s4main007ab_geElSivp"] {
         assert_eq!(demangle(s).status, Status::Invalid, "{s}");
     }
