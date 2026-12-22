@@ -268,9 +268,21 @@ fn dir(session: &Session) -> Option<PathBuf> {
 }
 
 /// The investigation kept in the project folder `project` (a `.cany`), as it is on disk now;
-/// empty when there's none or it can't be read, as [`load`] reads it.
-pub fn load_project(project: &std::path::Path) -> Investigation {
-    std::fs::read(project.join("investigation").join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// empty when there's none, an error when there is one that can't be read.
+pub fn load_project(project: &std::path::Path) -> Result<Investigation, ToolError> {
+    read_state(&project.join("investigation").join("state.json"))
+}
+
+/// Only a missing file is an empty investigation: one that's there but can't be read is an error.
+fn read_state(path: &std::path::Path) -> Result<Investigation, ToolError> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+            ToolError::new(ErrorCode::GarbledOutput, "The investigation state could not be read; it was not changed.")
+                .with_remediation("Restore a valid investigation/state.json backup before editing this investigation.")
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Investigation::default()),
+        Err(error) => Err(ToolError::io(path.display(), error)),
+    }
 }
 
 /// The current investigation state (from the project when one is open, else the session).
@@ -322,15 +334,7 @@ fn lock_update(session: &Session, cancel: &crate::CancelToken) -> Result<UpdateL
 
 fn load_for_update(session: &Session, guard: &UpdateLock) -> Result<Investigation, ToolError> {
     let Some(directory) = &guard.directory else { return Ok(load(session)) };
-    let path = directory.join("state.json");
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
-            ToolError::new(ErrorCode::GarbledOutput, "The investigation state could not be read; it was not changed.")
-                .with_remediation("Restore a valid investigation/state.json backup before editing this investigation.")
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Investigation::default()),
-        Err(error) => Err(ToolError::io(path.display(), error)),
-    }
+    read_state(&directory.join("state.json"))
 }
 
 pub(crate) fn save_new_project(session: &mut Session, inv: Investigation) -> Result<Investigation, ToolError> {
@@ -1031,6 +1035,23 @@ mod tests {
         assert!(call(&e, "core_journal_read", json!({})).is_err());
     }
 
+    /// Only a project with no investigation reads as an empty one: a damaged or unreadable record
+    /// is an error, so nobody is told there was no handoff.
+    #[test]
+    fn an_unreadable_investigation_is_not_read_as_a_missing_one() {
+        use super::{Investigation, load_project};
+        use craft_anything_evidence::ErrorCode;
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_project(dir.path()).unwrap(), Investigation::default(), "none yet");
+        let state = dir.path().join("investigation").join("state.json");
+        std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+        std::fs::write(&state, b"{ \"revision\": 3, \"handoff\": \"The map lo").unwrap();
+        assert_eq!(load_project(dir.path()).unwrap_err().code, ErrorCode::GarbledOutput);
+        std::fs::remove_file(&state).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        assert!(load_project(dir.path()).is_err(), "a record that can't be opened as a file");
+    }
+
     /// #2185: a builder's handoff (an agent in a session a build points at its inbox) needs a next
     /// step. One without it is still kept, flagged as missing it, and the builder is told; the
     /// person, and an agent outside a build, may leave it out unflagged, and each handoff replaces
@@ -1048,7 +1069,7 @@ mod tests {
         let write = |caller, p: serde_json::Value| e.call("core_handoff_write", p, CallOptions::new(caller));
         let handoff_md = || std::fs::read_to_string(dir.path().join("p.cany").join("investigation").join("handoff.md")).unwrap();
         let out = write(Caller::Agent, json!({"text": "outside a build", "next": "  "})).unwrap().to_json();
-        let inv = load_project(&dir.path().join("p.cany"));
+        let inv = load_project(&dir.path().join("p.cany")).unwrap();
         assert_eq!((inv.next, inv.next_missing), (None, false), "a blank next step is none, and outside a build it isn't flagged");
         assert!(out["result"].get("next_missing").is_none(), "{out}");
         e.session().ext.insert(Arc::new(crate::inbox::InboxDir(dir.path().join("inbox"))));
@@ -1058,7 +1079,7 @@ mod tests {
             let out = write(caller, json!({"text": text})).unwrap().to_json();
             assert_eq!(out["result"]["next_missing"], true, "{out}");
             assert!(out["result"]["warning"].as_str().is_some_and(|w| w.contains("has no `next`") && w.contains("again")), "{out}");
-            let inv = load_project(&dir.path().join("p.cany"));
+            let inv = load_project(&dir.path().join("p.cany")).unwrap();
             assert_eq!((inv.handoff.as_deref(), inv.next.as_deref(), inv.next_missing), (Some(text), None, true), "kept, flagged");
         }
         assert!(handoff_md().contains("builder, no next") && handoff_md().contains("Next: _missing"), "{}", handoff_md());
@@ -1067,11 +1088,11 @@ mod tests {
         let err = write(Caller::Mcp, json!({})).map(|_| ()).unwrap_err();
         assert_eq!(err.code, ErrorCode::BadInput, "text is still required");
         write(Caller::Mcp, json!({"text": "fixed", "next": "step 3"})).unwrap();
-        let inv = load_project(&dir.path().join("p.cany"));
+        let inv = load_project(&dir.path().join("p.cany")).unwrap();
         assert_eq!((inv.next.as_deref(), inv.next_missing), (Some("step 3"), false), "a handoff with a next step clears the flag");
         write(Caller::Mcp, json!({"text": "no next again"})).unwrap();
         write(Caller::Cli, json!({"text": "the person's note"})).unwrap();
-        let inv = load_project(&dir.path().join("p.cany"));
+        let inv = load_project(&dir.path().join("p.cany")).unwrap();
         assert_eq!((inv.handoff.as_deref(), inv.next, inv.next_missing), (Some("the person's note"), None, false), "the person's isn't flagged");
         let shown = e.call("core_investigation_show", json!({}), CallOptions::new(Caller::Mcp)).unwrap().to_json();
         assert!(shown["result"]["next"].is_null() && shown["result"]["next_missing"] == false, "{shown}");

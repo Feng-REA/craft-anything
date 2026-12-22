@@ -6,7 +6,7 @@
 use super::*;
 use crate::agent::tests::{Scripted, turn};
 use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
-use crate::model::{Block, Msg, StopReason};
+use crate::model::{Block, Msg, Speaker, StopReason};
 use craft_anything_engine::tools::investigation_tools::{Investigation, PlanStep, StepStatus};
 use craft_anything_engine::workspace::ReferenceDoc;
 
@@ -81,12 +81,22 @@ fn run_scripted(ws: &mut Workspace, turns: Vec<Result<crate::model::TurnResult, 
 }
 
 fn run_scripted_with(ws: &mut Workspace, turns: Vec<Result<crate::model::TurnResult, ToolError>>, message: &str) -> Vec<Vec<Msg>> {
+    run_scripted_in(ws, turns, Some(message), LoopConfig::default(), Default::default())
+}
+
+fn run_scripted_in(
+    ws: &mut Workspace,
+    turns: Vec<Result<crate::model::TurnResult, ToolError>>,
+    message: Option<&str>,
+    config: LoopConfig,
+    kept: super::super::KeptHistory,
+) -> Vec<Vec<Msg>> {
     let mut worker = check_worker(ws, false);
     let seen = Arc::default();
     let model = Scripted { turns: turns.into(), seen: Arc::clone(&seen) };
     let slot =
         ModelSlot { name: "Scripted".into(), model: Box::new(model), local: false, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
-    let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
+    let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], config).unwrap();
     let entry = crate::BackendEntry {
         config: crate::BackendConfig {
             name: "Scripted".into(),
@@ -100,8 +110,8 @@ fn run_scripted_with(ws: &mut Workspace, turns: Vec<Result<crate::model::TurnRes
     };
     let mut kinds = KindRegistry::built_in();
     kinds.register(Arc::new(Never));
-    let opts = RunOptions { message: Some(message.into()), kinds, max_rounds: 1, ..RunOptions::default() };
-    let _ = worker.run(ws, entry, Some(api), None, super::super::KeptHistory::default(), &opts);
+    let opts = RunOptions { message: message.map(str::to_string), kinds, max_rounds: 1, ..RunOptions::default() };
+    let _ = worker.run(ws, entry, Some(api), None, kept, &opts);
     seen.lock().unwrap().clone()
 }
 
@@ -126,7 +136,7 @@ fn a_run_after_one_that_left_no_handoff_or_plan_gets_the_preamble() {
     let first = text(first_run.first().expect("the builder was asked"));
     assert!(!first.contains("Where this project stands"), "a new project's first run has nothing to tell: {first}");
     assert!(first.contains("call core_handoff_write with `next`"), "every run is told: {first}");
-    let inv = craft_anything_engine::tools::investigation_tools::load_project(&ws.investigation_dir());
+    let inv = craft_anything_engine::tools::investigation_tools::load_project(&ws.investigation_dir()).unwrap();
     assert!(inv.handoff.is_none() && inv.plan.is_empty(), "the builder left nothing: {inv:?}");
     let mut ws = Workspace::open(&ws.root).unwrap();
     let second_run = run_scripted_with(&mut ws, (0..6).map(|_| done()).collect(), "Now add the menu");
@@ -175,7 +185,7 @@ fn a_builders_handoff_without_a_next_step_is_kept_flagged_and_the_builder_is_tol
         .collect();
     assert!(results.iter().any(|r| r.contains("has no `next`") && r.contains("next_missing")), "{results:?}");
     // The handoff was kept (a builder that never calls again still leaves one), flagged.
-    let inv = craft_anything_engine::tools::investigation_tools::load_project(&ws.investigation_dir());
+    let inv = craft_anything_engine::tools::investigation_tools::load_project(&ws.investigation_dir()).unwrap();
     assert_eq!((inv.handoff.as_deref(), inv.next.as_deref(), inv.next_missing), (Some("Drew half the HUD."), None, true));
     // The next run is told, and falls back to the first plan step not done.
     let mut ws = Workspace::open(&ws.root).unwrap();
@@ -183,4 +193,43 @@ fn a_builders_handoff_without_a_next_step_is_kept_flagged_and_the_builder_is_tol
     let first = text(requests.first().expect("the builder was asked"));
     assert!(first.contains("The last handoff was written without `next`, so it was kept but flagged"), "{first}");
     assert!(first.contains("The last handoff named no next step, so start with the first plan step that isn't done: \"Draw the HUD\"."), "{first}");
+}
+
+/// A run stopped between the builder's turn and its check starts again with only the check, so its
+/// first prompt is never sent. When the check then asks for a fix, that turn is the builder's first
+/// in this run: it still gets where the project stands, and the brief too when it has no history.
+#[test]
+fn a_fix_after_an_interrupted_check_keeps_where_the_project_stands() {
+    for has_history in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = project_under_way(dir.path());
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(ws.app_dir().join("main.rs"), "fn main() {}").unwrap();
+        std::fs::create_dir_all(ws.capture_dir()).unwrap();
+        ws.manifest.capture_deep = Some(false);
+        ws.manifest.awaiting_check = true;
+        ws.save().unwrap();
+        let mut config = LoopConfig { deep: false, ..LoopConfig::default() };
+        if has_history {
+            let transcript = dir.path().join("transcript.json");
+            crate::context::save(
+                &transcript,
+                &[Msg::user_text("Build an app"), Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: "Built the map.".into() }] }],
+                false,
+            )
+            .unwrap();
+            config.transcript = Some(transcript);
+        }
+        let kept = super::super::KeptHistory { in_mode: true, elsewhere: false };
+        let requests = run_scripted_in(&mut ws, (0..6).map(|_| done()).collect(), None, config, kept);
+        let sent = requests.first().expect("the check asked for a fix").last().expect("a message").text();
+        let standing = sent.find("Where this project stands").unwrap_or_else(|| panic!("history {has_history}: no preamble: {sent}"));
+        let fix = sent.find("No build yet.").unwrap_or_else(|| panic!("history {has_history}: no fix: {sent}"));
+        assert!(standing < fix && sent.contains("Do what follows first"), "history {has_history}: {sent}");
+        assert!(sent.contains("step 2, the HUD: start in app/src/hud.rs draw_hud") && sent.contains("core_handoff_write with `next`"), "{sent}");
+        assert_eq!(sent.contains("Rules:"), !has_history, "the brief is only for a builder without history: {sent}");
+        // Only the first turn carries it.
+        let second = requests.get(1).and_then(|r| r.last()).map(Msg::text).unwrap_or_default();
+        assert!(!second.contains("Do what follows first"), "{second}");
+    }
 }

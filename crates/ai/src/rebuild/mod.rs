@@ -1294,8 +1294,15 @@ impl Worker {
         let mut reminded = false;
         // The builder finished and only the check didn't: the build is there to check.
         let mut only_check = carrying_on && !first && opts.message.is_none() && ws.manifest.awaiting_check;
+        // Then the first prompt isn't sent, but a turn that follows the check still needs what it
+        // said: where the project stands, and the brief when the agent has no history.
+        let mut unsent = only_check.then(|| if has_history { standing } else { prompt.clone() });
         loop {
             if !std::mem::take(&mut only_check) {
+                if let Some(opening) = unsent.take() {
+                    fresh = fresh.map(|f| preamble::after_check(&f, &prompt));
+                    prompt = preamble::after_check(&opening, &prompt);
+                }
                 progress = BuildProgress::load(&ws.root)?;
                 if let Some(fingerprint) = self.progress_fingerprint(ws, &mut progress, &mut progress_available, &mut fingerprints)? {
                     progress.before_turn(fingerprint);
