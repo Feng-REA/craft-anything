@@ -3279,6 +3279,10 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.11-dataflow-mode-registers
 - [x] Resolve AArch64 address evidence only from known operands, with the right arithmetic width and retained writeback effects.
       — claimed: Afloat16, branch bugfix/r3.11-a64-address-proofs-20261110
+- [x] Follow the long jump a linker writes in arm64 programs (`adrp x16; add x16; br x16`) to where
+      it leads, in pseudo-C, the callees and the callers: the exported functions of some Windows
+      DLLs, and the parts of a function that were placed far away.
+      — claimed: haranishi, branch bugfix/r3.11-arm64-long-jumps
 - [x] AArch64 shifted and extended register operands lose their shift: `sub w9, w9, w9, lsl #3` lifts
       to `w9 -= w9;` and `add w9, w10, w9, lsr #31` to `w9 = w10 + w9;`. Keep the shift or extension
       on the operand and show it in pseudo-C
