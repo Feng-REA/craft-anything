@@ -194,6 +194,7 @@ const PLUMBING: &[(&str, &str)] = &[
     ("pin_done", "shows the existing pin tools' results"),
     ("start_draft", "continues start_make with its original or deferred draft"),
     ("created", "continues start_make after its creation worker finishes"),
+    ("say_created", "shows start_make's notice about the new project"),
     ("open_workspace_mode", "implements open_workspace and startup restoration"),
     ("conversation_read", "applies a matching display worker result for read_conversation"),
     ("conversation_job_failed", "recovers a failed conversation worker without discarding its visible history"),
