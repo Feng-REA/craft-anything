@@ -262,6 +262,19 @@ mod tests {
         let mut changed = entry.clone();
         changed.config.base_url = Some("https://example.com".into());
         assert!(check_destination(&approved, &changed).is_err());
+        let changes: [fn(&mut crate::BackendEntry); 6] = [
+            |e| e.config.kind = crate::BackendKind::Openai,
+            |e| e.config.model = "other".into(),
+            |e| e.options.args.push("--other".into()),
+            |e| e.options.cli_model = Some("other".into()),
+            |e| e.options.config_dir = Some("/other".into()),
+            |e| e.options.acp = Some(true),
+        ];
+        for change in changes {
+            let mut changed = entry.clone();
+            change(&mut changed);
+            assert!(check_destination(&approved, &changed).is_err());
+        }
         let mut changed = entry;
         changed.config.ssh_host = Some("remote".into());
         assert!(check_destination(&approved, &changed).is_err());
