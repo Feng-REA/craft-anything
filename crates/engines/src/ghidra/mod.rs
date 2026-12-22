@@ -608,21 +608,23 @@ fn has_decompiler_for(root: &Path, prefix: &str) -> bool {
     })
 }
 
-/// Stops before a long analysis that couldn't lead to pseudo-code: without its decompiler program
-/// Ghidra analyses for as long as ever and then answers nothing.
-fn check_decompiler(analyze_headless: &Path) -> Result<(), GhidraError> {
-    let Some(prefix) = native_folder_prefix() else { return Ok(()) };
+/// Where the decompiler program is built (`support/gradle`) when the install at this launcher has
+/// none for this computer. Cheap enough for the status: it lists two small folders at most.
+fn decompiler_to_build(analyze_headless: &Path) -> Option<PathBuf> {
+    let prefix = native_folder_prefix()?;
     // <install>/support/analyzeHeadless; a linked launcher is followed to the real install.
     let launcher = std::fs::canonicalize(analyze_headless).unwrap_or_else(|_| analyze_headless.to_path_buf());
-    let Some(root) = launcher.parent().and_then(Path::parent) else { return Ok(()) };
-    if has_decompiler_for(root, prefix) {
-        return Ok(());
-    }
-    let gradle = root.join("support").join("gradle");
-    Err(GhidraError::Launch(format!(
-        "this Ghidra has no decompiler program for this computer, which its public downloads leave out on macOS. Build it once by running `./gradlew buildNatives` in {}",
-        gradle.display()
-    )))
+    let root = launcher.parent().and_then(Path::parent)?;
+    (!has_decompiler_for(root, prefix)).then(|| root.join("support").join("gradle"))
+}
+
+/// Stops before a long analysis that couldn't lead to pseudo-code: without its decompiler program
+/// Ghidra analyses for as long as ever and then answers nothing.
+fn check_decompiler(cfg: &Config) -> Result<(), GhidraError> {
+    let Some(folder) = decompiler_to_build(&cfg.analyze_headless) else { return Ok(()) };
+    let inherited = std::env::var_os("JAVA_HOME").map(PathBuf::from);
+    let java = get::java_in_use(&cfg.analyze_headless, cfg.java_home.as_deref(), inherited.as_deref());
+    Err(GhidraError::NoDecompiler(get::MissingDecompiler::new(folder, &java)))
 }
 
 /// Make sure the target is analysed and saved in its cached project, analysing it now if no one
@@ -638,7 +640,7 @@ pub fn analyse(
     cancel: &Cancel<'_>,
     progress: &Progress<'_>,
 ) -> Result<PathBuf, GhidraError> {
-    check_decompiler(&cfg.analyze_headless)?;
+    check_decompiler(cfg)?;
     // A Java known to be too old (or a folder set as Ghidra's Java with none in it) stops here,
     // before the program starts, with the versions spelled out.
     get::check_java(cfg)?;
