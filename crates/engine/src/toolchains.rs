@@ -144,9 +144,15 @@ impl Toolchain {
         self.found_by.iter().filter_map(|pattern| matching_files(dir, pattern, Scan::First)).flatten().next()
     }
 
-    /// Whether `dir` is a script-only project of it: a fixed launch file such as `main.py`.
+    /// Whether `dir` is a script-only project of it.
     pub fn has_entrypoint(&self, dir: &Path) -> bool {
-        self.standalone_entrypoints && self.launch.iter().any(|r| !r.file.contains('*') && dir.join(&r.file).is_file())
+        self.entrypoint_in(dir).is_some()
+    }
+
+    /// The fixed launch file that makes `dir` a script-only project of it, such as `main.py`.
+    pub fn entrypoint_in(&self, dir: &Path) -> Option<PathBuf> {
+        let mut fixed = self.launch.iter().filter(|r| self.standalone_entrypoints && !r.file.contains('*')).map(|r| dir.join(&r.file));
+        fixed.find(|file| file.is_file())
     }
 
     /// The files in `dir` that say a project is written with it: every match of its markers

@@ -306,15 +306,18 @@ fn missing(app: &Path, place: &str, stack: &str, none: String) -> String {
     }
 }
 
-/// The first folder directly inside `app` (by name, of the first 256 entries) with a project file
-/// toolchains.toml lists, and that file. One of `stack`'s own comes before any other: the
-/// package.json of a docs site beside a Go project isn't the project.
+/// The first folder directly inside `app` (by name, of the first 256 entries) with a project
+/// toolchains.toml knows, and the file that says so. One of `stack`'s own comes before any other:
+/// the package.json of a docs site beside a Go project isn't the project.
 fn nested_project(app: &Path, stack: &str) -> Option<(String, String)> {
+    use craft_anything_engine::toolchains::{Toolchain, catalogue};
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(app).ok()?.flatten().take(256).map(|e| e.path()).filter(|p| p.is_dir()).collect();
     dirs.sort();
     let named = stacks::get(stack).map(|s| s.toolchains.as_slice()).unwrap_or_default();
-    let (own, other): (Vec<_>, Vec<_>) = craft_anything_engine::toolchains::catalogue().iter().partition(|t| named.contains(&t.name));
-    let manifest = own.iter().chain(&other).find_map(|t| dirs.iter().find_map(|d| t.marker_in(d)))?;
+    let (own, other): (Vec<_>, Vec<_>) = catalogue().iter().partition(|t| named.contains(&t.name));
+    let first = |of: &[&Toolchain], file: fn(&Toolchain, &Path) -> Option<PathBuf>| dirs.iter().find_map(|d| of.iter().find_map(|t| file(t, d)));
+    // A project file before a script on its own (main.py), as when `app` itself is looked at.
+    let manifest = [own, other].iter().find_map(|of| first(of, Toolchain::marker_in).or_else(|| first(of, Toolchain::entrypoint_in)))?;
     let name = |p: &Path| Some(p.file_name()?.to_string_lossy().into_owned());
     Some((name(manifest.parent()?)?, name(&manifest)?))
 }
@@ -635,7 +638,7 @@ func TestAnswer(t *testing.T) {
     /// note finds a project in every language the check can build, not its docs site beside it.
     #[test]
     fn a_project_one_folder_down_is_named_in_any_language() {
-        for (stack, manifest) in [("Go", "go.mod"), ("C# (.NET)", "Notes.csproj"), ("Java", "pom.xml"), ("Python", "pyproject.toml")] {
+        for (stack, manifest) in [("Go", "go.mod"), ("C# (.NET)", "Notes.csproj"), ("Java", "pom.xml"), ("Python", "pyproject.toml"), ("Python", "main.py")] {
             let app = tempfile::tempdir().unwrap();
             for (dir, file) in [("docs", "package.json"), ("notes", manifest)] {
                 std::fs::create_dir(app.path().join(dir)).unwrap();
@@ -644,6 +647,19 @@ func TestAnswer(t *testing.T) {
             let (ok, note) = build_check(app.path(), "app/", stack, None, None, &CheckStop::default(), &[]).unwrap();
             assert!(!ok && note.contains(manifest) && note.contains("app/notes/"), "{stack}: {note}");
         }
+    }
+
+    /// Without a language to look for, the first folder by name counts, and a script on its own only
+    /// when no folder has a project file.
+    #[test]
+    fn the_first_project_one_folder_down_is_named() {
+        let app = tempfile::tempdir().unwrap();
+        for (dir, file) in [("a", "main.py"), ("b", "package.json"), ("c", "Cargo.toml")] {
+            std::fs::create_dir(app.path().join(dir)).unwrap();
+            std::fs::write(app.path().join(dir).join(file), "").unwrap();
+        }
+        let (ok, note) = build_check(app.path(), "app/", "Anything", None, None, &CheckStop::default(), &[]).unwrap();
+        assert!(!ok && note.contains("package.json") && note.contains("app/b/"), "{note}");
     }
 
     /// A relative project must give an engine build absolute project paths: the child already
