@@ -10,7 +10,7 @@ use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_p
 use craft_anything_analysis::java_decompile;
 use craft_anything_evidence::{Authority, Confidence, Coverage, CoverageStatus, ErrorCode, EvidenceBuilder, Limitation, Location, ToolError};
 use craft_anything_formats::java_class::{self, ClassFile};
-use craft_anything_formats::{java_ops, zip};
+use craft_anything_formats::{java_ops, verify, zip};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -328,27 +328,16 @@ fn ev(ctx: &Ctx<'_>, op: &str, src: &Source, params: Value) -> EvidenceBuilder {
 // ---------------------------------------------------------------------------------------------
 // java_archive_show
 
-pub(crate) fn parse_manifest(bytes: &[u8]) -> BTreeMap<String, String> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut map: BTreeMap<String, String> = BTreeMap::new();
-    let mut last_key: Option<String> = None;
-    for line in text.lines() {
-        if line.is_empty() {
-            break; // only the main section
-        }
-        if let Some(rest) = line.strip_prefix(' ') {
-            // continuation of the previous value
-            if let Some(k) = &last_key
-                && let Some(v) = map.get_mut(k)
-            {
-                v.push_str(rest);
-            }
-        } else if let Some((k, v)) = line.split_once(": ") {
-            map.insert(k.trim().to_string(), v.trim().to_string());
-            last_key = Some(k.trim().to_string());
-        }
-    }
-    map
+/// The attributes of a manifest's main section, which ends at the first empty line, in order.
+pub(crate) fn parse_manifest(bytes: &[u8]) -> Vec<(String, String)> {
+    let end = bytes.windows(2).position(|two| matches!(two, b"\n\n" | b"\n\r" | b"\r\r")).unwrap_or(bytes.len());
+    let main = verify::parse_jar_sections(bytes.get(..end).unwrap_or_default());
+    main.into_iter().flat_map(|section| section.attrs).map(|(k, v)| (k, v.trim().to_string())).collect()
+}
+
+/// An attribute of the manifest as Java finds it: a name counts in any case, and of two the last.
+fn attribute<'a>(manifest: &'a [(String, String)], name: &str) -> Option<&'a String> {
+    manifest.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v)
 }
 
 fn java_archive_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -388,8 +377,8 @@ fn java_archive_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
             resources += 1;
         }
     }
-    let main_class = manifest.get("Main-Class").cloned();
-    let class_path: Vec<String> = manifest.get("Class-Path").map(|c| c.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
+    let main_class = attribute(&manifest, "Main-Class").cloned();
+    let class_path: Vec<String> = attribute(&manifest, "Class-Path").map(|c| c.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
     let kind = if src.input.name.to_ascii_lowercase().ends_with(".war") { "WAR" } else { "JAR" };
     let summary = format!(
         "{} ({kind}): {} classes in {} package(s), main class {}, {} nested jar(s), {} native lib(s), {} resource(s).",
@@ -405,7 +394,7 @@ fn java_archive_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let b = ev(ctx, "java_archive_show", &src, json!({"path": p.path}))
         .result(json!({
             "kind": kind,
-            "manifest": manifest,
+            "manifest": manifest.iter().cloned().collect::<BTreeMap<_, _>>(),
             "main_class": main_class,
             "class_path": class_path,
             "classes_total": class_count,
@@ -786,6 +775,30 @@ mod tests {
         assert_eq!(r["classes_total"], 2);
         assert!(r["packages"].as_array().unwrap().iter().any(|p| p["package"] == "com.example"));
         assert!(v["summary"].as_str().unwrap().contains("main class com.example.Hello"), "{}", v["summary"]);
+    }
+
+    /// A manifest line has at most 72 bytes, so a long value is cut anywhere: before or after the
+    /// space between two names, or inside a letter. Attribute names are in any case.
+    #[test]
+    fn a_wrapped_manifest_value_is_read_whole() {
+        let mf = "Manifest-Version: 1.0\r\nmain-class: com.example.Hello\r\nCLASS-PATH: lib/one.jar \r\n lib/two.jar\r\n  lib/th\r\n ree.jar\r\nBuilt-By: J\u{fc}rgen\r\n\r\nName: x\r\nBuilt-By: another\r\n";
+        let (before, after) = mf.split_at(mf.find('\u{fc}').unwrap());
+        let mf = [before.as_bytes(), &after.as_bytes()[..1], b"\r\n ", &after.as_bytes()[1..]].concat();
+        let jar = craft_anything_testkit::electron::zip_stored(&[("META-INF/MANIFEST.MF", &mf)]);
+        let path = craft_anything_testkit::temp_file("wrapped.jar", &jar);
+        let r = call(&Engine::new(crate::testing::session()), "java_archive_show", json!({"path": path}))["result"].clone();
+        assert_eq!(r["class_path"], json!(["lib/one.jar", "lib/two.jar", "lib/three.jar"]));
+        assert_eq!(r["main_class"], "com.example.Hello");
+        assert_eq!(r["manifest"]["Built-By"], "J\u{fc}rgen", "an entry's own attributes don't count");
+    }
+
+    /// `java -jar` starts `App` with each of these.
+    #[test]
+    fn the_main_class_is_the_one_java_starts() {
+        for lines in ["Main-Class: App\nName: x\n", "MAIN-CLASS: Old\nMain-Class: App\n\n", "Main-Class: Old\nMAIN-CLASS: App\n\nName: x\nMain-Class: Old\n"] {
+            let manifest = super::parse_manifest(format!("Manifest-Version: 1.0\n{lines}").as_bytes());
+            assert_eq!(super::attribute(&manifest, "Main-Class").map(String::as_str), Some("App"), "{lines}");
+        }
     }
 
     #[test]
