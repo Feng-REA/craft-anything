@@ -1278,6 +1278,7 @@ impl Worker {
             assets: self.assets,
             image_model: image_model.as_deref(),
             sees_pictures,
+            offline: check_only,
             sandboxed: craft_anything_platform::in_flatpak() && !study::tools_run_remotely(remote, api_loop),
         };
         // The project's settings as they are now, for an agent that carries on its session.

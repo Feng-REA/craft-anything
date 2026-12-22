@@ -170,7 +170,7 @@ const FLATPAK_NOTE: &str = "Craft Anything is running as a Flatpak here, and its
 /// The first message to the builder: the request, the evidence, the kind's goal and stack steps,
 /// the shared rules, then the kind's own sections. `extra`: what the person also said.
 pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) -> String {
-    assemble(kind, cx, None, extra, false)
+    assemble(kind, cx, None, extra)
 }
 
 /// The brief for a run that is one stage of the build (#2186): the same request, goal, stack
@@ -178,7 +178,7 @@ pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) ->
 /// doesn't study the original (Code, Compile, Test) isn't told what was captured of it or the
 /// kind's study sections (a game's decompiling notes), only the kind's current settings.
 pub(super) fn stage_brief(kind: &dyn TargetKind, cx: &BriefCx, stage: BuildStage, extra: Option<&str>) -> String {
-    assemble(kind, cx, Some(stage), extra, false)
+    assemble(kind, cx, Some(stage), extra)
 }
 
 /// The brief a build run starts from when it has no session to carry on: the whole method for the
@@ -196,7 +196,7 @@ pub(super) fn offline_brief(kind: &dyn TargetKind, cx: &BriefCx, first: bool, re
         let request = extra.unwrap_or("Continue the unfinished work.");
         format!("The person asks: \"{request}\". If this is a question, answer without changing files. Otherwise, {OFFLINE_STEP}")
     } else {
-        assemble(kind, cx, cx.ws.manifest.build_stage.filter(|_| !first), extra, true)
+        run_brief(kind, cx, first, extra)
     };
     format!(
         "Before planning, apply these limits even if an earlier run could build normally. build_command_run: {} Use build_file_write and build_file_edit for source changes and build_checklist for the plan. Do not work around the limits or treat an old build as current. Report what you checked and what remains unverified. There is no automatic build, comparison or preview after this turn.{BLIND_BUILDER}\n\n{body}",
@@ -205,7 +205,8 @@ pub(super) fn offline_brief(kind: &dyn TargetKind, cx: &BriefCx, first: bool, re
 }
 
 /// [`brief`] with the whole method (`stage` none) or [`stage_brief`] with one stage's part.
-fn assemble(kind: &dyn TargetKind, cx: &BriefCx, stage: Option<BuildStage>, extra: Option<&str>, offline: bool) -> String {
+fn assemble(kind: &dyn TargetKind, cx: &BriefCx, stage: Option<BuildStage>, extra: Option<&str>) -> String {
+    let offline = cx.offline;
     let ws = cx.ws;
     let m = &ws.manifest;
     let target = match &m.target {
@@ -262,12 +263,9 @@ fn assemble(kind: &dyn TargetKind, cx: &BriefCx, stage: Option<BuildStage>, extr
     );
     if studying {
         for section in kind.brief_sections(cx) {
-            if offline && section == kinds::website::HOW_TO_RUN {
-                continue;
-            }
             s.push_str(&format!("\n\n{section}"));
         }
-        if let Some(note) = pictures_note(ws, kind, sees) {
+        if let Some(note) = pictures_note(cx, kind) {
             s.push_str(&format!("\n\n{note}"));
         }
     } else {
@@ -457,14 +455,15 @@ pub(super) fn game_steps(deep: bool, ghidra: bool, has_target: bool, generated: 
 
 /// The pictures of the original the person added: the look to match, and (for programs, which
 /// we can't photograph like a website) how the builder can see its own result to compare.
-pub(super) fn pictures_note(ws: &Workspace, kind: &dyn TargetKind, sees: bool) -> Option<String> {
+pub(super) fn pictures_note(cx: &BriefCx, kind: &dyn TargetKind) -> Option<String> {
+    let ws = cx.ws;
     let pics = ws.references();
     if pics.is_empty() {
         return None;
     }
     let names = pics.iter().filter_map(|p| p.file_name()).map(|n| format!("reference/{}", n.to_string_lossy())).collect::<Vec<_>>().join(", ");
-    let checked = kind.pictured(ws) && !ws.manifest.own_project();
-    if !sees {
+    let checked = !cx.offline && kind.pictured(ws) && !ws.manifest.own_project();
+    if !cx.sees_pictures {
         let mut s = format!(
             "The person added {} picture(s) of the original: {names}. They show the result they expect, but you can't look at pictures: build from their request and description, and ask them with core_person_ask what the pictures show (the camera or view, the on-screen layout, the colours) wherever that changes what you build. Don't open or read them.",
             pics.len()
