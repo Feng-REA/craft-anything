@@ -573,6 +573,14 @@ fn native_function_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     Ok(ToolOutput::evidence(b.build()?))
 }
 
+/// The instruction at `a` as the function's listing has it: in Thumb code an `it` before it can make
+/// it conditional.
+fn instruction_at(st: &super::native_common::NativeState, f: Option<&craft_anything_disasm::Function>, a: u64) -> Option<craft_anything_disasm::Insn> {
+    f.filter(|_| st.prog.mode == craft_anything_disasm::Mode::T32)
+        .and_then(|f| st.prog.instructions(&st.img, f, true).into_iter().find(|i| i.addr == a))
+        .or_else(|| st.img.decode(a, true))
+}
+
 fn native_instruction_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: AddrParams = parse_params(params)?;
     select_document(ctx, &p.document)?;
@@ -598,7 +606,7 @@ fn native_instruction_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
                 }
                 found
             }
-            _ => st.img.decode(a, true),
+            _ => instruction_at(&st, f, a),
         };
         match insn {
             Some(i) => {
@@ -636,7 +644,7 @@ fn native_call_site_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     let f = st.prog.function_containing(a);
     let call = f.and_then(|f| f.calls.iter().find(|c| c.site == a));
     let jt = f.and_then(|f| f.jump_tables.iter().find(|j| j.site == a));
-    let insn = st.img.decode(a, true);
+    let insn = instruction_at(&st, f, a);
     let (status, targets, mut lims): (&str, Vec<Value>, Vec<Limitation>) = match (call, jt, insn.as_ref().map(|i| i.flow)) {
         (Some(c), _, flow) if c.import.is_some() => {
             let slot = match flow {
@@ -804,6 +812,25 @@ mod tests {
         let r = call(&e, "native_function_find", json!({"address": "0x1024"}));
         assert_eq!(r["result"]["offset"], 4);
         assert_eq!(r["summary"], "0x1024 is inside hot (+0x4).");
+    }
+
+    #[test]
+    fn one_thumb_instruction_reads_as_in_its_function() {
+        // cbz r1, 1f; it lt; 1: bxlt lr; movs r0, #1; bx lr. The `it` is in the block before the return.
+        let code: Vec<u8> = [0xb101u16, 0xbfb8, 0x4770, 0x2001, 0x4770].iter().flat_map(|h| h.to_le_bytes()).collect();
+        let mut elf = tk::program_facts::elf_with_functions(&[("f", code)]);
+        // ARM, and an odd entry point: Thumb.
+        elf[18..20].copy_from_slice(&40u16.to_le_bytes());
+        elf[24..32].copy_from_slice(&0x1001u64.to_le_bytes());
+        let e = engine_with("prog", &elf);
+        let listed = call(&e, "native_function_instructions_list", json!({"function": "0x1000"}));
+        let rows = listed["result"]["instructions"].as_array().unwrap();
+        assert_eq!((rows.len(), &rows[2]["text"]), (5, &json!("bxlt lr")), "{listed}");
+        for row in rows {
+            let at = json!({"address": row["address"]});
+            assert_eq!(call(&e, "native_instruction_show", at.clone())["result"]["text"], row["text"]);
+            assert_eq!(call(&e, "native_call_site_resolve", at)["result"]["instruction"], row["text"]);
+        }
     }
 
     #[test]
