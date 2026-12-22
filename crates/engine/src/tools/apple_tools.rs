@@ -1104,6 +1104,16 @@ impl Resolver<'_> {
         self.roots.iter().find_map(|r| canon.strip_prefix(std::fs::canonicalize(r).ok()?).ok().map(|rel| r.join(rel)))
     }
 
+    /// `path` below the root that holds it, which may have been given under another name of the same
+    /// folder: `/tmp` is `/private/tmp`.
+    fn in_root(&self, path: &Path) -> Option<PathBuf> {
+        if self.roots.iter().any(|r| path.starts_with(r)) {
+            return Some(path.to_path_buf());
+        }
+        let (folder, real) = path.ancestors().skip(1).find_map(|a| Some((a, std::fs::canonicalize(a).ok()?)))?;
+        self.inside(&real.join(path.strip_prefix(folder).ok()?))
+    }
+
     /// Look for a file. It is found under its real path, which `@loader_path` in it starts from.
     fn probe(&self, cand: &Path) -> Probe {
         match std::fs::canonicalize(cand) {
@@ -1170,8 +1180,10 @@ impl Resolver<'_> {
         let path = normalize(path);
         let in_bundle = path.starts_with(&self.bundle);
         let mut found = Vec::new();
-        if in_bundle || (!absolute && self.roots.iter().any(|r| path.starts_with(r))) {
+        if in_bundle {
             found.push(path.clone());
+        } else if !absolute {
+            found.extend(self.in_root(&path));
         }
         if absolute {
             let stripped = path.strip_prefix("/").unwrap_or(&path);
@@ -1852,6 +1864,9 @@ mod tests {
             std::fs::create_dir(dir.path().join("Links")).unwrap();
             std::os::unix::fs::symlink(dir.path().join("Shared"), dir.path().join("Links/Shared")).unwrap();
             assert_eq!(outcomes(&with_root(dir.path().join("Links/Shared/../root")), helpers[0])[0], "resolved");
+            // And this is the folder the bundle is in, under another name.
+            std::os::unix::fs::symlink(dir.path(), dir.path().join("Links/Again")).unwrap();
+            assert_eq!(outcomes(&with_root(dir.path().join("Links/Again")), "Contents/MacOS/Main")[5..], ["resolved", "unresolved"]);
         }
         // A link in the bundle that leads out of it isn't taken for a system library, whatever there is
         // at its end. It doesn't settle what another folder may have.
@@ -1898,8 +1913,13 @@ mod tests {
             load("@rpath/Kit.framework/Kit"),
             load("@rpath/Kit.framework/Versions/Current/Kit"),
             load("@rpath/Kit.framework/Versions/A/Kit"),
+            load("@executable_path/Beside.dylib"),
         ];
-        app_with(&app, &main, &[(kit, 6, vec![load("@loader_path/Libraries/Helper.dylib")]), (helper, 6, vec![])]);
+        let others = [(kit, 6, vec![load("@loader_path/Libraries/Helper.dylib")]), (helper, 6, vec![]), ("Real/Beside.dylib", 6, vec![])];
+        app_with(&app, &main, &others);
+        // So does a program started through a link, with `@executable_path`.
+        std::fs::rename(app.join("Contents/MacOS/Main"), app.join("Contents/Real/Main")).unwrap();
+        symlink("../Real/Main", app.join("Contents/MacOS/Main")).unwrap();
         let framework = app.join("Contents/Frameworks/Kit.framework");
         symlink("A", framework.join("Versions/Current")).unwrap();
         symlink("Versions/Current/Kit", framework.join("Kit")).unwrap();
