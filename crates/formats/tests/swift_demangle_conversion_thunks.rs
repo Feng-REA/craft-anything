@@ -79,6 +79,7 @@ fn each_letter_of_a_lowered_function_type_has_its_word() {
         ("et", "@escaping @convention(thin)"),
         ("eAg", "@escaping @isolated(any) @callee_guaranteed"),
         ("eNg", "@escaping @caller_isolated @callee_guaranteed"),
+        ("eANg", "@escaping @isolated(any) @caller_isolated @callee_guaranteed"),
         ("dg", "@differentiable @callee_guaranteed"),
         ("lg", "@differentiable(_linear) @callee_guaranteed"),
         ("fg", "@differentiable(_forward) @callee_guaranteed"),
@@ -148,6 +149,11 @@ fn a_generic_lowered_function_names_its_signature_and_the_types_it_is_used_with(
     assert_eq!(
         lowered("xxSHRzlySi", "segnr"),
         "@escaping @callee_guaranteed @substituted <A where A: Swift.Hashable> (@in_guaranteed A) -> (@out A) for <Swift.Int>"
+    );
+    // Its own signature, and the one of the form it is used with.
+    assert_eq!(
+        lowered("xxSQRzlSHRzlySi", "segnr"),
+        "@escaping @callee_guaranteed <A where A: Swift.Equatable> @substituted <A where A: Swift.Hashable> (@in_guaranteed A) -> (@out A) for <Swift.Int>"
     );
 }
 

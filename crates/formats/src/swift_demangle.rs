@@ -66,10 +66,11 @@ enum FnMarker {
 }
 
 /// The letters and words that say how a lowered function type (`I`) is called: at most one of each
-/// row, in this order. Only the fourth row, the callee's convention, is never left out.
-const LOWERED_CALL: [&[(u8, &str)]; 8] = [
+/// row, in this order. Only the fifth row, the callee's convention, is never left out.
+const LOWERED_CALL: [&[(u8, &str)]; 9] = [
     &[(b'e', "@escaping ")],
-    &[(b'A', "@isolated(any) "), (b'N', "@caller_isolated ")],
+    &[(b'A', "@isolated(any) ")],
+    &[(b'N', "@caller_isolated ")],
     &[(b'd', "@differentiable "), (b'f', "@differentiable(_forward) "), (b'l', "@differentiable(_linear) "), (b'r', "@differentiable(reverse) ")],
     &[(b'g', "@callee_guaranteed "), (b't', "@convention(thin) "), (b'x', "@callee_owned "), (b'y', "@callee_unowned ")],
     &[
@@ -794,14 +795,15 @@ impl<'a> D<'a> {
     /// `I` … `_`: a function type as the compiler lowers it, which the thunks between two forms of a
     /// function are named after. After how it is called, one letter for each parameter, result,
     /// yielded value (`Y`) and the error (`z`) says how it is passed. Their types are on the stack
-    /// in the same order, then a signature if it is generic and, with `s`, the types it is used with.
+    /// in the same order, then a signature if it is generic. With `s` follow another signature and
+    /// the types it is used with.
     fn lowered_function(&mut self) -> R<()> {
         let substituted = self.next_if(b's');
         let mut text = String::new();
         for (row, words) in LOWERED_CALL.iter().enumerate() {
             match self.word(words) {
                 Some(word) => text.push_str(word),
-                None if row == 3 => return Err("lowered function type without a callee convention".into()),
+                None if row == 4 => return Err("lowered function type without a callee convention".into()),
                 None => {}
             }
         }
@@ -836,17 +838,21 @@ impl<'a> D<'a> {
             }
             used_with.reverse();
         }
-        let sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
-        if substituted && sig.is_none() {
+        // The signature those types are for lies on top of the function's own.
+        let pattern = self.pop_if(|n| substituted && matches!(n, N::Sig { .. }));
+        if substituted && pattern.is_none() {
             return Err("substituted function type without a signature".into());
         }
+        let own = self.pop_if(|n| matches!(n, N::Sig { .. }));
         for passed in params.iter_mut().chain(&mut results).rev() {
             let ty = self.lowered_type()?;
             passed.push(' ');
             passed.push_str(&ty);
         }
-        if let Some(sig) = sig {
-            text.push_str(&format!("{}{} ", if substituted { "@substituted " } else { "" }, render(&sig, 0)));
+        for (word, sig) in [("", own), ("@substituted ", pattern)] {
+            if let Some(sig) = sig {
+                text.push_str(&format!("{word}{} ", render(&sig, 0)));
+            }
         }
         text.push_str(&format!("({}) -> {sending}({})", params.join(", "), results.join(", ")));
         if substituted {
