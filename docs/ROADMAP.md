@@ -4375,6 +4375,8 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-romfs-hard-link-entries-type-0-are-reported-a
 - [x] Read regular ext4 inline files up to the 60-byte inode payload while preserving byte budgets; unsupported inline continuations and directory layouts remain explicitly unrecovered.
       — claimed: Afloat16, branch feature/r3.12-ext4-small-inline-files-20261110
+- [x] Read ext4 inline continuations from the inode's `system.data` attribute, inline directories and inline-data symlinks, so files in inline directories and inline files past 60 bytes recover with their names and bytes.
+      — claimed: mpfaffenberger, branch feature/r3.12-ext4-inline-data
 - [x] Read big-endian cramfs inode fields and block pointers so files and links recover like little-endian images.
       — claimed: Afloat16, branch bugfix/r3.12-cramfs-big-endian-20261110
 - [x] Verify gzip FHCRC and accept informational XFL and OS bytes without inventing reserved-value restrictions.
