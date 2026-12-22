@@ -268,17 +268,23 @@ fn setup_keeps_the_settings_a_person_added_to_our_entry() {
         let checks = doctor(&fx.host, &asked).checks;
         let status = |id: &str| checks.iter().find(|c| c.name == format!("registration:{id}")).unwrap().status;
         assert_eq!(ids.map(status), [CheckStatus::Warn, CheckStatus::Ok, CheckStatus::Ok]);
+
+        // With its program gone too, turning it on again wouldn't be enough.
+        std::fs::remove_file(&fx.cli).unwrap();
+        let checks = doctor(&fx.host, &asked).checks;
+        let fix = checks.iter().find(|c| c.name == "registration:claude_code").and_then(|c| c.remediation.as_deref()).unwrap();
+        assert!(fix.contains("\"disabled\": true") && fix.contains("setup --client"), "{fix}");
     }
 }
 
-/// An entry on one line has no lines to keep: it is written out, with everything it said.
+/// An entry on one line stays on one, and what isn't ours in it stays as it is written.
 #[test]
 fn setup_keeps_the_settings_in_a_one_line_yaml_entry() {
-    let old = "mcp_servers:\n  craft-anything: {command: /old/craft-anything-cli, args: [mcp], env: {K: v}}\n";
+    let old = "mcp_servers:\n  craft-anything: {env: {K: 'a, b', \"1\": no, command: x}, command: /old/craft-anything-cli, args: [mcp]} # mine\n";
     let entry = serde_json::json!({"command": "/b/craft-anything-cli", "args": ["mcp"], "enabled": true});
     let hermes = clients(&Host::with_home("/h")).into_iter().find(|c| c.id == "hermes").unwrap();
-    let got = config::read_entry(&hermes, &config::set_entry(&hermes, old, &entry).unwrap()).unwrap().unwrap();
-    assert_eq!((&got["command"], &got["env"]["K"]), (&entry["command"], &serde_json::json!("v")));
+    let want = old.replace("{env", "{enabled: true, env").replace("/old/craft-anything-cli", "\"/b/craft-anything-cli\"");
+    assert_eq!(config::set_entry(&hermes, old, &entry).unwrap(), want);
 }
 
 #[test]
