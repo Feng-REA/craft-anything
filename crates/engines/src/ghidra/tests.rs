@@ -826,14 +826,18 @@ fn tiny_pe(base: u64, text: &[u8], functions: &[(u32, u32)]) -> Vec<u8> {
     b
 }
 
+/// The second byte of `ja` and of `jae` with a 32-bit offset.
+const JA: u8 = 0x87;
+const JAE: u8 = 0x83;
+
 /// One of Visual C++'s two-level switches (#2985): `load` puts a value in `rax`, a table of `values`
 /// bytes gives it the number of its entry in a table of targets, and those return `cases`, the last
-/// one 0 for the default. With `checked`, larger values go to the default first. `again` sets the
-/// image base a second time, for the addition only.
+/// one 0 for the default. With a `check`, by the jump that has this opcode, larger values go to the
+/// default first. `again` sets the image base a second time, for the addition only.
 #[derive(Clone, Copy)]
 struct TwoLevel<'a> {
     load: &'a [u8],
-    checked: bool,
+    check: Option<u8>,
     again: bool,
     values: u32,
     cases: &'a [u8],
@@ -846,17 +850,17 @@ struct TwoLevel<'a> {
 fn two_level_function(text: &mut Vec<u8>, switches: &[TwoLevel]) -> (usize, usize) {
     let here = |text: &Vec<u8>| 0x1000 + text.len() as u32;
     let entries = |s: &TwoLevel| s.cases.len() as u32 + 1;
-    let before_cases = |s: &TwoLevel| s.load.len() as u32 + if s.checked { 11 } else { 0 } + if s.again { 34 } else { 27 };
+    let before_cases = |s: &TwoLevel| s.load.len() as u32 + if s.check.is_some() { 11 } else { 0 } + if s.again { 34 } else { 27 };
     let mut table = here(text) + switches.iter().map(|s| before_cases(s) + 6 * entries(s)).sum::<u32>();
     let (mut tables, mut last) = (Vec::new(), (0, 0));
     for (n, s) in switches.iter().enumerate() {
         let first = here(text) + before_cases(s);
         let default = first + 6 * (entries(s) - 1);
         text.extend(s.load);
-        if s.checked {
-            text.push(0x3d); // cmp eax,values-1
-            text.extend((s.values - 1).to_le_bytes());
-            text.extend([0x0f, 0x87]); // ja default
+        if let Some(jump) = s.check {
+            text.push(0x3d); // cmp eax,values-1 or, for jae, values
+            text.extend((s.values - u32::from(jump == JA)).to_le_bytes());
+            text.extend([0x0f, jump]); // ja or jae default
             text.extend((default - here(text) - 4).to_le_bytes());
         }
         text.extend([0x48, 0x8d, 0x15]); // lea rdx,[rip+(image base)]
@@ -887,31 +891,33 @@ fn two_level_function(text: &mut Vec<u8>, switches: &[TwoLevel]) -> (usize, usiz
     last
 }
 
-/// Seven functions with such switches. `nested` has two: the outer one lets fewer than 256 values
-/// through, a check Ghidra uses, and the inner one, in one of its cases, 354. `open` jumps by a check
-/// of another register, after a comparison of the value that nothing uses. In the last five something
-/// is off: a byte that is no entry's number, a target in the middle of an instruction, a sum with
-/// another register, an entry no byte leads to, a sum of half the registers.
-fn two_level_switches_pe() -> (Vec<u8>, [u64; 7]) {
+/// Eight functions with such switches. The first two have two each, checked with `ja` in one and
+/// with `jae` in the other: the outer switch lets fewer than 256 values through, a check Ghidra
+/// uses, and the inner one, in one of its cases, 354. `open` jumps by a check of another register,
+/// after a comparison of the value that nothing uses. In the last five something is off: a byte that
+/// is no entry's number, a target in the middle of an instruction, a sum with another register, an
+/// entry no byte leads to, a sum of half the registers.
+fn two_level_switches_pe() -> (Vec<u8>, [u64; 8]) {
     let base = 0x1_4000_0000u64;
-    let outer = TwoLevel { load: &[0x49, 0x0f, 0xbf, 0x00], checked: true, again: true, values: 0x60, cases: &[11, 22] }; // movsx rax,word [r8]
-    let inner = TwoLevel { load: &[0x49, 0x0f, 0xbf, 0x40, 0x02], checked: true, again: false, values: 0x162, cases: &[33, 44, 55] }; // movsx rax,word [r8+2]
+    let outer = TwoLevel { load: &[0x49, 0x0f, 0xbf, 0x00], check: Some(JA), again: true, values: 0x60, cases: &[11, 22] }; // movsx rax,word [r8]
+    let inner = TwoLevel { load: &[0x49, 0x0f, 0xbf, 0x40, 0x02], check: Some(JA), again: false, values: 0x162, cases: &[33, 44, 55] }; // movsx rax,word [r8+2]
     // cmp word [r8+2],7; cmp ecx,95; ja past the nop; nop; and the load of `inner`
     let load = &[0x66, 0x41, 0x83, 0x78, 0x02, 0x07, 0x83, 0xf9, 0x5f, 0x77, 0x03, 0x0f, 0x1f, 0x00, 0x49, 0x0f, 0xbf, 0x40, 0x02];
-    let open = TwoLevel { load, checked: false, values: 0x60, ..inner };
+    let open = TwoLevel { load, check: None, values: 0x60, ..inner };
+    let jae = |s| TwoLevel { check: Some(JAE), ..s };
     let mut text = Vec::new();
-    let functions = [&[outer, inner][..], &[open], &[inner], &[inner], &[inner], &[inner], &[inner]];
+    let functions = [&[outer, inner][..], &[jae(outer), jae(inner)], &[open], &[inner], &[inner], &[inner], &[inner], &[inner]];
     let mut n = 0;
     let functions = functions.map(|switches| {
         text.resize(text.len().next_multiple_of(16), 0xcc);
         let start = text.len();
         let (table, bytes) = two_level_function(&mut text, switches);
         match n {
-            2 => text[bytes + 0x20] = 4,
-            3 => text[table + 4] += 1,
-            4 => put(&mut text, start + 38, &[0x4c, 0x01, 0xc9]), // add rcx,r9
-            5 => text[bytes..].iter_mut().filter(|b| **b == 2).for_each(|b| *b = 0),
-            6 => put(&mut text, start + 38, &[0x01, 0xd1, 0x90]), // add ecx,edx; nop
+            3 => text[bytes + 0x20] = 4,
+            4 => text[table + 4] += 1,
+            5 => put(&mut text, start + 38, &[0x4c, 0x01, 0xc9]), // add rcx,r9
+            6 => text[bytes..].iter_mut().filter(|b| **b == 2).for_each(|b| *b = 0),
+            7 => put(&mut text, start + 38, &[0x01, 0xd1, 0x90]), // add ecx,edx; nop
             _ => {}
         }
         n += 1;
@@ -1044,16 +1050,18 @@ fn live_ghidra_gives_a_two_level_switch_its_own_cases() {
     };
     let (pe, functions) = two_level_switches_pe();
     let session = Session::start(&cfg, &pe, &craft_anything_evidence::sha256_hex(&pe), &"ba".repeat(32), &|| false, &|_, _| {}).expect("Ghidra starts");
-    let [nested, open, off @ ..] = functions.map(|f| session.decompile(f, &no_cancel(), &|_| {}).unwrap().expect("an answer").pseudocode.unwrap_or_default());
+    let [ja, jae, open, off @ ..] = functions.map(|f| session.decompile(f, &no_cancel(), &|_| {}).unwrap().expect("an answer").pseudocode.expect("pseudo-C"));
     assert_eq!(open.matches("case ").count(), 4, "{open}");
-    for text in [&open, &nested] {
+    for text in [&open, &ja, &jae] {
         for (entry, value) in ["0x21", "0x2c", "0x37"].iter().enumerate() {
             let after = text.split(&format!("case {entry}:")).last().unwrap_or_default();
             assert!(after.trim_start().starts_with(&format!("return {value};")), "entry {entry} returns {value}: {text}");
         }
     }
-    assert_eq!(nested.matches("manually overridden").count(), 1, "the inner switch only: {nested}");
-    assert!(nested.contains("0x16") && !nested.contains("bad instruction"), "{nested}");
+    for nested in [ja, jae] {
+        assert_eq!(nested.matches("manually overridden").count(), 1, "the inner switch only: {nested}");
+        assert!(nested.contains("0x16") && !nested.contains("bad instruction"), "{nested}");
+    }
     assert!(off.iter().all(|text| !text.contains("manually overridden")), "{off:#?}");
 }
 

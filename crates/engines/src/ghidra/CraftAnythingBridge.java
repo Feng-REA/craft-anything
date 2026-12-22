@@ -371,11 +371,11 @@ public class CraftAnythingBridge extends GhidraScript {
 
     // Visual C++'s switch over many values with few cases: a table of bytes gives each value the
     // number of its entry in a table of 32-bit targets, all counted from the image base (`cmp x`,
-    // `ja`, `movzx index, byte [base + x + bytes]`, `mov reg, [base + index*4 + table]`, `add reg,
-    // base`, `jmp reg`). Ghidra uses the check only while it lets fewer than 256 values through:
-    // with more, the 256 a byte can hold look like the closer bound and it reads that many entries
-    // (#2985). `base` is often set far away, once for several switches, so nothing is concluded from
-    // it here: `twoLevelTargets` checks what the tables say.
+    // `ja` or `jae`, `movzx index, byte [base + x + bytes]`, `mov reg, [base + index*4 + table]`,
+    // `add reg, base`, `jmp reg`). Ghidra uses the check only while it lets fewer than 256 values
+    // through: with more, the 256 a byte can hold look like the closer bound and it reads that many
+    // entries (#2985). `base` is often set far away, once for several switches, so nothing is
+    // concluded from it here: `twoLevelTargets` checks what the tables say.
     private Dispatch twoLevelBefore(Instruction jmp) {
         Listing listing = currentProgram.getListing();
         Register target = jmp.getRegister(0);
@@ -389,7 +389,9 @@ public class CraftAnythingBridge extends GhidraScript {
         long table = 0;
         long bytes = 0;
         long values = 0;
-        boolean above = false;
+        // 1 at a jump that lets the number it was compared with through too (`ja`), 0 at one that
+        // doesn't (`jae`, called JNC here), -1 at any other or at none.
+        int equal = -1;
         Instruction i = jmp;
         for (int n = 0; n < 20 && values == 0; n++) {
             i = listing.getInstructionBefore(i.getAddress());
@@ -398,18 +400,18 @@ public class CraftAnythingBridge extends GhidraScript {
             if (flow.isCall() || flow.isTerminal() || (flow.isJump() && !flow.isConditional())) break;
             String m = i.getMnemonicString();
             if (flow.isConditional()) {
-                above = "JA".equals(m);
+                equal = "JA".equals(m) ? 1 : "JNC".equals(m) ? 0 : -1;
                 continue;
             }
             // The jump goes by the last instruction before it that sets the flags.
-            boolean checked = above;
-            above = above && (m.startsWith("MOV") || "LEA".equals(m));
+            int checked = equal;
+            if (!m.startsWith("MOV") && !"LEA".equals(m)) equal = -1;
             Object[] from = i.getOpObjects(1);
             Scalar number = from.length > 0 && from[from.length - 1] instanceof Scalar s ? s : null;
             if (value != null) {
                 // The check is on the register the bytes are read with, or on what was copied to it.
                 if (!value.equals(place(i, 0))) continue;
-                if ("CMP".equals(m) && checked && number != null) values = number.getUnsignedValue() + 1;
+                if ("CMP".equals(m) && checked >= 0 && number != null) values = number.getUnsignedValue() + checked;
                 else if (m.startsWith("MOV")) value = place(i, 1);
                 else if (!"CMP".equals(m) && !"TEST".equals(m)) break;
                 continue;
