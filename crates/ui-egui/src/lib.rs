@@ -576,6 +576,9 @@ pub struct CraftApp {
     pub model_tuning: std::collections::BTreeMap<String, ModelTuningDraft>,
     /// The current model/options save for each backend; an older completion cannot settle its controls.
     model_save_jobs: std::collections::BTreeMap<String, u64>,
+    /// The ACP switch being saved for each AI: its job, and what was chosen. The switch waits for
+    /// it, so a later click can't be saved before an earlier one.
+    pub(crate) acp_saves: std::collections::BTreeMap<String, (u64, bool)>,
     /// The agent app whose program the file dialog is choosing.
     pub picking_program_for: Option<String>,
     /// Claude Code folders being typed in Settings → AI, by AI, until they're saved.
@@ -813,6 +816,7 @@ impl CraftApp {
             model_request: 0,
             model_tuning: Default::default(),
             model_save_jobs: Default::default(),
+            acp_saves: Default::default(),
             picking_program_for: None,
             folder_inputs: Default::default(),
             builder: None,
@@ -2113,6 +2117,7 @@ impl CraftApp {
             self.creating = None;
         }
         self.limit_jobs.retain(|_, id| *id != job);
+        self.acp_saves.retain(|_, (id, _)| *id != job);
         if self.signing_in == Some(job) {
             self.signing_in = None;
         }

@@ -375,13 +375,20 @@ impl CraftApp {
         });
     }
 
-    /// Turn an agent app's ACP mode on or off, so its steps show as it works (#1688).
+    /// Turn an agent app's ACP mode on or off, so its steps show as it works (#1688). One save at a
+    /// time for each AI: jobs run side by side, so a second one could finish before the first and
+    /// leave the older choice saved.
     pub fn set_agent_acp(&mut self, name: &str, on: bool) {
+        if self.acp_saves.contains_key(name) {
+            return;
+        }
         let (hub, name) = (self.hub.clone(), name.to_string());
-        self.jobs.spawn(tr("Set how an AI shows its work"), false, move |_| {
-            hub.set_acp(&name, on).map_err(|e| e.message)?;
+        let backend = name.clone();
+        let job = self.jobs.spawn(tr("Set how an AI shows its work"), false, move |_| {
+            hub.set_acp(&name, on).map_err(|e| e.for_people())?;
             Ok(crate::backends(&hub))
         });
+        self.acp_saves.insert(backend, (job, on));
     }
 
     /// Remove an AI and its stored key.

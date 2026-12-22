@@ -757,11 +757,15 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     // Its ACP mode (Hermes: `hermes acp`), which shows each step as it runs instead
                     // of only the finished answer (#1688). Saved like its other options.
                     if craft_anything_ai::acp_switch(b) {
-                        let mut on = craft_anything_ai::acp_on(b, app.backend_options.get(&b.name));
+                        // While a choice is being saved the switch shows it and takes no other.
+                        let saving = app.acp_saves.get(&b.name).map(|(_, chosen)| *chosen);
+                        let mut on = saving.unwrap_or_else(|| craft_anything_ai::acp_on(b, app.backend_options.get(&b.name)));
                         ui.add_space(theme::space::XS);
-                        if widgets::toggle(ui, &mut on, "Show its work as it happens (ACP)").changed() {
-                            save_acp = Some((b.name.clone(), on));
-                        }
+                        ui.add_enabled_ui(saving.is_none(), |ui| {
+                            if widgets::toggle(ui, &mut on, "Show its work as it happens (ACP)").changed() {
+                                save_acp = Some((b.name.clone(), on));
+                            }
+                        });
                         ui.label(
                             RichText::new(tr("Runs it in its ACP mode, so each step shows while it works instead of only the finished answer. Over ACP it uses the model in its own profile, not the model picked here: the chat says which model it reports. ACP is new with this agent, so please report anything that goes wrong. Applies to new chats and builds."))
                                 .color(t.text_faint)
@@ -2243,10 +2247,12 @@ mod tests {
         app.hub.add_backend(agent("Hermes", "hermes"), None).unwrap();
         app.hub.add_backend(agent("Codex", "codex"), None).unwrap();
         app.backends = app.hub.backends();
+        // Hermes on another computer, where ACP can't run.
+        app.backends.push(BackendConfig { ssh_host: Some("devbox".into()), ..agent("Hermes on devbox", "hermes") });
         app.backend_options = app.hub.options();
         let label = "Show its work as it happens (ACP)";
         let text = ai_text(&mut app);
-        assert_eq!(text.matches(label).count(), 1, "only Hermes has the switch: {text}");
+        assert_eq!(text.matches(label).count(), 1, "only Hermes on this computer has the switch: {text}");
         assert!(text.contains("uses the model in its own profile, not the model picked here"), "{text}");
         let mut ready = false;
         let mut h = Harness::builder().with_size(egui::vec2(720.0, 1400.0)).build_ui_state(
@@ -2279,6 +2285,74 @@ mod tests {
         assert_eq!(h.state().backend_options["Hermes"].acp, Some(true), "and read back for the card");
         h.run_steps(2);
         assert_eq!(h.get_by_label(label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    }
+
+    /// Two quick clicks on the ACP switch: while the first is being saved (here it waits for the
+    /// session) the switch shows that choice and starts no second save that could finish first.
+    /// Once saved it can be changed again, and a save that failed frees it too.
+    #[test]
+    fn hermes_acp_switch_saves_one_click_at_a_time() {
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+        fn settle(app: &mut CraftApp) {
+            let started = std::time::Instant::now();
+            while !app.acp_saves.is_empty() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10), "the save didn't finish");
+                app.take_finished_jobs();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
+        let hermes =
+            BackendConfig { name: "Hermes".into(), kind: BackendKind::AgentCli, model: "hermes".into(), base_url: None, ssh_host: None, enabled: true };
+        app.hub.add_backend(hermes.clone(), None).unwrap();
+        app.hub.add_backend(BackendConfig { name: "Codex".into(), model: "codex".into(), ..hermes }, None).unwrap();
+        app.backends = app.hub.backends();
+        app.backend_options = app.hub.options();
+        let hub = app.hub.clone();
+        let label = "Show its work as it happens (ACP)";
+        let mut ready = false;
+        let mut h = Harness::builder().with_size(egui::vec2(720.0, 1400.0)).build_ui_state(
+            move |ui, app: &mut CraftApp| {
+                if !ready {
+                    CraftApp::setup_context(ui.ctx());
+                    ready = true;
+                    return;
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| ai(app, ui));
+            },
+            app,
+        );
+        h.run_steps(3);
+        h.get_by_label(label).scroll_to_me();
+        h.run_steps(3);
+        let busy = hub.engine.session();
+        h.get_by_label(label).click();
+        h.run_steps(2);
+        let first = h.state().acp_saves.get("Hermes").copied();
+        assert!(matches!(first, Some((_, true))), "{first:?}");
+        let switch = h.get_by_label(label);
+        assert!(switch.accesskit_node().is_disabled(), "no second click while it's being saved");
+        assert_eq!(switch.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "it shows what was chosen");
+        h.get_by_label(label).click();
+        h.run_steps(2);
+        h.state_mut().set_agent_acp("Hermes", false);
+        assert_eq!(h.state().acp_saves.get("Hermes").copied(), first, "still the one save");
+        drop(busy);
+        settle(h.state_mut());
+        assert_eq!(hub.options()["Hermes"].acp, Some(true));
+        h.run_steps(2);
+        assert!(!h.get_by_label(label).accesskit_node().is_disabled());
+        h.get_by_label(label).click();
+        h.run_steps(2);
+        settle(h.state_mut());
+        assert_eq!(hub.options()["Hermes"].acp, None, "the later click is what's saved");
+
+        // A refused save (Codex has no ACP mode) doesn't leave its switch waiting.
+        h.state_mut().set_agent_acp("Codex", true);
+        settle(h.state_mut());
     }
 
     /// The AI settings' text, drawn once.
