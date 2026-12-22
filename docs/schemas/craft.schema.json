@@ -125,7 +125,7 @@
       "type": "boolean"
     },
     "fresh_conversation": {
-      "description": "The person asked for the builder's next turn to start a new conversation instead of\ncontinuing the saved one (#2436): a long conversation is sent again on every turn, so it\ngrows costly. The next build sends the brief and what the project kept, and clears this\nonce that turn is done. The person's, like the budget ([`Workspace::start_fresh_conversation`]).\nAn older build drops it when it saves, which only means the next turn continues as before.",
+      "description": "The person asked for the builder's next turn to start a new conversation instead of\ncontinuing the saved one (#2436): a long conversation is sent again on every turn, so it\ngrows costly. The next build sends the brief and what the project kept, and clears this\nonce that turn is done. The person's, like the budget ([`Workspace::start_fresh_conversation`]).",
       "type": "boolean"
     },
     "generate_assets": {
@@ -137,6 +137,13 @@
       "description": "The agent's last plain-words summary, shown when the project is reopened.",
       "type": "string",
       "default": ""
+    },
+    "last_reply_deep": {
+      "description": "The mode `last_reply` was written in (`true`: Deep); none: not recorded, so it counts as\nDeep. Read the reply for a builder through [`Manifest::last_reply_for_mode`].",
+      "type": [
+        "boolean",
+        "null"
+      ]
     },
     "limits_to_tell": {
       "description": "What the project's next build first tells the person about its build limits; none once\nthey were told. A new project starts with `new` (set where the app, CLI and MCP make one), a\nproject from before version 10 with `changed`. The person's, like the spending limit.",

@@ -956,6 +956,28 @@ mod tests {
         assert_eq!(Workspace::open(&ws.root).unwrap().manifest.builder.as_deref(), Some("Claude"));
     }
 
+    /// #2436 review: asking for a new builder conversation reads no target, so it runs in Clean
+    /// room, the default mode; asking again saves nothing new and says it once in the feed.
+    #[test]
+    fn a_new_builder_conversation_is_asked_for_in_clean_room() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = craft_anything_engine::testing::session();
+        s.settings.deep_mode = false;
+        assert!(s.clean_room());
+        let e = Engine::shared(s, specs());
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        for _ in 0..2 {
+            let set = e.call(FRESH_CONVERSATION_TOOL, json!({"project": ws.root}), CallOptions::new(Caller::Cli)).unwrap();
+            assert_eq!(set.to_json()["result"]["fresh_conversation"], true);
+        }
+        let ws = Workspace::open(&ws.root).unwrap();
+        assert!(ws.manifest.fresh_conversation);
+        let note = craft_anything_engine::workspace::FRESH_CONVERSATION_NOTE;
+        let said = craft_anything_engine::feed::load(&ws);
+        let said = said.iter().filter(|i| matches!(i, craft_anything_engine::feed::FeedItem::Step { text, .. } if text == note)).count();
+        assert_eq!(said, 1);
+    }
+
     /// With nothing able to build, the tool still reads the choice and still accepts `default`:
     /// the answer says no AI builds instead of failing after the project changed.
     #[test]

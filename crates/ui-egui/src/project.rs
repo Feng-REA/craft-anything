@@ -1157,6 +1157,8 @@ pub struct Facts {
     pub program: bool,
     /// Pictures of the original to match.
     pub references: usize,
+    /// An API builder's conversation is kept, also from a turn that ended before any reply.
+    pub transcript: bool,
     /// Generated assets: how many, what they cost.
     pub assets: (usize, f64),
     /// The builder's open questions, most important first.
@@ -1172,6 +1174,7 @@ impl Facts {
             site: rebuild::site_dir(&dir).is_some(),
             program: craft_anything_engine::outputs::launch_in(&dir, godot, cargo).is_some(),
             references: ws.references().len(),
+            transcript: ws.transcript_path().is_file(),
             // Summed from +0.0: an empty f64 `sum()` is -0.0, shown as "$-0.00".
             // A failed generation that may have been charged has a cost but no file.
             assets: (a.iter().filter(|x| !x.file.is_empty()).count(), a.iter().fold(0.0, |s, x| s + x.cost_usd)),
@@ -1706,7 +1709,7 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
 /// once asked, a line says so instead.
 fn fresh_conversation_row(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     let m = &ws.manifest;
-    if app.runs.is_busy(&ws.root) || (m.agent_session.is_none() && m.last_reply.is_empty()) {
+    if app.runs.is_busy(&ws.root) || (m.agent_session.is_none() && m.last_reply.is_empty() && !app.facts.transcript) {
         return;
     }
     if m.fresh_conversation {

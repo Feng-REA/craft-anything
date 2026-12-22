@@ -730,6 +730,8 @@ Every round spends the person's money or quota. One that can't do anything shoul
       but the refusal should come from a record every process can read
 - [ ] #2436: live check owed - a real Claude Code build after "Start a new builder conversation":
       the next turn has no `--resume`, reads the project's notes first, and its input tokens drop
+- [ ] #2436: a new conversation with a coding agent leaves an API builder's `transcript.json` from
+      before it, so going back to that builder continues the older conversation
 - [ ] #2436: points 2 to 5 of the issue aren't on the roadmap yet: add a line for each that fits
 - [x] The command limit's note on a builder that has our tools (Codex, OpenCode) says the limit
       reaches the commands it runs through Craft Anything, as Codex builds do since #2864, and not

@@ -58,3 +58,24 @@ fn a_project_the_builder_never_worked_on_offers_no_new_conversation() {
     h.run_steps(4);
     assert!(h.query_by_label(ROW).is_none(), "no conversation to start again");
 }
+
+/// #2436 review: an API builder paused before its first reply has only its transcript, and that
+/// conversation can be started again too.
+#[test]
+fn a_project_with_only_an_api_transcript_offers_a_new_conversation() {
+    let d = tempfile::Builder::new().prefix("ca").tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+    std::fs::write(ws.transcript_path(), "{}").unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(move |cc| {
+        CraftApp::setup_context(&cc.egui_ctx);
+        demo::app(demo::engine(craft_anything_engine::Mode::Beginner, true))
+    });
+    h.run_steps(2);
+    h.state_mut().open_workspace(ws);
+    let until = Instant::now() + Duration::from_secs(30);
+    while h.query_by_label(ROW).is_none() {
+        assert!(Instant::now() < until, "the row never showed");
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
