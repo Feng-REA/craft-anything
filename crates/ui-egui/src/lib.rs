@@ -326,6 +326,9 @@ pub enum Done {
         attached: bool,
         /// Existing conversation and delivery receipts, read on the creation worker.
         feed: Vec<state::FeedItem>,
+        /// What to tell the person once it's made (a new game built with the technology its
+        /// request names rather than an engine); never for a folder that already held a project.
+        notice: Option<String>,
     },
     /// A conversation's display copy was read or projected on a worker.
     ProjectFeed {
@@ -2277,7 +2280,13 @@ impl CraftApp {
             }
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
-            Done::Created { ws, request, backend, pictures, attached, feed } => self.created(*ws, request, backend, pictures, attached, feed),
+            Done::Created { ws, request, backend, pictures, attached, feed, notice } => {
+                let root = ws.root.clone();
+                self.created(*ws, request, backend, pictures, attached, feed);
+                if let Some(n) = notice {
+                    self.say_created(&root, n);
+                }
+            }
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
             Done::ProjectAnswer { root, id, shown, result, every_new_project } => self.answer_written(job, root, id, shown, result, every_new_project),
             Done::Thumb { path, image } => self.thumb_ready(path, image),

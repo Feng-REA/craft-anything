@@ -148,7 +148,12 @@ impl CraftApp {
         // Games are built with an engine, unless the request names another way to build; one that
         // isn't here yet is got first, then this starts.
         let game = make::is_game(&self.kinds, &draft);
-        let engine = if game { crate::engine_ui::chosen(&self.kinds, &draft) } else { None };
+        // A game naming a technology from the stack table's list is built with it rather than its
+        // default engine, whatever is installed, as Make said (R2.7). A folder that already holds
+        // a project keeps its stack instead: that's found on the worker below, which drops the
+        // skip then.
+        let skipped = if game { crate::engine_ui::skipped(&self.kinds, &draft) } else { None };
+        let engine = if game && skipped.is_none() { crate::engine_ui::chosen(&self.kinds, &draft) } else { None };
         if let Some(b) = engine
             && !self.game_engines.as_ref().is_some_and(|i| i.ready(b))
         {
@@ -171,6 +176,8 @@ impl CraftApp {
         let name = own.map_or_else(|| suggest_name(&request, &target), |n| n.to_string_lossy().into_owned());
         let (projects_dir, budget, generate) = (self.settings.projects_dir(), self.settings.assets.budget(), game && draft.generate_assets);
         let build_budget = self.settings.build.spending_limit();
+        // Said once the project is made, and only for a new one (see `say_created`).
+        let notice = skipped.as_ref().map(crate::engine_ui::skipped_started);
         // The folder, its records and copies of the pictures are written on a worker (a slow or
         // network drive must not freeze the window); `created` starts the build.
         self.creating = Some(self.jobs.spawn(tr("Create the project"), false, move |_| {
@@ -179,7 +186,7 @@ impl CraftApp {
             // from Make, in its first save; a folder that already held one keeps what the person
             // set there.
             let fields = rebuild::project::NewProjectFields {
-                stack: engine.map(|b| b.stack()),
+                stack: if skipped.is_some() { Some(rebuild::stacks::BUILDERS_CHOICE) } else { engine.map(|b| b.stack()) },
                 budget,
                 build_budget,
                 generate_assets: generate,
@@ -192,9 +199,14 @@ impl CraftApp {
                 None => Workspace::create_with(&projects_dir, &name, &request, target, fill),
             };
             let ws = created.map_err(|e| e.for_people())?;
+            // The run finds the stack already set, so the skip is recorded here, as the run would.
+            if let Some(s) = skipped.filter(|_| !attached) {
+                s.journal(&ws).map_err(|e| e.for_people())?;
+            }
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);
             let feed = if attached { feed::for_display_with(&ws, delivery_notice) } else { Vec::new() };
-            Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached, feed })
+            let notice = notice.filter(|_| !attached);
+            Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached, feed, notice })
         }));
     }
 
@@ -239,6 +251,14 @@ impl CraftApp {
         if self.state.make.request.trim() == request && (self.runs.is_running(&root) || self.runs.position(&root).is_some()) {
             self.state.make = MakeDraft::default();
         }
+    }
+
+    /// What [`Done::Created`] tells the person, said after [`Self::created`]'s start, which may say the
+    /// build waits its turn: a confirmation takes the place of the one before it, so a queued
+    /// build's line carries the notice too.
+    pub(crate) fn say_created(&mut self, root: &Path, notice: String) {
+        let queued = self.runs.position(root).is_some();
+        self.toast(if queued { format!("{notice} {}", tr("Another build is working, so this one waits its turn.")) } else { notice }, false);
     }
 
     fn run_options(&self, backend: Option<String>, message: Option<String>, shown: Option<String>, pictures: Vec<PathBuf>) -> RunOptions {
@@ -1542,10 +1562,16 @@ fn limits_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     }
 }
 
+/// Whether a project is built as a game, so its pictures and models may be generated: the kind the
+/// run picks, whatever the stack (an engine, or Builder's choice for a game naming Three.js, R2.7).
+fn builds_a_game(kinds: &KindRegistry, m: &craft_anything_engine::workspace::Manifest) -> bool {
+    kinds.detect(&m.request, &m.target, &m.stack).is_some_and(|k| k.id() == craft_anything_ai::rebuild::GameKind::ID)
+}
+
 /// A game project's generated-assets switch, and "7 · $2.10 of $5.00" once it's on or assets were made.
 fn asset_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     let t = Tokens::get(ui.ctx());
-    if craft_anything_engines::game::Builder::from_stack(&ws.manifest.stack).is_none() {
+    if !builds_a_game(&app.kinds, &ws.manifest) {
         return;
     }
     widgets::caption(ui, "Generated assets");
@@ -1727,7 +1753,7 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     }
     ui.add_space(theme::space::LG);
     open_questions(app, ui);
-    if craft_anything_engines::game::Builder::from_stack(&m.stack).is_some() {
+    if builds_a_game(&app.kinds, m) {
         widgets::card(&t).inner_margin(theme::pad::ROW).show(ui, |ui| {
             ui.set_width(ui.available_width());
             asset_line(app, ui, ws);
