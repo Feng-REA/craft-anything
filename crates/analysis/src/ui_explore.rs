@@ -21,8 +21,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The version [`ExploreMemory`] is written with.
-pub const EXPLORE_MEMORY_VERSION: u32 = 1;
+/// The version [`ExploreMemory`] is written with. Raise it whenever a [`WindowId`] or [`ControlId`]
+/// is worked out differently too: ids saved under the old rule no longer match anything.
+pub const EXPLORE_MEMORY_VERSION: u32 = 2;
 
 /// The most nodes of one UI tree looked at; `runtime_ui_read` returns at most what it was asked
 /// for, but the tree may come from anywhere.
@@ -37,7 +38,8 @@ const MAX_FIELD: usize = 256;
 /// `AXWindow`, `AXSheet` and `AXDialog`.
 const WINDOW_ROLES: &[&str] = &["Window", "AXWindow", "AXSheet", "AXDialog"];
 
-/// Roles of a list's or table's rows: how many there are isn't part of a window's identity.
+/// Roles of a list's or table's rows: neither they nor what they hold is part of a window's
+/// identity, so it stays the same as rows come and go, down to an empty list.
 const ROW_ROLES: &[&str] = &["ListItem", "DataItem", "TreeItem", "AXRow", "AXOutlineRow"];
 
 /// Roles an explorer presses (both hosts' names).
@@ -111,8 +113,9 @@ pub struct WindowId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ControlId {
     pub window: WindowId,
-    /// The path of shapes from the window to the control, each with its index among siblings of
-    /// the same shape.
+    /// The control's shape with its index among siblings of the same shape, after a hash of the
+    /// same path for its parent (nothing at the top). A place in a deep tree is no longer than one
+    /// near the top, and the end still says which control it is.
     pub path: String,
 }
 
@@ -163,18 +166,21 @@ fn subtree_end(nodes: &[UiNode], start: usize) -> usize {
 }
 
 fn window(nodes: &[UiNode]) -> Window {
-    // Each node's place in the window: the path of (shape, index among same-shaped siblings) from
-    // the window down. The identity is the set of those places, with a row's index left out, so a
-    // list with more rows is the same window; a row's controls still get their own index in the
-    // control's path.
+    // Each node's place in the window is its shape and its index among same-shaped siblings, after
+    // a hash of its parent's place. Spelling out every ancestor instead would copy a path as long
+    // as the tree is deep for each node, which a deep tree of 50,000 nodes turns into gigabytes.
+    // The identity is the set of those places outside rows; a row's controls still get their own.
     struct Level {
         depth: u64,
-        path: String,
-        place: String,
+        /// The hash of this node's place.
+        hash: String,
+        in_row: bool,
         seen: BTreeMap<String, usize>,
     }
     let mut stack: Vec<Level> = Vec::new();
-    let mut identity = std::collections::BTreeSet::new();
+    // A tree with no window role can have several nodes at the top; they're siblings too.
+    let mut top_seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut identity = BTreeSet::new();
     let mut controls = Vec::new();
     let base = nodes.first().map_or(0, |n| n.depth);
     for n in nodes {
@@ -183,24 +189,22 @@ fn window(nodes: &[UiNode]) -> Window {
             stack.pop();
         }
         let shape = n.shape();
-        let index = match stack.last_mut() {
-            Some(l) => {
-                let slot = l.seen.entry(shape.clone()).or_insert(0);
-                let i = *slot;
-                *slot = slot.saturating_add(1);
-                i
-            }
-            None => 0,
-        };
-        let (parent_path, parent_place) = stack.last().map_or(("", ""), |l| (l.path.as_str(), l.place.as_str()));
-        let path = format!("{parent_path}/{shape}#{index}");
-        let place = if ROW_ROLES.contains(&n.role.as_str()) { format!("{parent_place}/{shape}#*") } else { format!("{parent_place}/{shape}#{index}") };
-        identity.insert(place.clone());
+        let seen = stack.last_mut().map_or(&mut top_seen, |l| &mut l.seen);
+        let slot = seen.entry(shape.clone()).or_insert(0);
+        let index = *slot;
+        *slot = slot.saturating_add(1);
+        let (parent, parent_in_row) = stack.last().map_or(("", false), |l| (l.hash.as_str(), l.in_row));
+        let path = format!("{parent}/{shape}#{index}");
+        let hash = sha256_hex(path.as_bytes());
+        let in_row = parent_in_row || ROW_ROLES.contains(&n.role.as_str());
+        if !in_row {
+            identity.insert(hash.clone());
+        }
         if PRESSABLE_ROLES.contains(&n.role.as_str()) {
             let element = if n.identifier.is_empty() { n.title.clone() } else { n.identifier.clone() };
-            controls.push((path.clone(), n.role.clone(), element, n.enabled));
+            controls.push((path, n.role.clone(), element, n.enabled));
         }
-        stack.push(Level { depth: rel, path, place, seen: BTreeMap::new() });
+        stack.push(Level { depth: rel, hash, in_row, seen: BTreeMap::new() });
     }
     let joined: Vec<&str> = identity.iter().map(String::as_str).collect();
     let id = WindowId(sha256_hex(joined.join("\n").as_bytes()));
@@ -294,6 +298,21 @@ pub struct Rechecked {
     pub windows: BTreeMap<WindowId, Reached>,
     /// Controls that went wrong again in this run.
     pub hazards: BTreeSet<ControlId>,
+}
+
+/// [`ExploreMemory`] as version 1 saved it, read only to move it forward.
+#[derive(Deserialize)]
+struct MemoryV1 {
+    #[serde(default)]
+    build: Build,
+    #[serde(default)]
+    retry_known: bool,
+    #[serde(default)]
+    windows: BTreeMap<WindowId, Reached>,
+    #[serde(default)]
+    hazards: Vec<Hazard>,
+    #[serde(default)]
+    dropped: u64,
 }
 
 impl Default for ExploreMemory {
@@ -398,11 +417,22 @@ impl ExploreMemory {
 
     /// Reads saved memory, moving an older version forward. A newer version than this program
     /// knows is refused rather than read as something it isn't.
+    ///
+    /// Version 1 worked out window and control ids differently, and without the trees they came
+    /// from they can't be worked out again. Its records would never match and only take up room, so
+    /// they're left out and counted in `dropped`: the next run explores those windows again.
     pub fn from_json(text: &str) -> Result<ExploreMemory, ToolError> {
         let value: Value = serde_json::from_str(text).map_err(|e| ToolError::invalid(format!("The explore memory isn't valid JSON: {e}")))?;
         let version = value.get("version").and_then(Value::as_u64).ok_or_else(|| ToolError::invalid("The explore memory has no version."))?;
+        let unreadable = |e: serde_json::Error| ToolError::invalid(format!("The explore memory couldn't be read: {e}"));
         match version {
-            1 => serde_json::from_value(value).map_err(|e| ToolError::invalid(format!("The explore memory couldn't be read: {e}"))),
+            1 => {
+                let old: MemoryV1 = serde_json::from_value(value).map_err(unreadable)?;
+                let left_out = old.windows.len().saturating_add(old.hazards.len());
+                let dropped = old.dropped.saturating_add(u64::try_from(left_out).unwrap_or(u64::MAX));
+                Ok(ExploreMemory { build: old.build, retry_known: old.retry_known, dropped, ..ExploreMemory::default() })
+            }
+            2 => serde_json::from_value(value).map_err(unreadable),
             v => {
                 Err(ToolError::unsupported(format!("The explore memory is version {v}; this version of Craft Anything reads up to {EXPLORE_MEMORY_VERSION}."))
                     .with_remediation("Update Craft Anything, or start the exploration again with a new memory."))
@@ -482,11 +512,43 @@ mod tests {
             }
             v.iter().map(UiNode::from_value).collect::<Vec<_>>()
         };
+        let none = windows_of(&rows(0));
         let two = windows_of(&rows(2));
         let five = windows_of(&rows(5));
         assert_eq!(two[0].id, five[0].id);
+        assert_eq!(none[0].id, two[0].id, "an emptied list is still the same window");
         assert_eq!(five[0].controls.len(), 5, "each row's button is still its own control");
         assert_ne!(five[0].controls[0].id, five[0].controls[1].id);
+    }
+
+    #[test]
+    fn same_shaped_controls_at_the_top_of_a_tree_with_no_window_are_told_apart() {
+        let buttons = |n: usize| (0..n).map(|_| UiNode::from_value(&json!({"depth": 0, "role": "Button"}))).collect::<Vec<_>>();
+        let two = windows_of(&buttons(2));
+        assert_eq!(two.len(), 1);
+        assert_ne!(two[0].controls[0].id, two[0].controls[1].id, "the second button isn't the first");
+        assert_ne!(two[0].id, windows_of(&buttons(3))[0].id, "a third button makes another window");
+
+        let mut memory = ExploreMemory::default();
+        memory.record_hazard(&two[0].controls[0].id, HazardKind::Froze);
+        assert_eq!(memory.decide(&two[0].controls[1].id), PressDecision::Press, "only the one that froze is left alone");
+    }
+
+    #[test]
+    fn a_deep_tree_keeps_short_paths_that_still_tell_places_apart() {
+        // Spelled out in full, these paths would come to tens of gigabytes.
+        let mut nodes: Vec<UiNode> = (0..MAX_NODES as u64)
+            .map(|depth| UiNode { depth, role: "Button".into(), identifier: "b".repeat(20), enabled: true, ..UiNode::default() })
+            .collect();
+        let deep = windows_of(&nodes);
+        let paths: BTreeSet<&str> = deep[0].controls.iter().map(|c| c.id.path.as_str()).collect();
+        assert_eq!(paths.len(), MAX_NODES, "every place has its own path");
+        assert!(paths.iter().all(|p| p.len() < 128), "a path doesn't grow with depth");
+        // A change near the top reaches the places far below it.
+        nodes[1].identifier = "other".into();
+        let changed = windows_of(&nodes);
+        assert_ne!(changed[0].id, deep[0].id);
+        assert_ne!(changed[0].controls[MAX_NODES - 1].id.path, deep[0].controls[MAX_NODES - 1].id.path);
     }
 
     #[test]
@@ -582,6 +644,25 @@ mod tests {
         v["version"] = json!(EXPLORE_MEMORY_VERSION + 1);
         assert_eq!(ExploreMemory::from_json(&v.to_string()).unwrap_err().code, ErrorCode::NotSupported);
         assert_eq!(ExploreMemory::from_json("{}").unwrap_err().code, ErrorCode::BadInput);
+    }
+
+    #[test]
+    fn version_1_memory_moves_forward_without_the_ids_that_no_longer_match() {
+        let control = json!({"window": "old", "path": "/Window#0/Button#0"});
+        let v1 = json!({
+            "version": 1, "build": "build-a", "retry_known": false, "dropped": 3,
+            "windows": {"old": {"title": "Sales", "via": null, "build": "build-a"}},
+            "hazards": [{"control": control, "kind": "froze", "build": "build-a", "times": 1}],
+        });
+        let memory = ExploreMemory::from_json(&v1.to_string()).unwrap();
+        assert_eq!(memory.version, EXPLORE_MEMORY_VERSION);
+        assert_eq!(memory.build.as_deref(), Some("build-a"));
+        assert!(memory.windows.is_empty() && memory.hazards.is_empty());
+        assert_eq!(memory.dropped, 5, "what couldn't be moved forward is counted");
+        assert_eq!(ExploreMemory::from_json(&memory.to_json().unwrap()).unwrap(), memory);
+
+        let broken = json!({"version": 1, "hazards": "none"});
+        assert_eq!(ExploreMemory::from_json(&broken.to_string()).unwrap_err().code, ErrorCode::BadInput);
     }
 
     #[test]

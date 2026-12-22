@@ -1854,7 +1854,7 @@ Owner: maintainers · Status: in progress
 - [ ] Short scripted input sessions (enigo) to record screens of the original
 - [x] Explore each window once (#2486): `analysis::ui_explore` gives each window of a UI tree
       (`runtime_ui_read`'s nodes) an identity from its structure and controls (role, class,
-      automation id, nesting; never titles, values or positions; a list's row count left out),
+      automation id, nesting; never titles, values or positions; a list's rows left out),
       so a dialog reached from a second screen is known as the one already explored, with where
       it was first reached. A control that froze, hung or closed the program is remembered by
       its window and place in it and isn't pressed again on the same build; a new build or
