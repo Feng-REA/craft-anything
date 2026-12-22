@@ -112,8 +112,9 @@ Plus `SHA256SUMS.txt`.
   sign-in, sessions and settings in a folder of their own under home, so each of those is writable
   too, and nothing else in home (#2891): `~/.codex`, `~/.copilot`, `~/.grok`, `~/.gemini` (Gemini
   CLI and Antigravity), `~/.hermes`, `~/.qwen`, `~/.aider`, `~/.dsh`, `~/.kimi-code` and `~/.zcode`.
-  A folder is only shared when it exists as the app starts, so set the agent up first, or restart
-  the app after its first run. OpenCode, Goose and Devin keep their state under the XDG folders,
+  A folder is only shared when it exists as the app starts, and the agent can't make it from inside
+  the Flatpak (home is read-only there). Before starting the app, set the agent up on the host or
+  make its folder there (`mkdir ~/.hermes`); if the app was already open, restart it afterwards. OpenCode, Goose and Devin keep their state under the XDG folders,
   which a Flatpak points at the app's own; Claude Code is given a folder of ours (see
   `docs/claude-code.md`, #506). Maki's folder hasn't been looked up yet, so nothing is granted for it.
   If you moved an agent's folder with its variable (`HERMES_HOME`, `CODEX_HOME`, `COPILOT_HOME`,
