@@ -125,11 +125,18 @@ impl Project {
 
     pub fn store_evidence(&self, ev: &Evidence) -> Result<(), ToolError> {
         let path = self.evidence_path(&ev.id)?;
-        if path.exists() {
+        let write = |ev: &Evidence| write_atomic(&path, &serde_json::to_vec_pretty(ev).map_err(|e| ToolError::internal(e.to_string()))?);
+        if !path.exists() {
+            return write(ev);
+        }
+        if !ev.carries_target_content {
             return Ok(());
         }
-        let text = serde_json::to_vec_pretty(ev).map_err(|e| ToolError::internal(e.to_string()))?;
-        write_atomic(&path, &text)
+        match self.load_evidence(&ev.id) {
+            // Saved before its tool said that it repeats text of the target: add only that.
+            Ok(saved) if !saved.carries_target_content => write(&Evidence { carries_target_content: true, ..saved }),
+            _ => Ok(()),
+        }
     }
 
     pub fn load_evidence(&self, id: &str) -> Result<Evidence, ToolError> {
@@ -321,6 +328,9 @@ mod tests {
         let ev = EvidenceBuilder::new("x", Subject::default(), Environment::builtin(true)).result(serde_json::json!(1)).build().unwrap();
         p.store_evidence(&ev).unwrap();
         assert_eq!(p.load_evidence(&ev.id).unwrap(), ev);
+        // Recorded again by a tool that says now that it has text of the target: only that is new.
+        p.store_evidence(&Evidence { summary: "Again.".into(), carries_target_content: true, ..ev.clone() }).unwrap();
+        assert_eq!(p.load_evidence(&ev.id).unwrap(), Evidence { carries_target_content: true, ..ev.clone() });
         assert_eq!(p.evidence_ids(), vec![ev.id.clone()]);
         let path = p.evidence_path(&ev.id).unwrap();
         let text = std::fs::read_to_string(&path).unwrap().replace("\"result\": 1", "\"result\": 2");

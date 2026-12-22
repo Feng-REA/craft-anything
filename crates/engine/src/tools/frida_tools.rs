@@ -102,7 +102,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Unload a script from a live session: the session's other scripts are reloaded without it, so its hooks stop and the others run again from their start. Executes foreign code, so this is consent-gated.",
             "Stop a script you ran earlier; the session's other scripts run again.",
             Frida,
-            foreign,
+            foreign.union(Effects::CARRIES_TARGET_CONTENT),
             eng,
             schema_of::<UnloadParams>,
             frida_script_forget,

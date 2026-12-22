@@ -319,8 +319,8 @@ impl Session {
         if let Some(project) = &self.project {
             project.store_evidence(&ev)?;
         }
-        // An existing content-addressed file is not overwritten by store_evidence. The new
-        // in-memory record may have different display fields and is not that disk snapshot.
+        // Of a record that is on disk already, store_evidence only adds the mark of text from the
+        // target. The new in-memory record may have different display fields and is not that disk snapshot.
         self.project_evidence_digests.remove(&ev.id);
         if !self.ledger.contains_key(&ev.id) {
             self.order.push(ev.id.clone());

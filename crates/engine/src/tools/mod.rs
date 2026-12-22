@@ -309,6 +309,7 @@ mod tests {
             ("native_function_disassemble", json!({"function": "main"}), kit::HELLO),
             ("java_archive_show", json!({"path": jar}), "Main-Class"),
             ("managed_assembly_show", json!({"path": temp_file("b.dll", &kit::managed::managed_assembly(2))}), ".NETCoreApp"),
+            ("managed_app_graph_build", json!({"input": temp_file("c.dll", &kit::managed::managed_assembly(2))}), ".NETCoreApp"),
         ] {
             let answer = call(tool, params);
             assert!(answer["result"].to_string().contains(text), "{tool}: {answer}");

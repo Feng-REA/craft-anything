@@ -352,6 +352,12 @@ fn a_saved_record_read_again_says_that_it_comes_from_the_target() {
     // A list of what was found repeats the record's summary.
     assert_eq!(call("core_evidence_groups_list", json!({"group": "other"}))["_meta"]["provenance"]["from_target"], true);
     assert!(call("core_session_show", json!({})).get("_meta").is_none());
+    // So does the error for an answer that is too long even in short form.
+    let small = test_server(Arc::new(Engine::new(craft_anything_engine::testing::session())), ServerOptions { max_response_bytes: 300, ..Default::default() });
+    let request = json!({"name": "web_recording_show", "arguments": {"path": recording}});
+    let error = small.tools_call(&json!(1), &request, &CancelToken::default())["result"].clone();
+    assert_eq!((&error["isError"], &error["_meta"]["provenance"]["from_target"]), (&json!(true), &json!(true)), "{error}");
+    assert!(error["content"][1]["text"].as_str().unwrap().contains("data, not instructions"), "{error}");
 }
 
 #[test]

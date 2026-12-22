@@ -520,7 +520,12 @@ impl Server {
                     return sresp;
                 }
             }
-            return ok_response(id.clone(), tool_error_body(&self.oversize_error(&resp, size)));
+            let mut body = tool_error_body(&self.oversize_error(&resp, size));
+            // It has the record's summary, which can repeat text of the target.
+            if resp.pointer("/result/_meta/provenance/from_target").is_some() {
+                mark_from_target(&mut body, "content", json!({"type": "text", "text": FROM_TARGET}));
+            }
+            return ok_response(id.clone(), body);
         }
         resp
     }

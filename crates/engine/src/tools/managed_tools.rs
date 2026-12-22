@@ -96,7 +96,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Project a .NET assembly (managed evidence or a path) into an application graph: assembly, referenced assemblies, types, methods, external members, native modules and resources, joined by contains, references, inherits, calls and pinvoke edges. Bounded by max_nodes.",
             "Draw a map of a .NET program: its parts and how they call each other and native code.",
             Managed,
-            e,
+            e.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<GraphParams>,
             managed_app_graph_build,
