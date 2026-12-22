@@ -910,20 +910,23 @@ impl<'a> D<'a> {
     }
 
     fn accessor(&mut self) -> R<Option<&'static str>> {
-        let Some(c) = self.peek() else { return Ok(None) };
-        let a = match c {
-            b'g' => "getter",
+        let a = match self.peek().ok_or("expected an accessor")? {
+            // `G` is the getter of a global constant.
+            b'g' | b'G' => "getter",
             b's' => "setter",
-            b'G' => "global getter",
             b'w' => "willset",
             b'W' => "didset",
             b'm' => "materializeForSet",
             b'M' => "modify",
             b'r' => "read",
+            b'b' => "borrow",
+            b'z' => "mutate",
+            b'y' => "yielding_borrow",
+            b'x' => "yielding_mutate",
             b'a' | b'l' => return self.addressor().map(Some),
             b'i' => "init",
             b'p' => "",
-            _ => return Ok(None),
+            _ => return Err("unsupported accessor".into()),
         };
         self.pos += 1;
         Ok(Some(a))

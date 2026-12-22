@@ -4572,6 +4572,11 @@ Owner: open · Status: in progress
       `Foundation.Data.InlineData.subscript(Swift.Int) -> Swift.UInt8.modify` where `swift-demangle`
       prints `Foundation.Data.InlineData.subscript.modify : (Swift.Int) -> Swift.UInt8`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-subscript-accessors
+- [x] The accessors Swift 6.4 adds have their names: `borrow`, `mutate`, `yielding_borrow` and
+      `yielding_mutate`. Three were reported invalid, and `_$s6borrow6HolderV6insideSivz` read
+      `inout borrow.Holder.inside : Swift.Int` instead of `borrow.Holder.inside.mutate : Swift.Int`.
+      The getter of a global constant (`vG`) reads `getter`, as `swift-demangle` prints it.
+      — claimed: haranishi, branch bugfix/r3.12-swift-accessor-names
 - [x] Swift key path accessors decode. The getter and setter of a key path (`TK` and `Tk`) after a
       property descriptor and the type the path starts from were reported as an unsupported thunk, so
       `_$s10DVTIconKit18GeneratedIconImageC14drawingContextAA0cd7DrawingG0CSgvpACTk` is
