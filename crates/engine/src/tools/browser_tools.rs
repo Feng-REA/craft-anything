@@ -1796,36 +1796,56 @@ pub struct Locator {
     pub name: Option<String>,
 }
 
+/// CSS locators return frontend DOM ids; accessibility nodes already carry backend DOM ids.
+/// CDP's DOM interaction commands accept either, so ARIA actions need no frontend-node push.
+#[derive(Clone, Copy)]
+enum NodeReference {
+    Frontend(u64),
+    Backend(u64),
+}
+
+impl NodeReference {
+    fn params(self) -> Value {
+        match self {
+            Self::Frontend(id) => json!({"nodeId": id}),
+            Self::Backend(id) => json!({"backendNodeId": id}),
+        }
+    }
+}
+
 impl Locator {
     /// The DOM node it names, or a plain error saying what wasn't found. Its form is judged by
     /// [`Locator::check`], before this.
-    fn node(&self, client: &mut CdpClient, dl: &Deadline) -> Result<u64, ToolError> {
+    fn node(&self, client: &mut CdpClient, dl: &Deadline) -> Result<NodeReference, ToolError> {
         match (&self.selector, &self.test_id, &self.role, &self.name) {
-            (Some(css), None, None, None) => query_node(client, css, dl),
-            (None, Some(id), None, None) => query_node(client, &format!("[data-testid=\"{}\"]", id.replace('\\', "\\\\").replace('"', "\\\"")), dl),
-            (None, None, Some(role), Some(name)) => role_node(client, role, name, dl),
+            (Some(css), None, None, None) => query_node(client, css, dl).map(NodeReference::Frontend),
+            (None, Some(id), None, None) => {
+                query_node(client, &format!("[data-testid=\"{}\"]", id.replace('\\', "\\\\").replace('"', "\\\"")), dl).map(NodeReference::Frontend)
+            }
+            (None, None, Some(role), Some(name)) => role_node(client, role, name, dl).map(NodeReference::Backend),
             _ => Err(ToolError::invalid(script_check::LOCATOR_SHAPE)),
         }
     }
 }
 
-/// The first element in the accessibility tree with this role and exact accessible name.
+/// Match the same computed role and name as the accessibility tree seen by a user.
+/// Reading the existing AX tree avoids queryAXTree's full DOM-subtree recomputation,
+/// which can leave a live Chromium page waiting even after accessibility inspection succeeds.
 fn role_node(client: &mut CdpClient, role: &str, name: &str, dl: &Deadline) -> Result<u64, ToolError> {
-    let doc = client.call("DOM.getDocument", json!({"depth": 0}), None, dl)?;
-    let root = doc
-        .pointer("/root/nodeId")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| ToolError::new(craft_anything_evidence::ErrorCode::ProgramFailed, "no document root"))?;
-    let _ = client.call("Accessibility.enable", json!({}), None, dl);
-    let found = client.call("Accessibility.queryAXTree", json!({"nodeId": root, "accessibleName": name, "role": role}), None, dl)?;
-    let missing = || ToolError::new(craft_anything_evidence::ErrorCode::NotFound, format!("no {role} named {name:?} on the page"));
-    let backend = found
-        .get("nodes")
-        .and_then(Value::as_array)
-        .and_then(|nodes| nodes.iter().filter(|n| n.get("ignored") != Some(&Value::Bool(true))).find_map(|n| n.get("backendDOMNodeId").and_then(Value::as_u64)))
-        .ok_or_else(missing)?;
-    let pushed = client.call("DOM.pushNodesByBackendIdsToFrontend", json!({"backendNodeIds": [backend]}), None, dl)?;
-    pushed.pointer("/nodeIds/0").and_then(Value::as_u64).filter(|n| *n != 0).ok_or_else(missing)
+    client.call("Accessibility.enable", json!({}), None, dl)?;
+    let tree = client.call("Accessibility.getFullAXTree", json!({}), None, dl)?;
+    let nodes = tree["nodes"]
+        .as_array()
+        .ok_or_else(|| ToolError::new(craft_anything_evidence::ErrorCode::GarbledOutput, "the browser did not return an accessibility tree"))?;
+    nodes
+        .iter()
+        .filter(|node| {
+            node["ignored"] != true
+                && node.pointer("/role/value").and_then(Value::as_str) == Some(role)
+                && node.pointer("/name/value").and_then(Value::as_str) == Some(name)
+        })
+        .find_map(|node| node["backendDOMNodeId"].as_u64().filter(|id| *id != 0))
+        .ok_or_else(|| ToolError::new(craft_anything_evidence::ErrorCode::NotFound, format!("no {role} named {name:?} on the page")))
 }
 
 /// One scripted step: an action and, optionally, your name for it (echoed in the result).
@@ -2530,14 +2550,14 @@ fn run_action(client: &mut CdpClient, action: &WalkthroughAction, secrets: &mut 
         }
         WalkthroughAction::Fill { at, value } => {
             let node = at.node(client, dl)?;
-            client.call("DOM.focus", json!({"nodeId": node}), None, dl)?;
+            client.call("DOM.focus", node.params(), None, dl)?;
             // Clear then insert the text.
             let _ = client.call("Input.dispatchKeyEvent", json!({"type": "keyDown", "modifiers": 0, "key": "a", "commands": ["selectAll"]}), None, dl);
             client.call("Input.insertText", json!({"text": value}), None, dl).map(|_| ())
         }
         WalkthroughAction::Press { at, key } => {
             let node = at.node(client, dl)?;
-            client.call("DOM.focus", json!({"nodeId": node}), None, dl)?;
+            client.call("DOM.focus", node.params(), None, dl)?;
             client.call("Input.dispatchKeyEvent", json!({"type": "keyDown", "key": key}), None, dl)?;
             client.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": key}), None, dl).map(|_| ())
         }
@@ -2545,9 +2565,9 @@ fn run_action(client: &mut CdpClient, action: &WalkthroughAction, secrets: &mut 
             // Set the <select>'s value via the DOM, then dispatch change — done through focus + typing
             // of the visible option is unreliable, so set the value attribute by node.
             let node = at.node(client, dl)?;
-            let _ = client.call("DOM.focus", json!({"nodeId": node}), None, dl);
+            let _ = client.call("DOM.focus", node.params(), None, dl);
             // Use Runtime to set value only inside a walkthrough (foreign code is permitted here).
-            let obj = client.call("DOM.resolveNode", json!({"nodeId": node}), None, dl)?;
+            let obj = client.call("DOM.resolveNode", node.params(), None, dl)?;
             let object_id = obj
                 .pointer("/object/objectId")
                 .and_then(Value::as_str)
@@ -2581,11 +2601,11 @@ pub(crate) fn query_node(client: &mut CdpClient, selector: &str, dl: &Deadline) 
 
 pub(crate) fn element_center(client: &mut CdpClient, selector: &str, dl: &Deadline) -> Result<(f64, f64), ToolError> {
     let node = query_node(client, selector, dl)?;
-    node_center(client, node, dl)
+    node_center(client, NodeReference::Frontend(node), dl)
 }
 
-fn node_center(client: &mut CdpClient, node: u64, dl: &Deadline) -> Result<(f64, f64), ToolError> {
-    let box_model = client.call("DOM.getBoxModel", json!({"nodeId": node}), None, dl)?;
+fn node_center(client: &mut CdpClient, node: NodeReference, dl: &Deadline) -> Result<(f64, f64), ToolError> {
+    let box_model = client.call("DOM.getBoxModel", node.params(), None, dl)?;
     let content = box_model
         .pointer("/model/content")
         .and_then(Value::as_array)
