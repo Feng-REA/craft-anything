@@ -210,3 +210,11 @@ fn a_specialized_generic_function_prints_its_signature() {
         "function signature specialization <Arg[0] = Owned To Guaranteed> of _FoundationCollections.OrderedDictionary.merge<A where A1: Swift.Sequence, A1.Element == (A, B)>(_: __owned A1, uniquingKeysWith: (B, B) throws -> B) throws -> ()"
     );
 }
+
+/// A number too large to read isn't one that is missing: the repeat count would be taken for 1.
+#[test]
+fn a_repeat_count_too_large_to_read_is_refused() {
+    for mangled in ["$sS2147483648i", "$s1aA2147483648AV"] {
+        assert_ne!(demangle(mangled).status, Status::Demangled, "{mangled}");
+    }
+}

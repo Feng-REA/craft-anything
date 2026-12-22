@@ -567,7 +567,7 @@ impl<'a> D<'a> {
             let c = self.next()?;
             if c.is_ascii_digit() {
                 self.pos -= 1;
-                repeat = self.natural();
+                repeat = Some(self.natural().ok_or("substitution number too large")?);
                 if self.peek() == Some(b'_') {
                     self.pos += 1;
                     let idx = repeat.ok_or("bad substitution")?.checked_add(27).ok_or("overflow")?;
@@ -607,7 +607,7 @@ impl<'a> D<'a> {
     }
 
     fn standard(&mut self) -> R<()> {
-        let count = self.natural().unwrap_or(1);
+        let count = if self.peek().is_some_and(|c| c.is_ascii_digit()) { self.natural().ok_or("standard type repeat too large")? } else { 1 };
         if count > 64 {
             return Err("standard type repeat too large".into());
         }
