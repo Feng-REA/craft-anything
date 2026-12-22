@@ -161,7 +161,7 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                 generate_assets: false,
                 builder: Some(&selected.config.name),
             };
-            (snapshot.create(&parent, &a.request, fields)?, None)
+            (snapshot.create(&parent, &a.request, fields, rebuild::repository::destination(&selected.config, &selected.options)?)?, None)
         }
         Some(dir) => (Workspace::open(&std::path::absolute(dir).map_err(|e| ToolError::io(dir.display(), e))?)?, (!a.resume).then(|| a.request.clone())),
         None => {

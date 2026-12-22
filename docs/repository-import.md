@@ -6,6 +6,10 @@ Paste a public project root URL such as `https://github.com/sindresorhus/decamel
 
 Until confirmation, the source stays in memory. If the review changes before confirmation, the saved project stays visible but locked. A change after confirmation can stop launch but cannot undo publication of the approved files. Craft Anything refuses builds, questions and duplication for that import. Check the repository again and start a fresh import. New imports save the selected builder, including when you use the default. To change the recipient or restore an older import without a project identifier or approval, open the project in Deep mode. In **Repository AI**, select **Approve sharing with** followed by the new builder’s name. Wait for confirmation before choosing **Continue**. A start requested while approval is being saved will not run automatically. Neither an automation tool nor a backend override can approve another recipient.
 
+The approval also records a digest of routing settings, including the endpoint, model, SSH host, command and arguments. If these settings change or the import predates this check, review the AI settings and approve sharing again. This check cannot detect changes outside Craft Anything such as a replaced executable at the same path.
+
+If confirmation is interrupted, the locked project can still contain a partial source file. To discard it, right-click the incomplete project in the sidebar, choose **Delete…** and confirm. Start a fresh import. If the project or its approved destination changes while a run finishes, Craft Anything discards unsent notes and shows a warning.
+
 The same import is available to a person running the CLI. Check the repository, commit and builder in the desktop confirmation dialog. Approval shares the filtered reference with that builder. Keep the matching desktop executable beside the CLI. On Linux the dialog also requires `zenity`. This requires an interactive desktop and cannot be combined with `--unattended`. The dialog guards against accidental automation. It cannot protect against a process that controls your desktop or replaces system tools.
 
 ```sh

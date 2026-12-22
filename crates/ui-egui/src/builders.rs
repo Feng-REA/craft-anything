@@ -107,6 +107,12 @@ fn detail(b: &BackendConfig) -> String {
 }
 
 impl CraftApp {
+    pub(crate) fn repository_destination(&self, name: &str) -> Option<String> {
+        let config = self.backends.iter().find(|b| b.name == name).or_else(|| self.found_agents().find(|b| b.name == name))?;
+        let options = self.backend_options.get(name).cloned().unwrap_or_default();
+        craft_anything_ai::rebuild::repository::destination(config, &options).ok()
+    }
+
     /// Agent apps found on this computer that aren't set up yet (they need no key). A host from
     /// `~/.ssh/config` is added in Settings → AI first, where it's checked; it isn't set up from
     /// this picker.

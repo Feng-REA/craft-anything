@@ -207,7 +207,12 @@ impl CraftApp {
                 builder: if draft.repository.is_some() { Some(backend.as_str()) } else { draft.ai.as_deref() },
             };
             let created = if let Some(repo) = &draft.repository {
-                repo.snapshot.as_ref().ok_or_else(|| tr("Check the repository first."))?.create_pending(&projects_dir, &request, fields)
+                repo.snapshot.as_ref().ok_or_else(|| tr("Check the repository first."))?.create_pending(
+                    &projects_dir,
+                    &request,
+                    fields,
+                    repo.destination.clone().ok_or_else(|| tr("Approve the repository AI first."))?,
+                )
             } else {
                 let fill = |m: &mut craft_anything_engine::workspace::Manifest| fields.fill(m);
                 match &draft.folder {
@@ -828,13 +833,18 @@ impl CraftApp {
             self.drafts.retain(|_, d| d.root != root);
             // Notes the builder didn't get to (it finished, or "Send now" stopped it) go next.
             let left = self.runs.get(&root).map(RebuildRun::take_notes).unwrap_or_default();
+            let current = Workspace::open(&root).ok();
+            if !left.is_empty() && !self.runs.get(&root).zip(current.as_ref()).is_some_and(|(run, ws)| run.accepts_carried_notes(ws)) {
+                self.toast(tr("The project or its AI changed. Unsent notes were discarded to prevent sharing them with another project."), true);
+                continue;
+            }
             let join = |part: fn(&Note) -> &str| left.iter().map(part).collect::<Vec<_>>().join("\n\n");
             let (message, shown) = (join(|n| &n.text), join(|n| &n.shown));
             let pictures: Vec<PathBuf> = left.iter().flat_map(|n| n.pictures.clone()).collect();
             let carried_notes = left.iter().map(rebuild::notes::Carried::from).collect();
             if open.as_ref() == Some(&root) {
-                if let Some(ws) = self.workspace.as_mut() {
-                    let _ = ws.reload();
+                if let Some(ws) = current {
+                    self.workspace = Some(ws);
                 }
                 if !left.is_empty() {
                     if matches!(self.state.feed.last(), Some(FeedItem::Paused)) {
@@ -848,7 +858,7 @@ impl CraftApp {
                 }
             } else if !left.is_empty() {
                 // Another project's notes start its next run in the background.
-                let Ok(ws) = Workspace::open(&root) else { continue };
+                let Some(ws) = current else { continue };
                 let Some(backend) = project_backend(self, &ws) else { continue };
                 let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), Some(message), Some(shown), pictures) };
                 if let Err(e) = self.launch(ws, opts) {
@@ -1766,12 +1776,19 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
             widgets::pill(ui, label, fg, bg);
         });
     });
+    if m.start_files == [craft_anything_engine::workspace::PENDING_REPOSITORY] {
+        ui.label(tr("Import incomplete. Use Delete the project to discard any saved source, then check the repository again."));
+    }
     if m.start_files == [rebuild::repository::FILE] {
         ui.add_space(theme::space::MD);
         widgets::caption(ui, "Repository AI");
         let choices = app.builder_choices();
         let approved = m.repository_recipient.as_deref().unwrap_or_default();
-        if ws.require_recipient(None).is_err() || !choices.iter().any(|c| c.name == approved) {
+        if ws.require_recipient(None).is_err()
+            || m.repository_destination.is_none()
+            || m.repository_destination != app.repository_destination(approved)
+            || !choices.iter().any(|c| c.name == approved)
+        {
             ui.label(tr("Choose an available AI to share this repository with before continuing."));
         }
         if !app.settings.deep_mode {
@@ -1789,6 +1806,7 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
                         let label = trf("Approve sharing with {name}", &[("name", &choice.name)]);
                         if widgets::menu_item(ui, choice.name == approved, label).clicked() {
                             let name = choice.name;
+                            let Some(destination) = app.repository_destination(&name) else { continue };
                             let found = app.found_agents().find(|b| b.name == name).cloned();
                             let saved = app.backends.iter().any(|b| b.name == name);
                             let hub = app.hub.clone();
@@ -1804,7 +1822,7 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
                                 } else {
                                     None
                                 };
-                                let result = project.approve_repository_builder(name).map(Box::new).map_err(|e| e.for_people());
+                                let result = project.approve_repository_builder(name, destination).map(Box::new).map_err(|e| e.for_people());
                                 Ok(Done::RepositoryBuilder(result, snapshot))
                             });
                             app.repository_approvals.insert(ws.root.clone(), job);
@@ -3255,15 +3273,13 @@ impl CraftApp {
             return self.toast(tr("Your message wasn't sent: another project was opened while its pictures were copied."), true);
         };
         if self.waiting_for_repository_ai() {
-            self.state.project_input = text;
-            self.state.project_attachments = attachments;
+            self.restore_project_draft(text, attachments);
             return;
         }
         let files = match files {
             Ok(f) => f,
             Err(e) => {
-                self.state.project_input = text;
-                self.state.project_attachments = attachments;
+                self.restore_project_draft(text, attachments);
                 return self.toast(format!("{} {}", tr("Couldn't attach the pictures:"), e), true);
             }
         };
@@ -3287,6 +3303,10 @@ impl CraftApp {
     pub fn unsend(&mut self, id: u64) {
         let Some(note) = self.open_run().and_then(|r| r.unsend(id)) else { return };
         let (text, attachments) = self.drafts.remove(&id).map_or((note.shown, Vec::new()), |d| (d.text, d.attachments));
+        self.restore_project_draft(text, attachments);
+    }
+
+    fn restore_project_draft(&mut self, text: String, attachments: Vec<PathBuf>) {
         let input = &mut self.state.project_input;
         *input = if input.trim().is_empty() { text } else { format!("{text}\n{input}") };
         // These were saved with the note, so put them back as they were. Size is checked again
@@ -4982,6 +5002,10 @@ mod tests {
         app.send_message();
         app.resume_with_notes(Some("Note".into()), None, vec![], vec![]);
         assert_eq!(app.state.project_input, "Keep this");
+        app.state.project_attachments.push("new.png".into());
+        app.deliver(ws.root.clone(), "Earlier".into(), vec!["old.png".into()], Ok(vec![]));
+        assert_eq!(app.state.project_input, "Earlier\nKeep this");
+        assert_eq!(app.state.project_attachments, [PathBuf::from("new.png"), PathBuf::from("old.png")]);
         assert!(!app.start_refused.contains(&ws.root));
         assert!(!app.runs.is_busy(&ws.root));
         assert!(app.launch(ws, RunOptions::default()).is_err());
@@ -4999,8 +5023,8 @@ mod tests {
             generate_assets: false,
             builder: Some("test-backend"),
         };
-        let ws = snapshot.create_pending(d.path(), "Build this", fields()).unwrap();
-        let approved_ws = snapshot.create_pending(d.path(), "Build this", fields()).unwrap();
+        let ws = snapshot.create_pending(d.path(), "Build this", fields(), "digest".into()).unwrap();
+        let approved_ws = snapshot.create_pending(d.path(), "Build this", fields(), "digest".into()).unwrap();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.settings.deep_mode = true;
         let approved = crate::state::RepositoryDraft {
@@ -5008,6 +5032,7 @@ mod tests {
             stack: "Python".into(),
             snapshot: Some(snapshot),
             accepted: true,
+            destination: Some("digest".into()),
             job: None,
         };
         assert!(approved.ready(app.settings.deep_mode));

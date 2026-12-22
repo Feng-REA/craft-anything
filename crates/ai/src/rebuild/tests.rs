@@ -672,6 +672,7 @@ fn a_note_written_for_the_hook_carries_its_answers() {
     let feed = Arc::new(Mutex::new(feed::FeedLog::open(&ws)));
     let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
     let run = RebuildRun {
+        repository_origin: (ws.manifest.repository_instance.clone(), ws.manifest.repository_destination.clone()),
         rx,
         stop: CancelToken::default(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -706,6 +707,7 @@ fn bare_run(ws: &Workspace) -> RebuildRun {
     let feed = Arc::new(Mutex::new(feed::FeedLog::open(ws)));
     let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
     RebuildRun {
+        repository_origin: (ws.manifest.repository_instance.clone(), ws.manifest.repository_destination.clone()),
         rx,
         stop: CancelToken::default(),
         inbox: Inbox::new(ws.inbox_dir()),
@@ -718,6 +720,22 @@ fn bare_run(ws: &Workspace) -> RebuildRun {
         started: Instant::now(),
         activity,
     }
+}
+
+#[test]
+fn repository_carried_notes_require_the_original_import_and_destination() {
+    let d = tempfile::tempdir().unwrap();
+    let create = || Workspace::create_repository(d.path(), "Repo", "Test", |m| m.repository_destination = Some("original".into()), b"{}").unwrap();
+    let ws = create();
+    let run = bare_run(&ws);
+    assert!(run.accepts_carried_notes(&ws));
+    let mut changed = ws.clone();
+    changed.manifest.repository_destination = Some("other".into());
+    assert!(!run.accepts_carried_notes(&changed));
+    std::fs::rename(&ws.root, d.path().join("moved")).unwrap();
+    let other = create();
+    assert_eq!(ws.root, other.root);
+    assert!(!run.accepts_carried_notes(&other));
 }
 
 /// The worker of `run`, reading the notes the run is given.

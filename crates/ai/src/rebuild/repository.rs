@@ -164,18 +164,70 @@ fn collect(repo: String, commit: &str, license: String, bytes: &[u8]) -> Result<
     Ok(Snapshot { repo, commit: commit.to_owned(), license, count, skipped, data })
 }
 
+/// Bind consent to routing settings, excluding keys and unrelated tuning preferences.
+pub fn destination(config: &crate::BackendConfig, options: &crate::BackendOptions) -> Result<String, ToolError> {
+    use sha2::{Digest, Sha256};
+    let route = (
+        &config.name,
+        &config.kind,
+        &config.model,
+        &config.base_url,
+        &config.ssh_host,
+        &options.command,
+        &options.args,
+        &options.cli_model,
+        &options.config_dir,
+        options.acp,
+    );
+    let bytes = serde_json::to_vec(&route).map_err(|e| ToolError::internal(e.to_string()))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+pub(super) fn check_destination(ws: &Workspace, entry: &crate::BackendEntry) -> Result<(), ToolError> {
+    if ws.manifest.start_files == [FILE] && ws.manifest.repository_destination.as_deref() != Some(destination(&entry.config, &entry.options)?.as_str()) {
+        return Err(ToolError::invalid(
+            "The repository AI configuration changed or lacks approval. Review its settings and approve sharing again in Repository AI.",
+        ));
+    }
+    Ok(())
+}
+
 impl Snapshot {
     /// Desktop creation spans two frames. Persist a locked project until the UI confirms the review.
-    pub fn create_pending(&self, parent: &Path, request: &str, fields: super::project::NewProjectFields<'_>) -> Result<Workspace, ToolError> {
-        Workspace::pending_repository(parent, &self.repo, request, |m| fields.fill(m), &self.data)
+    pub fn create_pending(
+        &self,
+        parent: &Path,
+        request: &str,
+        fields: super::project::NewProjectFields<'_>,
+        destination: String,
+    ) -> Result<Workspace, ToolError> {
+        Workspace::pending_repository(
+            parent,
+            &self.repo,
+            request,
+            |m| {
+                fields.fill(m);
+                m.repository_destination = Some(destination);
+            },
+            &self.data,
+        )
     }
 
     pub fn confirm(&self, workspace: &Workspace) -> Result<Workspace, ToolError> {
         workspace.confirm_repository(&self.data)
     }
 
-    pub fn create(&self, parent: &Path, request: &str, fields: super::project::NewProjectFields<'_>) -> Result<Workspace, ToolError> {
-        Workspace::create_repository(parent, &self.repo, request, |m| fields.fill(m), &self.data)
+    pub fn create(&self, parent: &Path, request: &str, fields: super::project::NewProjectFields<'_>, destination: String) -> Result<Workspace, ToolError> {
+        Workspace::create_repository(
+            parent,
+            &self.repo,
+            request,
+            |m| {
+                fields.fill(m);
+                m.repository_destination = Some(destination);
+            },
+            &self.data,
+        )
     }
 }
 
@@ -188,6 +240,33 @@ pub fn snapshot_for_test(bytes: &[u8]) -> Result<Snapshot, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repository_rejects_same_named_replacements() {
+        let d = tempfile::tempdir().unwrap();
+        let config = crate::BackendConfig {
+            name: "AI".into(),
+            kind: crate::BackendKind::AgentCli,
+            model: "agent".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
+        let entry = crate::BackendEntry { config, options: Default::default() };
+        let ws = Workspace::create_repository(d.path(), "Repo", "Test", |m| m.builder = Some("AI".into()), b"{}").unwrap();
+        assert!(check_destination(&ws, &entry).is_err());
+        let approved = ws.approve_repository_builder("AI".into(), destination(&entry.config, &entry.options).unwrap()).unwrap();
+        assert!(check_destination(&approved, &entry).is_ok());
+        let mut changed = entry.clone();
+        changed.options.command = Some("other".into());
+        assert!(check_destination(&approved, &changed).is_err());
+        let mut changed = entry.clone();
+        changed.config.base_url = Some("https://example.com".into());
+        assert!(check_destination(&approved, &changed).is_err());
+        let mut changed = entry;
+        changed.config.ssh_host = Some("remote".into());
+        assert!(check_destination(&approved, &changed).is_err());
+    }
+
     #[test]
     fn repository_migration_preserves_ordinary_starter_files() {
         let doc = br#"{"version":11,"name":"x","request":"x","target":{"kind":"none"},"created_ms":1,"updated_ms":1,"start_files":["src","README.md"]}"#;
@@ -235,7 +314,7 @@ mod tests {
         assert_eq!((snapshot.count, snapshot.skipped), (2, 3));
         let tmp = tempfile::tempdir().unwrap();
         let fields = super::super::project::NewProjectFields { stack: Some("Python"), budget: 0., build_budget: None, generate_assets: false, builder: None };
-        let ws = snapshot.create(tmp.path(), "Port it", fields).unwrap();
+        let ws = snapshot.create(tmp.path(), "Port it", fields, "digest".into()).unwrap();
         assert!(!ws.root.join("AGENTS.md").exists());
         assert!(!tmp.path().join("escape.py").exists());
         assert_eq!(ws.manifest.stack, "Python");

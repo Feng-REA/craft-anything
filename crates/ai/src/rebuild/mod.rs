@@ -290,6 +290,7 @@ fn starts_with_study(opts: &RunOptions, kept: KeptHistory, usable_capture: bool)
 
 /// A running (or finished) rebuild.
 pub struct RebuildRun {
+    repository_origin: (Option<String>, Option<String>),
     rx: Receiver<RunEvent>,
     stop: CancelToken,
     inbox: Inbox,
@@ -366,6 +367,7 @@ impl RebuildRun {
         ws.require_recipient(opts.backend.as_deref())?;
         let cfg = hub.config();
         let entry = builder_backend(&cfg, opts.backend.as_deref().or_else(|| project_builder(&cfg, &ws)))?;
+        repository::check_destination(&ws, &entry)?;
         // The person's choice of mode is a session setting. A run that waited its turn uses the mode
         // now, not the one when it was queued; a tool holds the session while it starts a run, so it
         // passes the mode instead, and the saved settings are the last fallback.
@@ -434,6 +436,7 @@ impl RebuildRun {
             left_notes_are_a_request(&mut ws);
         }
         let root = ws.root.clone();
+        let repository_origin = (ws.manifest.repository_instance.clone(), ws.manifest.repository_destination.clone());
         // The project's conversation: the run keeps it in the folder as it goes.
         let feed = Arc::new(Mutex::new(feed::FeedLog::open(&ws)));
         if let Some(shown) = opts.shown.clone() {
@@ -485,7 +488,7 @@ impl RebuildRun {
             })
             .map_err(|e| ToolError::internal(e.to_string()))?;
         let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
-        let run = RebuildRun { rx, stop, inbox, running, preview, notes, clean_room, feed, root, started: Instant::now(), activity };
+        let run = RebuildRun { repository_origin, rx, stop, inbox, running, preview, notes, clean_room, feed, root, started: Instant::now(), activity };
         run.restore_left(left);
         Ok(run)
     }
@@ -559,6 +562,14 @@ impl RebuildRun {
     /// How many notes are still waiting for the agent.
     pub fn queued(&self) -> usize {
         self.notes.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// A folder can be reused between finishing a run and forwarding its unread notes.
+    pub fn accepts_carried_notes(&self, ws: &Workspace) -> bool {
+        self.root == ws.root
+            && self.repository_origin.0 == ws.manifest.repository_instance
+            && self.repository_origin.1 == ws.manifest.repository_destination
+            && (ws.manifest.start_files != [repository::FILE] || self.repository_origin.0.is_some())
     }
 
     /// Notes the agent never got to (the run ended first), to send as the next message. Their

@@ -33,11 +33,13 @@ pub struct RepositoryDraft {
     pub job: Option<u64>,
     pub snapshot: Option<std::sync::Arc<craft_anything_ai::rebuild::repository::Snapshot>>,
     pub accepted: bool,
+    pub destination: Option<String>,
 }
 
 impl RepositoryDraft {
     pub fn ready(&self, deep: bool) -> bool {
         deep && self.accepted
+            && self.destination.is_some()
             && self.job.is_none()
             && self.snapshot.as_ref().is_some_and(|s| craft_anything_ai::rebuild::repository::name(&self.url).as_ref() == Some(&s.repo))
     }

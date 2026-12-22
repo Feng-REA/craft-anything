@@ -177,6 +177,13 @@
         }
       ]
     },
+    "repository_destination": {
+      "description": "Digest of the approved AI destination, without raw endpoint or command arguments.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "repository_instance": {
       "description": "Stable identity for this repository import across deferred launches.",
       "type": [

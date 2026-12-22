@@ -119,6 +119,7 @@ pub fn ask(
     let builder_replacement = super::builder_replacement(&cfg, ws, backend);
     let builder_notice = builder_replacement.as_ref().map(|r| super::replaced_builder_notice(&r.saved, &r.used));
     let entry = builder_backend(&cfg, backend.or_else(|| project_builder(&cfg, ws)))?;
+    super::repository::check_destination(ws, &entry)?;
     let deep = settings.deep_mode;
     super::refuse_deep_session_reuse_in_clean_room(ws, &entry.config.model, &entry.options.args, deep)?;
     let cli = |resume: Option<String>| -> Box<dyn Conversation> {
