@@ -94,10 +94,10 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: FRESH_CONVERSATION_TOOL,
             title: "Start a new builder conversation",
-            summary: "Have a project's next builder turn start a new conversation instead of continuing the saved one. A long conversation is sent again on every turn, so it costs more each time; the new one gets the brief and what the project kept of the earlier conversation, and carries on from what's in the project. Nothing is deleted. Refused while the project is building or waiting to build in this session; takes effect from the next build, also from the CLI and over MCP, and the project's feed says so.",
+            summary: "Have a project's next builder turn start a new conversation instead of continuing the saved one. A long conversation is sent again on every turn, so it costs more each time; the new one gets the brief and what the project kept of the earlier conversation, and carries on from what's in the project. Asking deletes nothing, and the project's files stay; once the new conversation is under way it replaces the saved one (an API builder's transcript.json is overwritten). Refused while the project is building or waiting to build in this session; takes effect from the next build, also from the CLI and over MCP, and the project's feed says so.",
             beginner: "Lets the builder start its next turn with a fresh conversation, which costs less.",
             toolset: Toolset::Projects,
-            effects: Effects::WRITES_FILESYSTEM,
+            effects: Effects::WRITES_FILESYSTEM.union(Effects::MUTATES_PROJECT),
             requires: Requires::Nothing,
             input_schema: schema_of::<ProjectParams>,
             run: rebuild_conversation_restart,

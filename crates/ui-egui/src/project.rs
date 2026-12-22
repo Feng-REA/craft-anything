@@ -2147,6 +2147,11 @@ fn size_mark(item: &FeedItem) -> Option<SizeMark> {
     Some((std::mem::discriminant(item), a, b))
 }
 
+/// The line left by asking for a new builder conversation: nothing has run since what's above it.
+fn is_fresh_conversation_note(item: &FeedItem) -> bool {
+    matches!(item, FeedItem::Step { text, .. } if text == craft_anything_engine::workspace::FRESH_CONVERSATION_NOTE)
+}
+
 /// Whether items out of view are needed this frame: a screen reader reads them, the keyboard may
 /// move into them or be in them, and a selection that loses an end is dropped.
 fn needs_whole_feed(ui: &Ui) -> bool {
@@ -2266,7 +2271,8 @@ fn draw_items(
                         {
                             app.open_log(l);
                         }
-                        let last = i + 1 == items.len();
+                        // Asking for a new conversation (#2436) adds a line, and the build still failed.
+                        let last = items[i + 1..].iter().all(is_fresh_conversation_note);
                         // A pause or a stop part-way gets the Continue card below instead.
                         if last && !app.running() && !can_continue(app, ws) {
                             ui.add_space(theme::space::SM);

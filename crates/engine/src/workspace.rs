@@ -1679,8 +1679,8 @@ impl Workspace {
 
     /// Have the builder's next turn start a new conversation instead of continuing the saved one
     /// (#2436): the next build sends the brief, then what the project kept of the earlier
-    /// conversation, so it carries on from app/. Nothing is deleted: the saved session stays until
-    /// that turn replaces it. Saved as the person's (see [`Workspace::set_person`]), and said in
+    /// conversation, so it carries on from app/. Asking deletes nothing: the saved session, or an API
+    /// builder's transcript, stays until the new conversation is under way and replaces it. Saved as the person's (see [`Workspace::set_person`]), and said in
     /// the project's feed, once however often it's asked. Whoever calls this makes sure no build of
     /// the project is running: a running turn keeps the conversation it has, and only a build
     /// started later reads this.

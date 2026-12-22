@@ -3280,6 +3280,61 @@ mod picking_up_a_build {
         assert!(std::fs::read_to_string(&b.prompts).unwrap().contains("THE LAST REPLY"));
     }
 
+    /// #2436 review: a project whose capture is gone, or from the other mode, is studied again, and
+    /// the new conversation is still told what the earlier one left, as far as this mode may see
+    /// it. A brand-new project has no earlier conversation to be told about.
+    #[test]
+    fn a_new_conversation_that_studies_again_still_gets_what_was_kept() {
+        // (the capture's mode, none: no capture; the kept conversation's mode; the run's mode)
+        for (capture, kept, deep) in [(None, true, true), (Some(false), true, true), (Some(true), false, false), (Some(true), true, false)] {
+            let case = format!("capture={capture:?}, kept={kept}, deep={deep}");
+            let b = bench();
+            let mut ws = worked_on(&b);
+            let target = b.projects.join("target.bin");
+            std::fs::write(&target, b"\x7fELF not really").unwrap();
+            ws.manifest.target = TargetRef::Local { path: target };
+            ws.manifest.agent_session_by = Some("stand-in".into());
+            ws.manifest.agent_session_deep = Some(kept);
+            ws.manifest.capture_deep = capture;
+            ws.manifest.last_reply = "THE LAST REPLY".into();
+            ws.manifest.last_reply_deep = Some(kept);
+            ws.save().unwrap();
+            if capture.is_none() {
+                std::fs::remove_dir_all(ws.capture_dir()).unwrap();
+            }
+            b.hub.engine.session().settings.deep_mode = deep;
+            for handoff in [true, false] {
+                if handoff {
+                    std::fs::write(ws.agent_session_path(), "the earlier talk").unwrap();
+                }
+                // The second time round, the kept session is gone and only the last reply is left.
+                let mut again = Workspace::open(&ws.root).unwrap();
+                again.manifest = ws.manifest.clone();
+                again.save().unwrap();
+                again.start_fresh_conversation().unwrap();
+                let _ = std::fs::remove_file(&b.prompts);
+                let mut adapters = crate::cli_agents::AgentAdapters::built_in();
+                adapters.register(Arc::new(HandingOverStandIn { seen: Arc::default() }));
+                let (ok, feed) = try_with(&b, &again, RunOptions { adapters, message: Some("Add a score".into()), ..Default::default() });
+                assert!(ok && studied(&feed), "{case}: {feed:?}");
+                let told = std::fs::read_to_string(&b.prompts).unwrap();
+                assert!(told.contains("the person asked for this new one"), "{case}: {told}");
+                let may_see = deep || !kept;
+                assert_eq!(told.contains("KEPT HANDOFF: the earlier talk"), handoff && may_see, "{case}: {told}");
+                assert_eq!(told.contains("THE LAST REPLY"), !handoff && may_see, "{case}: {told}");
+                let _ = std::fs::remove_file(ws.agent_session_path());
+            }
+        }
+
+        let b = bench();
+        let mut ws = Workspace::create(&b.projects, "new", "A thing", TargetRef::None).unwrap();
+        ws.start_fresh_conversation().unwrap();
+        let (ok, feed) = try_it(&b, &ws);
+        assert!(ok, "{feed:?}");
+        let told = std::fs::read_to_string(&b.prompts).unwrap();
+        assert!(told.contains("Their request") && !told.contains("an earlier conversation built it"), "{told}");
+    }
+
     /// #2436 review: when a new conversation was asked for and the builder had finished before the
     /// check, the run only checks. A check that passes leaves the request for the next turn; one
     /// that asks for more starts the new conversation with the brief, not with the fix alone.
@@ -3342,7 +3397,7 @@ mod picking_up_a_build {
     /// Run the API builder of [`asked_of_an_api_builder`]; `pause` stops it once a tool finished.
     /// Whether the run went well, and whether it was paused.
     fn run_api_builder(b: &Bench, ws: &Workspace, pause: bool) -> (bool, bool) {
-        let mut opts = RunOptions { backend: Some("Local".into()), ..RunOptions::default() };
+        let mut opts = RunOptions { backend: Some("Local".into()), message: Some("Add a score".into()), ..RunOptions::default() };
         opts.kinds.register(Arc::new(FlakyKind));
         let run = RebuildRun::start(&b.hub, Workspace::open(&ws.root).unwrap(), opts).unwrap();
         loop {
@@ -3369,6 +3424,8 @@ mod picking_up_a_build {
     fn an_api_builders_conversation_is_kept_until_the_new_one_starts() {
         let refusal = (401, "application/json", json!({"error": {"message": "bad key"}}).to_string());
         let (b, ws, seen) = asked_of_an_api_builder(vec![refusal, api_says(json!({"content": "Built."}), "stop")]);
+        // Without a capture the run studies again, and that doesn't take the conversation away either.
+        std::fs::remove_dir_all(ws.capture_dir()).unwrap();
         assert_eq!(run_api_builder(&b, &ws, false), (false, false));
         assert!(transcript_of(&ws).contains("THE OLD TALK"), "nothing started, so nothing is lost: {}", transcript_of(&ws));
         assert!(Workspace::open(&ws.root).unwrap().manifest.fresh_conversation, "the request waits for the next turn");

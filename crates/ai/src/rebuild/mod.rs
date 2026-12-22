@@ -394,9 +394,10 @@ impl RebuildRun {
             _ => {
                 // A run carrying on keeps its transcript, so `ApiConversation::resumed` can tell
                 // the run which conversation it continues. Only a genuinely fresh build (no
-                // continuation and no study kept in this mode) starts a new one.
+                // continuation and no study kept in this mode) starts a new one. When the person
+                // asked for a new conversation (#2436), the kept one goes only once that is under way.
                 let continuing = opts.continuing || (opts.message.is_none() && kept_without_api.in_mode);
-                if !continuing && !ws.capture_dir().exists() {
+                if !continuing && !ws.manifest.fresh_conversation && !ws.capture_dir().exists() {
                     crate::fsio::present(std::fs::remove_file(ws.transcript_path()), "Removing the transcript file");
                 }
                 let conversation = LoopConfig {
@@ -1204,6 +1205,10 @@ impl Worker {
         let kept = KeptHistory { in_mode: kept_without_api.in_mode || api_resumed, elsewhere: kept_without_api.elsewhere };
         let carrying_on = is_carrying_on(opts, kept.in_mode);
         let first = starts_with_study(opts, kept, capture_in_mode(ws, run_deep));
+        // Something of an earlier conversation is there, in either mode. Apart from whether this run
+        // studies (#2436): a project whose capture is gone or from the other mode studies again, and
+        // its builder still worked on it before.
+        let worked_before = kept.in_mode || kept.elsewhere || !ws.manifest.last_reply.is_empty() || ws.agent_session_path().is_file();
         // The extractor's own gate (when only it is billed to a key) is kept for the run: what its
         // requests may have cost without saying stays held until the run ends.
         let mut _extractor_gate = None;
@@ -1248,8 +1253,8 @@ impl Worker {
         if resumed && let Some(a) = &keeper {
             self.restore_session(ws, a.as_ref());
         }
-        // A new conversation the person asked for; a brand-new build gets the brief anyway.
-        let start_fresh = fresh_asked && !first;
+        // A new conversation the person asked for; with none before it, the builder gets the brief anyway.
+        let start_fresh = fresh_asked && worked_before;
         self.step(ws, Step::Build, Status::Building, "Getting the builder ready…")?;
         // A coding agent that never saved a session starts over, so it needs the brief.
         let has_history = resumable && (api_loop || resumed);

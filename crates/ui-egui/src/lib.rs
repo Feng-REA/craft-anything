@@ -1390,6 +1390,16 @@ impl CraftApp {
         saved
     }
 
+    /// The tool saved the request for a new builder conversation and its line in the feed: show both
+    /// when it was for the open project.
+    fn fresh_conversation_asked(&mut self, saved: &Value) {
+        if let Some(ws) = self.workspace.as_mut().filter(|w| saved["project"].as_str().is_some_and(|p| w.root == std::path::Path::new(p))) {
+            let _ = ws.reload();
+            let ws = ws.clone();
+            self.read_conversation(&ws);
+        }
+    }
+
     fn acted(&mut self, job: u64, tool: &str, params: &Value, result: Result<Value, ToolError>) {
         match (tool, result) {
             ("project_preview", Ok(v)) => {
@@ -1421,12 +1431,7 @@ impl CraftApp {
                 self.toast(tr("Called done. A new message carries on from here."), false);
             }
             (craft_anything_ai::rebuild::tools::FRESH_CONVERSATION_TOOL, Ok(v)) => {
-                // The tool saved the request and its line in the feed: show both.
-                if let Some(ws) = self.workspace.as_mut().filter(|w| v["project"].as_str().is_some_and(|p| w.root == std::path::Path::new(p))) {
-                    let _ = ws.reload();
-                    let ws = ws.clone();
-                    self.read_conversation(&ws);
-                }
+                self.fresh_conversation_asked(&v);
                 self.toast(tr("The builder's next turn starts a new conversation."), false);
             }
             ("project_approvals_set", r) => self.approval_set(r),
@@ -2512,6 +2517,12 @@ impl CraftApp {
         match &result {
             Ok(_) => self.log(false, format!("{tool} finished")),
             Err(e) => self.log(true, format!("{tool}: {}", e.message)),
+        }
+        // Run from the palette, it shows on the open project's page as its button does.
+        if tool == craft_anything_ai::rebuild::tools::FRESH_CONVERSATION_TOOL
+            && let Ok(ToolOutput::Value(v)) = &result
+        {
+            self.fresh_conversation_asked(v);
         }
         match route {
             Route::Rail(k) => {
