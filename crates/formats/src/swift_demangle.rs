@@ -65,6 +65,56 @@ enum FnMarker {
     Thrown(Box<N>),
 }
 
+/// The letters and words that say how a lowered function type (`I`) is called: at most one of each
+/// row, in this order. Only the fourth row, the callee's convention, is never left out.
+const LOWERED_CALL: [&[(u8, &str)]; 8] = [
+    &[(b'e', "@escaping ")],
+    &[(b'A', "@isolated(any) "), (b'N', "@caller_isolated ")],
+    &[(b'd', "@differentiable "), (b'f', "@differentiable(_forward) "), (b'l', "@differentiable(_linear) "), (b'r', "@differentiable(reverse) ")],
+    &[(b'g', "@callee_guaranteed "), (b't', "@convention(thin) "), (b'x', "@callee_owned "), (b'y', "@callee_unowned ")],
+    &[
+        (b'B', "@convention(block) "),
+        (b'C', "@convention(c) "),
+        (b'K', "@convention(closure) "),
+        (b'M', "@convention(method) "),
+        (b'O', "@convention(objc_method) "),
+        (b'W', "@convention(witness_method) "),
+    ],
+    &[(b'A', "@yield_once "), (b'G', "@yield_many "), (b'I', "@yield_once_2 ")],
+    &[(b'h', "@Sendable ")],
+    &[(b'H', "@async ")],
+];
+
+/// How a lowered function takes a parameter or yields a value.
+const LOWERED_PARAM: [(u8, &str); 13] = [
+    (b'X', "@in_cxx"),
+    (b'b', "@inout_aliasable"),
+    (b'c', "@in_constant"),
+    (b'e', "@deallocating"),
+    (b'g', "@guaranteed"),
+    (b'i', "@in"),
+    (b'l', "@inout"),
+    (b'm', "@pack_inout"),
+    (b'n', "@in_guaranteed"),
+    (b'p', "@pack_guaranteed"),
+    (b'v', "@pack_owned"),
+    (b'x', "@owned"),
+    (b'y', "@unowned"),
+];
+
+/// How a lowered function returns a result or throws its error.
+const LOWERED_RESULT: [(u8, &str); 9] = [
+    (b'a', "@autoreleased"),
+    (b'd', "@unowned"),
+    (b'g', "@guaranteed"),
+    (b'k', "@pack_out"),
+    (b'l', "@guaranteed_address"),
+    (b'm', "@inout"),
+    (b'o', "@owned"),
+    (b'r', "@out"),
+    (b'u', "@unowned_inner_pointer"),
+];
+
 #[derive(Debug, Clone, PartialEq)]
 enum N {
     Ident(String),
@@ -731,6 +781,115 @@ impl<'a> D<'a> {
         let params = self.pop_params()?;
         let result = self.pop_params()?;
         Ok(N::Func { params: Box::new(params), result: Box::new(result), attrs })
+    }
+
+    /// The word `table` has for the next letter, which is read only when there is one.
+    fn word(&mut self, table: &[(u8, &'static str)]) -> Option<&'static str> {
+        let letter = self.peek()?;
+        let (_, word) = table.iter().find(|(l, _)| *l == letter)?;
+        self.pos += 1;
+        Some(word)
+    }
+
+    /// `I` … `_`: a function type as the compiler lowers it, which the thunks between two forms of a
+    /// function are named after. After how it is called, one letter for each parameter, result,
+    /// yielded value (`Y`) and the error (`z`) says how it is passed. Their types are on the stack
+    /// in the same order, then a signature if it is generic and, with `s`, the types it is used with.
+    fn lowered_function(&mut self) -> R<()> {
+        let substituted = self.next_if(b's');
+        let mut text = String::new();
+        for (row, words) in LOWERED_CALL.iter().enumerate() {
+            match self.word(words) {
+                Some(word) => text.push_str(word),
+                None if row == 3 => return Err("lowered function type without a callee convention".into()),
+                None => {}
+            }
+        }
+        let sending = if self.next_if(b'T') { "sending " } else { "" };
+        let mut params = Vec::new();
+        while let Some(passed) = self.word(&LOWERED_PARAM) {
+            let derivative = if self.next_if(b'w') { " @noDerivative" } else { "" };
+            let marks: Vec<&str> = [(b'T', " sending"), (b'I', " isolated"), (b'L', " sil_implicit_leading_param")]
+                .into_iter()
+                .filter_map(|(letter, word)| self.next_if(letter).then_some(word))
+                .collect();
+            // `swift-demangle` prints only how the parameter is passed when it has two of these marks.
+            params.push(if let [_, _, ..] = marks.as_slice() { passed.to_string() } else { format!("{passed}{derivative}{}", marks.concat()) });
+        }
+        let mut results = Vec::new();
+        while let Some(passed) = self.word(&LOWERED_RESULT) {
+            results.push(format!("{passed}{}", if self.next_if(b'w') { " @noDerivative" } else { "" }));
+        }
+        while self.next_if(b'Y') {
+            results.push(format!("@yields {}", self.word(&LOWERED_PARAM).ok_or("expected a yield convention")?));
+        }
+        if self.next_if(b'z') {
+            results.push(format!("@error {}", self.word(&LOWERED_RESULT).ok_or("expected an error convention")?));
+        }
+        if !self.next_if(b'_') {
+            return Err("lowered function type not terminated".into());
+        }
+        let mut used_with = Vec::new();
+        if substituted {
+            while self.pop_if(|n| matches!(n, N::EmptyList)).is_none() {
+                used_with.push(self.lowered_type()?);
+            }
+            used_with.reverse();
+        }
+        let sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
+        if substituted && sig.is_none() {
+            return Err("substituted function type without a signature".into());
+        }
+        for passed in params.iter_mut().chain(&mut results).rev() {
+            let ty = self.lowered_type()?;
+            passed.push(' ');
+            passed.push_str(&ty);
+        }
+        if let Some(sig) = sig {
+            text.push_str(&format!("{}{} ", if substituted { "@substituted " } else { "" }, render(&sig, 0)));
+        }
+        text.push_str(&format!("({}) -> {sending}({})", params.join(", "), results.join(", ")));
+        if substituted {
+            // `swift-demangle` writes these types one after the other, without commas.
+            text.push_str(&format!(" for <{}>", used_with.concat()));
+        }
+        // An optional of it is in parentheses, as for `@convention(c) () -> ()`.
+        self.push(N::Attributed { text: "", inner: Box::new(N::Builtin(text)), wrapped: true })
+    }
+
+    /// A type of a lowered function type, as printed. Its text is copied into the function type's, so
+    /// it counts towards what the symbol may expand to.
+    fn lowered_type(&mut self) -> R<String> {
+        let text = render(&self.witness_type()?, 0);
+        self.budget = self.budget.checked_sub(text.len()).ok_or("symbol expands too much")?;
+        Ok(text)
+    }
+
+    /// `TR` and `Tr`: the thunk that turns one form of a function into another, for code that calls
+    /// it differently.
+    fn reabstraction_thunk(&mut self, helper: &str) -> R<()> {
+        let sig = self.pop_if(|n| matches!(n, N::Sig { .. })).map(|s| format!(" {}", render(&s, 0))).unwrap_or_default();
+        let to = self.witness_type()?;
+        let from = self.witness_type()?;
+        let prefix = format!("reabstraction thunk{helper}{sig} from {} to {}", render(&from, 0), render(&to, 0));
+        self.push(N::Global { prefix, inner: Box::new(N::EmptyList), suffix: String::new() })
+    }
+
+    /// `Tz` and `TZ`: the block handed to an Objective-C method with a completion handler that is
+    /// awaited in Swift. The index says which value of the block's error flag means an error.
+    fn completion_handler_block(&mut self, checked: &str) -> R<()> {
+        let on_error = match self.index()? {
+            0 => "",
+            1 => " nonzero on error",
+            2 => " zero on error",
+            _ => return Err("unknown error flag of a completion handler".into()),
+        };
+        let sig = self.pop_if(|n| matches!(n, N::Sig { .. })).map(|s| render(&s, 0)).unwrap_or_default();
+        let result = self.witness_type()?;
+        let block = self.witness_type()?;
+        let prefix =
+            format!("{checked}@objc completion handler block implementation for {sig}{} with result type {}{on_error}", render(&block, 0), render(&result, 0));
+        self.push(N::Global { prefix, inner: Box::new(N::EmptyList), suffix: String::new() })
     }
 
     /// The protocols of an existential, nothing for `Any`, or a list whose first entry
@@ -1782,6 +1941,7 @@ impl<'a> D<'a> {
                     _ => Err(format!("unsupported operator 'H{}'", char::from(k))),
                 }
             }
+            b'I' => self.lowered_function(),
             b'K' => self.push(N::Throws),
             b'L' => match self.next()? {
                 b'L' => self.private_name(),
@@ -2273,12 +2433,10 @@ impl<'a> D<'a> {
                         let text = format!("protocol witness for {} in conformance {}", render(&entity, 0), render(&conf, 0));
                         return self.push(N::Global { prefix: text, inner: Box::new(N::EmptyList), suffix: String::new() });
                     }
-                    b'R' | b'r' => {
-                        let to = self.pop_type()?;
-                        let from = self.pop_type()?;
-                        let text = format!("reabstraction thunk helper from {} to {}", render(&from, 0), render(&to, 0));
-                        return self.push(N::Global { prefix: text, inner: Box::new(N::EmptyList), suffix: String::new() });
-                    }
+                    b'R' => return self.reabstraction_thunk(" helper"),
+                    b'r' => return self.reabstraction_thunk(""),
+                    b'z' => return self.completion_handler_block(""),
+                    b'Z' => return self.completion_handler_block("checked "),
                     b'u' => return self.async_thunk("async function pointer to".into()),
                     b'Y' | b'Q' => {
                         // `swift-demangle` stops reading a number above 2^31 - 1.
@@ -2974,7 +3132,9 @@ fn render(n: &N, depth: usize) -> String {
         }
         N::Tuple(t) => params_text(&N::Tuple(t.clone()), &[], d),
         N::Func { .. } | N::Generic { .. } => func_text(n, &[], d),
-        N::Metatype(t) if matches!(**t, N::Opaque | N::OpaqueRef { .. }) => format!("({}).Type", render(t, d)),
+        N::Metatype(t) if matches!(**t, N::Opaque | N::OpaqueRef { .. } | N::Func { .. } | N::Attributed { wrapped: true, .. }) => {
+            format!("({}).Type", render(t, d))
+        }
         N::Metatype(t) => format!("{}.Type", render(t, d)),
         N::ExistentialMetatype(t) => format!("{}.Type", render(t, d)),
         N::ReprMetatype(t) => {
