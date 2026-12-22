@@ -2,9 +2,11 @@
 //! symbol table, function starts, mitigations, and Objective-C metadata (classes, methods,
 //! categories, protocols).
 
-use crate::binary::{Binary, ImportSlot};
+use crate::binary::{Binary, Import, ImportSlot, MAX_IMPORTS};
 use crate::bytes::Reader;
 use crate::{FormatError, hex_addr};
+use object::macho;
+use object::read::macho::{MachHeader, MachOFile, Nlist};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -46,6 +48,58 @@ struct MSegment {
     vmaddr: u64,
     fileoff: u64,
     filesize: u64,
+}
+
+/// Whether a load command links a library. Library ordinals count these, in file order.
+fn links_library(cmd: u32) -> bool {
+    matches!(cmd, 0xc | 0x20 | 0x8000_0018 | 0x8000_001f | 0x8000_0023)
+}
+
+/// The library a symbol's ordinal stands for. 0 is the file itself, 0xff the main program, and 0xfe
+/// every library, unless the file links so many that it is one of them.
+fn library_at(libraries: &[Option<String>], ordinal: usize) -> Option<String> {
+    if (1..0xff).contains(&ordinal) { libraries.get(ordinal - 1).cloned().flatten() } else { None }
+}
+
+/// Add the undefined symbols as imports. A library that can't be told costs only that detail:
+/// a symbol that is looked up while the program runs is an import all the same.
+pub(crate) fn imports<'data, M: MachHeader>(file: &MachOFile<'data, M>, b: &mut Binary) {
+    let endian = file.endian();
+    let mut libraries = Vec::new();
+    if let Ok(mut commands) = file.macho_load_commands() {
+        while let Ok(Some(command)) = commands.next() {
+            if links_library(command.cmd()) {
+                let name = command.dylib().ok().flatten().and_then(|d| command.string(endian, d.dylib.name).ok());
+                libraries.push(name.map(|n| String::from_utf8_lossy(n).into_owned()));
+            }
+        }
+    }
+    let two_level = file.macho_header().flags(endian) & macho::MH_TWOLEVEL != 0;
+    // In an object file, one with a value (its size) is a variable of that file without a place yet.
+    let object_file = file.macho_header().filetype(endian) == macho::MH_OBJECT;
+    let table = file.macho_symbol_table();
+    let mut unnamed = 0usize;
+    let mut undefined = table.iter().filter(|s| {
+        !s.is_stab()
+            && s.n_type() & macho::N_EXT != 0
+            && matches!(s.n_type() & macho::N_TYPE, macho::N_UNDF | macho::N_PBUD)
+            && !(object_file && Into::<u64>::into(s.n_value(endian)) != 0)
+    });
+    for symbol in undefined.by_ref().take(MAX_IMPORTS) {
+        let Ok(name) = symbol.name(endian, table.strings()) else {
+            unnamed += 1;
+            continue;
+        };
+        let ordinal = usize::from(symbol.n_desc(endian) >> 8);
+        let library = if two_level { library_at(&libraries, ordinal) } else { None };
+        b.imports.push(Import { name: String::from_utf8_lossy(name).into_owned(), library, ordinal: None, slot: None });
+    }
+    if undefined.next().is_some() {
+        b.warnings.push(format!("imports: there are more than {MAX_IMPORTS}; the list stops there"));
+    }
+    if unnamed > 0 {
+        b.warnings.push(format!("imports: the names of {unnamed} symbol(s) can't be read, so they aren't listed"));
+    }
 }
 
 /// Add Mach-O facts. `data` is the (thin) slice.
@@ -100,7 +154,7 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
             cmds_json.push(json!({"cmd": load_command_name(cmd), "size": size}));
         }
         let minimum = load_command_min_size(cmd);
-        let is_dylib = matches!(cmd, 0xc | 0x20 | 0x8000_0018 | 0x8000_001f | 0x8000_0023);
+        let is_dylib = links_library(cmd);
         if size < minimum {
             if is_dylib {
                 dylib_ordinals.push(None);
@@ -288,7 +342,7 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
                 }
                 let Some((name, desc)) = sym_name(sym) else { continue };
                 let ord = usize::from(desc >> 8);
-                let library = if ord > 0 && ord < 0xfe { dylib_ordinals.get(ord - 1).cloned().flatten() } else { None };
+                let library = library_at(&dylib_ordinals, ord);
                 b.import_slots.push(ImportSlot { addr: s.addr.wrapping_add(i as u64 * entsize), name, library, kind });
             }
         }
