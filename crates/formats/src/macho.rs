@@ -74,8 +74,7 @@ fn unpack(format: u16, image_base: u64, word: u64) -> Option<PackedPointer> {
 
 fn chained_format(data: &[u8], start: u32, size: u32) -> Option<u16> {
     let payload = Reader::new(data.get(start as usize..)?.get(..size as usize)?);
-    // The starts come after the 28 bytes of the header.
-    let starts = payload.u32_le(4).filter(|&at| at >= 28)? as usize;
+    let starts = payload.u32_le(4)? as usize;
     let segments = payload.u32_le(starts)? as usize;
     if segments > MAX_CMDS {
         return None;
@@ -383,22 +382,24 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
 /// than `max` pointers and pages.
 pub fn chained_pointers(data: &[u8], b: &Binary, fixups: ChainedFixups, max: usize, mut each: impl FnMut(u64, u64)) -> bool {
     let Some(format) = fixups.pointer_format else { return false };
-    // The mask of the distance to the next pointer (from bit 51), and the unit it counts in.
-    let (distance, unit) = match format {
-        0 => return true,
-        2 | 6 => (0xfff, 4),
-        1 | 9 | 12 => (0x7ff, 8),
-        7 | 10 => (0x7ff, 4),
-        _ => return false,
-    };
     let part = |offset: u64, size: u64| -> Option<Reader<'_>> {
         let end = offset.checked_add(size)?;
         data.get(usize::try_from(offset).ok()?..usize::try_from(end).ok()?).map(Reader::new)
     };
     let Some(payload) = part(fixups.offset, u64::from(fixups.size)) else { return false };
-    let Some(starts) = payload.u32_le(4).map(|v| v as usize) else { return false };
+    // There is only one version of the header, 0, and pages have one of two sizes.
+    let Some(starts) = payload.u32_le(4).filter(|_| payload.u32_le(0) == Some(0)).map(|v| v as usize) else { return false };
     let Some(segments) = payload.u32_le(starts).map(|v| v as usize) else { return false };
-    let mut complete = true;
+    // Every segment has an entry, if only to say that there are no pointers in it.
+    let mut complete = segments == b.segments.len();
+    // The mask of the distance to the next pointer (from bit 51), and the unit it counts in.
+    let (distance, unit) = match format {
+        0 => return complete,
+        2 | 6 => (0xfff, 4),
+        1 | 9 | 12 => (0x7ff, 8),
+        7 | 10 => (0x7ff, 4),
+        _ => return false,
+    };
     let mut left = max;
     for i in 0..segments.min(MAX_CMDS) {
         let Some(info) = payload.u32_le(starts.saturating_add(4 + i * 4)).map(|v| v as usize) else { return false };
@@ -409,7 +410,8 @@ pub fn chained_pointers(data: &[u8], b: &Binary, fixups: ChainedFixups, max: usi
         // The table's own size bounds its page starts.
         let table = payload.u32_le(info).and_then(|size| payload.slice(info, size as usize)).map(Reader::new);
         let Some(table) = table else { return false };
-        let (Some(page_size), Some(offset), Some(pages)) = (table.u16_le(4).map(usize::from), table.u64_le(8), table.u16_le(20)) else { return false };
+        let page_size = table.u16_le(4).filter(|size| matches!(size, 0x1000 | 0x4000)).map(usize::from);
+        let (Some(page_size), Some(offset), Some(pages)) = (page_size, table.u64_le(8), table.u16_le(20)) else { return false };
         let addr = b.image_base.wrapping_add(offset);
         let Some(bytes) = b.segments.get(i).filter(|s| s.addr == addr).and_then(|s| part(s.file_offset, s.file_size)) else {
             complete = false;

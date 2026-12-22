@@ -88,14 +88,26 @@ fn pointers_that_cannot_be_followed_are_said() {
     assert!(incomplete(&runs_out));
     assert_eq!(from_data(&runs_out, MACHO_BASE + HELPER, XrefKind::Pointer).len(), 1);
     assert!(incomplete(&analyze(chained(8, &[word]))));
-    // Where the description says something else: no starts at all, a segment's part outside of it, one
-    // page more than its size has room for, several chains in a page (32-bit images only), another
-    // segment's address, a page that ends inside the pointer.
-    for (at, value) in [(4, 0), (40, 0x7fff_0000u32), (68, 2 | (0x200 << 16)), (68, 1 | (0x8001 << 16)), (56, 0x2000), (52, 0x204 | (6 << 16))] {
+    // Where the description says something else: another version, no starts at all, two segments or
+    // three instead of four, a segment's part outside of it, pages of a size there is none of, another
+    // segment's address, one page more than its size has room for, several chains in a page (32-bit
+    // images only).
+    let another =
+        [(0, 1), (4, 0), (28, 2), (28, 3), (40, 0x7fff_0000), (52, 0x400 | (6 << 16)), (56, 0x2000), (68, 2 | (0x200 << 16)), (68, 1 | (0x8001 << 16))];
+    for (at, value) in another {
         let mut data = chained(6, &[word]);
-        put(&mut data, PAYLOAD + at, &value.to_le_bytes());
+        put(&mut data, PAYLOAD + at, &u32::to_le_bytes(value));
         assert!(incomplete(&analyze(data)), "{at}: {value:#x}");
     }
+    // A pointer that runs over the end of its page, into a second one.
+    let mut data = chained(6, &[word]);
+    data.resize(0x3000, 0);
+    let name = data.windows(7).position(|name| name == b"__DATA\0").unwrap();
+    for size in [24, 40] {
+        put(&mut data, name + size, &0x2000u64.to_le_bytes());
+    }
+    put(&mut data, PAYLOAD + 68, &(1u32 | (0xffc << 16)).to_le_bytes());
+    assert!(incomplete(&analyze(data)));
     // No segment has pointers: nothing is missing.
     let mut none = chained(6, &[word]);
     put(&mut none, PAYLOAD + 40, &[0; 4]);
