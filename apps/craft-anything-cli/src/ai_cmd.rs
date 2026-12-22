@@ -649,21 +649,7 @@ pub fn hermes_profile(context: &crate::Context) -> craft_anything_setup::HermesP
         Some(dir) => craft_anything_engine::Settings::load_from(&dir.join("config.toml")),
         None => craft_anything_engine::Settings::load(),
     };
-    craft_anything_setup::hermes_profile(&context.host(), &local_hermes_ais(&craft_anything_ai::AiConfig::from_settings(&settings)))
-}
-
-/// The enabled Hermes AIs of `cfg` that run on this computer.
-fn local_hermes_ais(cfg: &craft_anything_ai::AiConfig) -> Vec<craft_anything_setup::HermesAi> {
-    cfg.backends
-        .iter()
-        .filter(|b| b.config.enabled && b.config.kind == BackendKind::AgentCli && b.config.model == "hermes" && runs_here(&b.config))
-        .map(|b| craft_anything_setup::HermesAi { name: b.config.name.clone(), acp: b.options.acp == Some(true), args: b.options.args.clone() })
-        .collect()
-}
-
-/// A backend that runs on this computer, as the runtime decides: no SSH host, or a blank one.
-fn runs_here(b: &BackendConfig) -> bool {
-    b.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty())
+    craft_anything_setup::hermes_profile(&context.host(), &craft_anything_setup::hermes::local_hermes_ais(&settings.ai))
 }
 
 /// AI reachability checks for `doctor` (bounded; each configured backend once).
@@ -683,23 +669,4 @@ pub fn doctor_checks(context: &crate::Context) -> Vec<craft_anything_setup::Chec
                 .fix(format!("Run `craft-anything-cli ai test {name}` for details.")),
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The local Hermes AIs of a configuration with one enabled Hermes over ACP plus `extra`.
-    fn hermes(extra: Value) -> Vec<craft_anything_setup::HermesAi> {
-        let mut b = json!({"name": "H", "kind": "agent_cli", "model": "hermes", "acp": true});
-        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        local_hermes_ais(&serde_json::from_value(json!({"backends": [b]})).unwrap())
-    }
-
-    #[test]
-    fn a_blank_ssh_host_is_a_hermes_backend_on_this_computer() {
-        assert_eq!(hermes(json!({})).len(), 1);
-        assert_eq!(hermes(json!({"ssh_host": "  "})).len(), 1);
-        assert!(hermes(json!({"ssh_host": "studio"})).is_empty(), "a remote Hermes uses another computer's profile");
-    }
 }

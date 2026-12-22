@@ -4,6 +4,7 @@
 use crate::clients::{Host, clients};
 use crate::doctor::{Check, CheckStatus};
 use crate::plan::Plan;
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 /// A Hermes AI that runs on this computer and is enabled.
@@ -40,6 +41,47 @@ impl HermesProfile {
                 .fix("Use one mode for the Hermes AIs of this profile, or give them different profiles with -p in their arguments.")
         })
     }
+}
+
+/// The enabled Hermes AIs that run on this computer, from the `[ai]` settings table. The `ai`
+/// crate owns that table; this reads only the fields that pick a Hermes AI. As there, an AI runs
+/// here when it has no SSH host or a blank one, and an agent CLI whose command runs `hermes` is
+/// Hermes. A table that does not parse gives no AIs, as the `ai` crate reads it as empty.
+pub fn local_hermes_ais(ai: &toml::Table) -> Vec<HermesAi> {
+    #[derive(Deserialize)]
+    struct Ai {
+        #[serde(default)]
+        backends: Vec<Backend>,
+    }
+    #[derive(Deserialize)]
+    struct Backend {
+        name: String,
+        kind: String,
+        model: String,
+        #[serde(default)]
+        command: Option<String>,
+        #[serde(default)]
+        ssh_host: Option<String>,
+        #[serde(default = "enabled")]
+        enabled: bool,
+        #[serde(default)]
+        acp: Option<bool>,
+        #[serde(default)]
+        args: Vec<String>,
+    }
+    fn enabled() -> bool {
+        true
+    }
+    let Ok(cfg) = toml::Value::Table(ai.clone()).try_into::<Ai>() else { return Vec::new() };
+    let runs_hermes = |b: &Backend| {
+        let program = b.command.as_deref().and_then(|c| c.trim().rsplit(['/', '\\']).next()).map(|f| f.strip_suffix(".exe").unwrap_or(f));
+        b.model.trim() == "hermes" || program.is_some_and(|p| p.eq_ignore_ascii_case("hermes"))
+    };
+    cfg.backends
+        .into_iter()
+        .filter(|b| b.enabled && b.kind == "agent_cli" && runs_hermes(b) && b.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty()))
+        .map(|b| HermesAi { name: b.name, acp: b.acp == Some(true), args: b.args })
+        .collect()
 }
 
 /// [`HermesProfile`] for the Hermes profile folder that setup edits on `host`, from the local
@@ -128,6 +170,25 @@ mod tests {
     /// The decision for the default profile.
     fn at_default(ais: &[HermesAi]) -> HermesProfile {
         hermes_profile_in(ais, Path::new(ROOT), Path::new(ROOT))
+    }
+
+    /// The Hermes AIs of an `[ai]` table written as TOML.
+    fn read(toml: &str) -> Vec<HermesAi> {
+        local_hermes_ais(&toml.parse::<toml::Table>().unwrap())
+    }
+
+    /// Only enabled local Hermes agent CLIs count: a blank SSH host is local, a named one is another
+    /// computer's profile, and a command that runs Hermes names Hermes.
+    #[test]
+    fn only_enabled_hermes_ais_on_this_computer_count() {
+        let one = |extra: &str| read(&format!("[[backends]]\nname = \"H\"\nkind = \"agent_cli\"\nmodel = \"hermes\"\nacp = true\n{extra}"));
+        assert_eq!(one("").len(), 1);
+        assert_eq!(one("ssh_host = \"  \"").len(), 1);
+        assert!(one("ssh_host = \"studio\"").is_empty(), "a remote Hermes uses another computer's profile");
+        assert!(one("enabled = false").is_empty());
+        let by_command = read("[[backends]]\nname = \"C\"\nkind = \"agent_cli\"\nmodel = \"some/model\"\ncommand = \"/usr/local/bin/hermes\"\n");
+        assert_eq!(by_command.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["C"]);
+        assert!(read("[[backends]]\nname = \"X\"\nkind = \"agent_cli\"\nmodel = \"codex\"\n").is_empty());
     }
 
     /// A one-shot Hermes needs the static entry that clashes with an ACP Hermes on the same
