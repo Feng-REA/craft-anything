@@ -419,6 +419,72 @@ pub fn set(text: &str, table: &str, name: &str, value: &Value) -> Result<String,
     Ok(new)
 }
 
+/// Set the fields of `value` in `table.name`, which is there and reads as `old`. The rest of the
+/// entry stays, as it is written unless the entry is on one line. Returns the new text.
+pub fn merge(text: &str, table: &str, name: &str, old: &Value, value: &Value) -> Result<String, String> {
+    let mut all = old.clone();
+    if let (Value::Object(all), Value::Object(fields)) = (&mut all, value) {
+        all.extend(fields.clone());
+    }
+    // The whole file has to say the same but for these fields: another entry may point to this one.
+    let mut want = parse(text)?;
+    want[table][name] = all.clone();
+    let right = |new: &String| parse(new).is_ok_and(|v| v == want);
+    match merge_lines(text, table, name, old, value)?.filter(right) {
+        Some(new) => Ok(new),
+        None => Some(set(text, table, name, &all)?).filter(right).ok_or_else(|| format!("its `{name}` entry can't be changed safely; edit this file by hand")),
+    }
+}
+
+/// [`merge`], rewriting only the lines of the fields that differ from `old`. None without an entry.
+fn merge_lines(text: &str, table: &str, name: &str, old: &Value, value: &Value) -> Result<Option<String>, String> {
+    let (bom, text) = split_bom(text);
+    let (mut out, eol) = split(text);
+    let lines: Vec<&str> = out.iter().map(|(t, _)| t.as_str()).collect();
+    let Some(block) = find_table(&lines, table)? else { return Ok(None) };
+    let Some((header, end)) = find_child(&lines, &block, table, name)? else { return Ok(None) };
+    let indent = child_indent(&lines, &Block { header, end });
+    let pad = " ".repeat(indent);
+    let mut changed = value.as_object().cloned().unwrap_or_default();
+    changed.retain(|k, v| old.get(k) != Some(v));
+    let render = |fields: Map<String, Value>| {
+        let mut rendered = String::new();
+        render_map(&Value::Object(fields), indent, &mut rendered);
+        rendered.lines().map(|l| (l.to_string(), eol)).collect::<Vec<Line>>()
+    };
+    let mut kept: Vec<Line> = Vec::new();
+    let mut theirs = true;
+    for (line, end) in out.iter().take(end).skip(header + 1) {
+        let bare = line.trim_start();
+        // A list's items may stand as far left as its key.
+        if indent_of(line) == indent && !bare.starts_with(['#', '-']) {
+            let field = changed.keys().find(|k| key_line(line, k).is_some()).cloned().and_then(|k| changed.remove_entry(&k));
+            theirs = field.is_none();
+            let mut new = render(field.into_iter().collect());
+            if let Some((key, _)) = new.first_mut() {
+                key.push_str(comment_after(line).unwrap_or_default());
+            }
+            kept.append(&mut new);
+        }
+        if theirs || bare.is_empty() {
+            kept.push((line.clone(), *end));
+        } else if bare.starts_with('#') {
+            // Out of the field that is gone, or it would read on in a text above.
+            kept.push((format!("{pad}{bare}"), *end));
+        }
+    }
+    kept.splice(0..0, render(changed));
+    out.splice(header + 1..end, kept);
+    Ok(Some(format!("{bom}{}", join(&out))))
+}
+
+/// The comment after what a line says, with the space before it.
+fn comment_after(line: &str) -> Option<&str> {
+    let says = parse(line).ok()?;
+    let at = line.match_indices(" #").map(|(at, _)| at).find(|at| line.get(..*at).is_some_and(|before| parse(before).is_ok_and(|v| v == says)))?;
+    line.get(line.get(..at)?.trim_end().len()..)
+}
+
 /// Remove `table.name`. Returns `Ok(None)` when it was not there, or `Err` when the file or
 /// table cannot be edited safely (such as multi-document YAML or inline flow entries).
 pub fn try_remove(text: &str, table: &str, name: &str) -> Result<Option<String>, String> {
@@ -485,6 +551,21 @@ mod tests {
         assert_eq!(new2.matches("craft-anything").count(), 1);
         assert_eq!(remove(&new2, "mcp_servers", "craft-anything").unwrap(), FIXTURE);
         assert!(remove(FIXTURE, "mcp_servers", "craft-anything").is_none());
+    }
+
+    /// Only the lines of the fields that change are rewritten, and no comment is lost.
+    #[test]
+    fn merging_changes_only_our_fields() {
+        let text = "mcp_servers:\n  ours: # mine\n    about: |\n      Rebuilds apps.\n    args: # two\n      # the server\n    - mcp\n    - old\n\n    command: '/old # 1'  # moved\n    resources: no\n    on: [ no ]\n  other: {command: b}\n";
+        let ours = |text: &str| parse(text).unwrap()["mcp_servers"]["ours"].clone();
+        let fields = json!({"command": "/new", "args": ["mcp"], "enabled": true, "on": ["no"]});
+        let new = merge(text, "mcp_servers", "ours", &ours(text), &fields).unwrap();
+        let want = "mcp_servers:\n  ours: # mine\n    enabled: true\n    about: |\n      Rebuilds apps.\n    args: # two\n      - \"mcp\"\n    # the server\n\n    command: \"/new\"  # moved\n    resources: no\n    on: [ no ]\n  other: {command: b}\n";
+        assert_eq!(new, want);
+
+        // An entry another one points to doesn't change under it.
+        let shared = "mcp_servers:\n  ours: &ours\n    command: /old\n  other: *ours\n";
+        assert!(merge(shared, "mcp_servers", "ours", &ours(shared), &fields).is_err());
     }
 
     #[test]
