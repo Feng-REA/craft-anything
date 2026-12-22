@@ -74,7 +74,8 @@ fn unpack(format: u16, image_base: u64, word: u64) -> Option<PackedPointer> {
 
 fn chained_format(data: &[u8], start: u32, size: u32) -> Option<u16> {
     let payload = Reader::new(data.get(start as usize..)?.get(..size as usize)?);
-    let starts = payload.u32_le(4)? as usize;
+    // The starts come after the 28 bytes of the header.
+    let starts = payload.u32_le(4).filter(|&at| at >= 28)? as usize;
     let segments = payload.u32_le(starts)? as usize;
     if segments > MAX_CMDS {
         return None;
@@ -387,8 +388,8 @@ pub fn chained_pointers(data: &[u8], b: &Binary, fixups: ChainedFixups, max: usi
         data.get(usize::try_from(offset).ok()?..usize::try_from(end).ok()?).map(Reader::new)
     };
     let Some(payload) = part(fixups.offset, u64::from(fixups.size)) else { return false };
-    // There is only one version of the header, 0, which has 28 bytes, and pages have one of two sizes.
-    let Some(starts) = payload.u32_le(4).filter(|&at| at >= 28 && payload.u32_le(0) == Some(0)).map(|v| v as usize) else { return false };
+    // There is only one version of the header, 0, and pages have one of two sizes.
+    let Some(starts) = payload.u32_le(4).filter(|_| payload.u32_le(0) == Some(0)).map(|v| v as usize) else { return false };
     let Some(segments) = payload.u32_le(starts).map(|v| v as usize) else { return false };
     // Every segment has an entry, if only to say that there are no pointers in it.
     let mut complete = segments == b.segments.len();
