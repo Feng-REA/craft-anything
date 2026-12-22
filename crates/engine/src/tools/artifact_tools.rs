@@ -1575,7 +1575,8 @@ mod tests {
             assert!(unread(&evidence).contains("in/half.zip ("), "{evidence}");
             assert_eq!(evidence["coverage"]["status"], "partial", "{evidence}");
         }
-        assert!(unread(&call(&e, "apple_app_graph_build", json!({"path": outer})).unwrap()).contains("in/half.zip ("));
+        let graph = call(&e, "apple_app_graph_build", json!({"path": outer})).unwrap();
+        assert!(unread(&graph).contains("in/half.zip (") && graph["coverage"]["status"] == "partial", "{graph}");
         // What only the good copy lists is neither removed nor added: the other's isn't known.
         let mended = write("mended.zip", &fx::zip_stored(&[("in/whole.zip", &whole), ("in/half.zip", &whole)]));
         for (left, right) in [(&mended, &outer), (&outer, &mended)] {
@@ -1602,6 +1603,9 @@ mod tests {
         for compared in &answers {
             assert_eq!(compared["result"]["counts"], json!({"added": 0, "removed": 0, "changed": 0, "moved": 0, "unchanged": 1}), "{compared}");
         }
+        // Two copies cut at the same place may still differ in the file that is cut.
+        let same = |path: &Path| call(&e, "core_archives_compare", json!({"left": path, "right": path})).unwrap()["result"]["identical"].clone();
+        assert_eq!([same(&whole), same(&cut)], [true, false]);
         for evidence in answers.into_iter().chain([call(&e, "core_archive_show", json!({"path": cut})).unwrap()]) {
             let said = evidence["limitations"].as_array().unwrap().iter().find(|l| l["code"] == "unread_files");
             assert!(said.is_some_and(|l| l["message"].as_str().unwrap().contains("inner.zip (")), "{evidence}");

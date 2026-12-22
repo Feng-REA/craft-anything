@@ -833,8 +833,7 @@ fn project(ctx: &mut Ctx<'_>, params: Value, op: &'static str, f: fn(&Inventory)
     require_read(&inv)?;
     let r = f(&inv);
     let recognised = r["recognised"].as_bool().unwrap_or(false);
-    let lims = r["limitations"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|m| Limitation::new("projection", m));
-    let lims: Vec<Limitation> = lims.chain(unread_limitations(&inv)).collect();
+    let lims: Vec<Limitation> = r["limitations"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|m| Limitation::new("projection", m)).collect();
     let runtimes: Vec<&str> = r["runtimes"].as_array().into_iter().flatten().filter_map(|x| x["runtime"].as_str()).collect();
     let summary = if recognised {
         format!("{} looks like a {platform} app{}.", inv.root, if runtimes.is_empty() { String::new() } else { format!(" (hints: {})", runtimes.join(", ")) })
@@ -849,8 +848,12 @@ fn project(ctx: &mut Ctx<'_>, params: Value, op: &'static str, f: fn(&Inventory)
         .summary(summary)
         .confidence(Confidence::Inferred)
         .limitations(lims);
+    let mut missing = unread_limitations(&inv);
     if inv.truncated {
-        b = b.limitation(Limitation::new("truncated", "The inventory was cut short by a limit."));
+        missing.push(Limitation::new("truncated", "The inventory was cut short by a limit."));
+    }
+    if !missing.is_empty() {
+        b = b.limitations(missing).coverage(Coverage { status: CoverageStatus::Partial, ..Default::default() });
     }
     Ok(ToolOutput::evidence(with_links(b, [id]).build()?))
 }

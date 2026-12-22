@@ -447,8 +447,10 @@ pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Val
     }
     let total = added.len() + removed.len() + changed.len() + moved.len();
     let rows_capped = [added.len(), removed.len(), changed.len(), moved.len()].iter().any(|n| *n > max_rows);
+    // Two files that couldn't be read may differ.
+    let unread = l.entries.iter().chain(&r.entries).any(|e| e.kind == "unread");
     json!({
-        "identical": total == 0 && l.content_id() == r.content_id(),
+        "identical": total == 0 && !unread && l.content_id() == r.content_id(),
         "rows_capped": rows_capped,
         "left": {"root": l.root, "content_id": l.content_id(), "files": lm.len()},
         "right": {"root": r.root, "content_id": r.content_id(), "files": rm.len()},
