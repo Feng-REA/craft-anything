@@ -126,13 +126,13 @@ pub(crate) fn unlisted_note(unlisted: &[(String, String)]) -> Option<String> {
     if unlisted.is_empty() {
         return None;
     }
-    let first = unlisted.iter().take(5).map(|(rel, e)| format!("{rel} ({e})")).collect::<Vec<_>>().join(", ");
-    let more = unlisted.len().saturating_sub(5);
-    Some(format!(
-        "{} folder(s) couldn't be listed in full, so some or all of what they hold is missing: {first}{}",
-        unlisted.len(),
-        if more > 0 { format!(" and {more} more") } else { String::new() }
-    ))
+    Some(format!("{} folder(s) couldn't be listed in full, so some or all of what they hold is missing: {}", unlisted.len(), first_named(unlisted)))
+}
+
+fn first_named(missing: &[(String, String)]) -> String {
+    let first = missing.iter().take(5).map(|(rel, e)| format!("{rel} ({e})")).collect::<Vec<_>>().join(", ");
+    let more = missing.len().saturating_sub(5);
+    format!("{first}{}", if more > 0 { format!(" and {more} more") } else { String::new() })
 }
 
 /// The error for a walk that found nothing to work on: `what` alone when the walk saw every folder,
@@ -144,6 +144,11 @@ pub(crate) fn nothing_found_error(what: String, unlisted: &[(String, String)]) -
             ToolError::invalid(format!("{what}; {note}")).with_remediation("Make those folders readable (or close what holds them open), then try again.")
         }
     }
+}
+
+/// What a tool says about files it couldn't read, as (path, reason), if any.
+pub(crate) fn unread_files_note(unread: &[(String, String)]) -> Option<String> {
+    (!unread.is_empty()).then(|| format!("{} file(s) couldn't be read, so what they hold is missing: {}", unread.len(), first_named(unread)))
 }
 
 /// A limitation naming the `.gitignore` files whose rules were skipped, if any.
@@ -795,8 +800,10 @@ fn inventory_path_unlisted(path: &Path, limits: InvLimits, cancel: &CancelToken)
                     inv.inv.truncated |= walked.truncated;
                     unlisted.extend(walked.unlisted.into_iter().map(|(rel, e)| (format!("{name}.unpacked/{rel}"), e)));
                     for f in walked.files.iter().take(limits.max_entries) {
-                        if let Ok(b) = std::fs::read(&f.abs) {
-                            inv.add_file(&format!("{name}.unpacked/{}", f.rel), &b, 0).map_err(|_| ToolError::cancelled())?;
+                        let shown = format!("{name}.unpacked/{}", f.rel);
+                        match std::fs::read(&f.abs) {
+                            Ok(b) => inv.add_file(&shown, &b, 0).map_err(|_| ToolError::cancelled())?,
+                            Err(e) => inv.add_marker(&shown, "unread", 0, Some(e.to_string())),
                         }
                     }
                 }
@@ -1351,6 +1358,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(out.join("main.js")).unwrap(), fx::MAIN_JS);
         assert_eq!(x["result"]["files_written"], 5);
         std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// A file kept beside an ASAR that couldn't be read was left out of the list.
+    #[test]
+    fn a_file_beside_an_asar_that_cant_be_read_is_listed_as_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (asar, beside) = (dir.path().join("app.asar"), dir.path().join("app.asar.unpacked/native.node"));
+        std::fs::write(&asar, fx::asar(&[("main.js", b"1")])).unwrap();
+        std::fs::create_dir_all(beside.parent().unwrap()).unwrap();
+        std::fs::write(&beside, b"native").unwrap();
+        let Some(closed) = walk_testing::close(&beside) else { return };
+        let listed = call(&Engine::new(crate::testing::session()), "core_archive_show", json!({"path": asar}));
+        drop(closed);
+        let listed = listed.unwrap();
+        let entry = listed["result"]["entries"].as_array().unwrap().iter().find(|e| e["path"] == "app.asar.unpacked/native.node");
+        assert!(entry.is_some_and(|e| e["kind"] == "unread" && e.to_string().contains("os error")), "{listed}");
     }
 
     #[test]
