@@ -76,6 +76,97 @@ fn a_local_variables_accessor_prints_before_its_name() {
     assert_eq!(dm("_$s4main3fooyyF1xL_SivgTf0n_n"), "function signature specialization <> of getter of x #1 : Swift.Int in main.foo() -> ()");
 }
 
+// Symbols of a small library written for these tests, built with Apple Swift 6.4.4.
+
+/// A closure that was built into the function it is given to is named by its symbol, with the types
+/// of the values it captured. The names and types are in the order of the letters.
+#[test]
+fn a_propagated_closure_names_its_symbol_and_what_it_captured() {
+    assert_eq!(
+        dm("_$s5shelf5twiceyS3i_SStXE_S2iXESitF026$s5shelf4bothyS2i_SStFS2i_E5XEfU_Si0cd1_efG3U0_SiTf1ccn_n"),
+        "function signature specialization <Arg[0] = [Closure Propagated : $s5shelf4bothyS2i_SStFS2i_SStXEfU_, Argument Types : [Swift.Int], Arg[1] = [Closure Propagated : $s5shelf4bothyS2i_SStFS2iXEfU0_, Argument Types : [Swift.Int]> of shelf.twice((Swift.Int, Swift.String) -> Swift.Int, (Swift.Int) -> Swift.Int, Swift.Int) -> Swift.Int"
+    );
+    assert_eq!(
+        dm("_$s5shelf5lateryS3ic_SitF33$s5shelf8escapingyS2i_SdtFS2icfU_SiSdTf1En_n"),
+        "function signature specialization <Arg[0] = [Escaping Closure Propagated : $s5shelf8escapingyS2i_SdtFS2icfU_, Argument Types : [Swift.IntSwift.Double]> of shelf.later((Swift.Int) -> Swift.Int, Swift.Int) -> Swift.Int"
+    );
+    assert_eq!(
+        dm("_$s4desk4pairyS3iXE_S2iXESitF28$s4desk4sameyS2i_SitFS2icfU_SiTf1EC0n_nTm"),
+        "merged function signature specialization <Arg[0] = [Escaping Closure Propagated : $s4desk4sameyS2i_SitFS2icfU_, Argument Types : [Swift.Int], Arg[1] = [Same As Argument 0]> of desk.pair((Swift.Int) -> Swift.Int, (Swift.Int) -> Swift.Int, Swift.Int) -> Swift.Int"
+    );
+}
+
+/// `p` names the constant that took an argument's place. A struct's fields follow it, without
+/// becoming arguments of their own.
+#[test]
+fn a_propagated_constant_names_its_kind_and_value() {
+    assert_eq!(
+        dm("_$s5shelf5adderyS2icSi_SdtFS2icfU_SiSdTf3npSi5pSd4612811918334230528_n"),
+        "function signature specialization <Arg[1] = [Constant Propagated Struct : Swift.Int][Constant Propagated Integer : 5], Arg[2] = [Constant Propagated Struct : Swift.Double][Constant Propagated Float : 4612811918334230528]> of closure #1 (Swift.Int) -> Swift.Int in shelf.adder(Swift.Int, Swift.Double) -> (Swift.Int) -> Swift.Int"
+    );
+    assert_eq!(
+        dm("_$s4desk4sumsyS2icAA4PairVFS2icfU_ADS2iTf3npSSi3Si4_n"),
+        "function signature specialization <Arg[1] = [Constant Propagated Struct : desk.Pair][Constant Propagated Struct : Swift.Int][Constant Propagated Integer : 3][Constant Propagated Struct : Swift.Int][Constant Propagated Integer : 4]> of closure #1 (Swift.Int) -> Swift.Int in desk.sums(desk.Pair) -> (Swift.Int) -> Swift.Int"
+    );
+    assert_eq!(
+        dm("_$s5shelf6readerySiAA4BookVcs7KeyPathCyADSiGFSiADcfU_33_2cada5dd6b81f8f76531a817033706a8ADSiTf3npk_n"),
+        "function signature specialization <Arg[1] = [Constant Propagated KeyPath : _2cada5dd6b81f8f76531a817033706a8<shelf.Book,Swift.Int>]> of closure #1 (shelf.Book) -> Swift.Int in shelf.reader(Swift.KeyPath<shelf.Book, Swift.Int>) -> (shelf.Book) -> Swift.Int"
+    );
+    // Written by hand, like the symbols below. A text gets a `_` in front of a first digit or `_`.
+    for (symbol, constant) in [
+        ("$s4main3fooyyF3barTf3pg_n", "Global : bar"),
+        ("$s4main3fooyyF3barTf3psb_n", "String : u8'bar'"),
+        ("$s4main3fooyyF4_123Tf3psw_n", "String : u16'123'"),
+        ("$s4main3fooyyF5__barTf3psc_n", "String : objc'_bar'"),
+        ("$s4main3fooyyF3a.bTf3psb_n", "String : u8'a.b'"),
+    ] {
+        assert_eq!(dm(symbol), format!("function signature specialization <Arg[0] = [Constant Propagated {constant}]> of main.foo() -> ()"));
+    }
+}
+
+/// The function or global that took an argument's place is read like any other symbol, with the
+/// ones inside it. A closure's symbol and a text are not.
+#[test]
+fn a_propagated_function_is_read_too() {
+    assert_eq!(
+        dm("_$s5shelf3viayS2icS2icFS2icfU_20$s5shelf6tripleyS2iFTf3npf_n"),
+        "function signature specialization <Arg[1] = [Constant Propagated Function : shelf.triple(Swift.Int) -> Swift.Int]> of closure #1 (Swift.Int) -> Swift.Int in shelf.via((Swift.Int) -> Swift.Int) -> (Swift.Int) -> Swift.Int"
+    );
+    assert_eq!(
+        dm("$s4main3fooyyF37$s4main3fooyyF14$s4main3bazyyFTf3pg_nTf3pf_n"),
+        "function signature specialization <Arg[0] = [Constant Propagated Function : function signature specialization <Arg[0] = [Constant Propagated Global : main.baz() -> ()]> of main.foo() -> ()]> of main.foo() -> ()"
+    );
+    assert_eq!(
+        dm("$s4main3fooyyF14$s4main3bazyyFTf3psb_n"),
+        "function signature specialization <Arg[0] = [Constant Propagated String : u8'$s4main3bazyyF']> of main.foo() -> ()"
+    );
+    assert_eq!(
+        dm("$s4main3fooyyF20$s4main1aSivp.cold.1Tf3pg_n.resume.0"),
+        "function signature specialization <Arg[0] = [Constant Propagated Global : main.a : Swift.Int with unmangled suffix \".cold.1\"]> of main.foo() -> () with unmangled suffix \".resume.0\""
+    );
+}
+
+/// Symbols inside a symbol don't get limits of their own: past some depth one is left as it is
+/// written, and together they can't expand to more than one symbol may.
+#[test]
+fn symbols_inside_a_symbol_share_its_limits() {
+    let mut nested = "$s4main3bazyyF".to_string();
+    while nested.len() < 4000 {
+        nested = format!("$s4main3fooyyF{}{nested}Tf3pf_n", nested.len());
+    }
+    assert!(dm(&nested).contains("[Constant Propagated Function : $s4main3foo"), "the inner ones are left as they are");
+
+    // Each step doubles the text of the type with six more characters.
+    let mut ty = "SaySiG".to_string();
+    for slot in b'C'..b'M' {
+        ty = format!("SDy{ty}A{}G", char::from(slot));
+    }
+    let long = format!("$s4main1x{ty}vp");
+    let repeated = |n: usize| format!("$s4main3fooyyF{}Tf3{}_n", format!("{}{long}", long.len()).repeat(n), "pf".repeat(n));
+    assert_eq!(dm(&repeated(2)).matches(&dm(&long)).count(), 2);
+    assert_eq!(demangle(&repeated(20)).status, Status::Invalid);
+}
+
 /// A missing kind digit, an unknown specialization letter, an `X` after a letter that has no
 /// exploded form, a second return letter or a missing `_` are reported invalid, as
 /// `swift-demangle` does.
@@ -91,6 +182,18 @@ fn a_malformed_specialization_is_invalid() {
         "_$sSS1poiyS2S_SStFZTf11d_n",
         "_$sSS1poiyS2S_SStFZTf4nnd",
         "_$sSS1poiyS2S_SStFZTf4_",
+        // Without the closure, a whole type, the number, the symbol, the type or a known kind.
+        "$s4main3fooyyFSiTf3cn_n",
+        "$s4main3fooyyF3barSidTf1c_n",
+        "$s4main3fooyyFTf3nC_n",
+        "$s4main3fooyyFTf3pi_n",
+        "$s4main3fooyyFSiTf3pf_n",
+        "$s4main3fooyyF3barTf3pS_n",
+        "$s4main3fooyyF3barTf3pq_n",
+        "$s4main3fooyyF3barTf3psq_n",
+        // Numbers too large to count anything.
+        "$s4main3fooyyF3barTf1cC2147483648_n",
+        "$s4main3fooyyFSifU18446744073709551614_",
     ] {
         assert_eq!(demangle(symbol).status, Status::Invalid, "{symbol}");
     }

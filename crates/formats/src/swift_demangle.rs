@@ -12,6 +12,10 @@ const MAX_LEN: usize = 4096;
 const MAX_STACK: usize = 1024;
 const MAX_SUBST: usize = 4096;
 const MAX_RENDER_DEPTH: usize = 160;
+/// How many symbols deep a symbol inside another's specialization is still read.
+const MAX_SYMBOL_DEPTH: usize = 8;
+/// What a symbol may expand to, with the symbols inside it.
+const MAX_EXPANSION: usize = 200_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +56,22 @@ enum Throws {
     Any,
     /// `throws(E)`.
     Typed(Box<N>),
+}
+
+/// What an entry of a function signature specialization (`Tf`) still needs from the stack: its
+/// letter comes after the names and types of all of them.
+#[derive(Debug, Clone, Copy)]
+enum SpecOperand {
+    Nothing,
+    /// The symbol of a function or a global.
+    Symbol,
+    /// The text of a string.
+    Text,
+    Type,
+    /// A key path's digest, then the types it starts and ends at.
+    KeyPath,
+    /// A closure's name, then the types of the values it captured.
+    Closure,
 }
 
 /// A marker on the stack for a function type to pick up, from the letters after `Y`.
@@ -216,6 +236,8 @@ struct D<'a> {
     constrained_sig: bool,
     /// Nodes we may still copy into or out of substitutions (guards against expansion).
     budget: usize,
+    /// How many other symbols this one is inside of.
+    depth: usize,
 }
 
 type R<T> = Result<T, String>;
@@ -226,7 +248,7 @@ fn is_lower(c: u8) -> bool {
 
 impl<'a> D<'a> {
     fn new(s: &'a [u8]) -> Self {
-        D { s, pos: 0, stack: Vec::new(), subs: Vec::new(), words: Vec::new(), max_param: None, constrained_sig: false, budget: 200_000 }
+        D { s, pos: 0, stack: Vec::new(), subs: Vec::new(), words: Vec::new(), max_param: None, constrained_sig: false, budget: MAX_EXPANSION, depth: 0 }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -255,7 +277,8 @@ impl<'a> D<'a> {
             v = v.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
             self.pos += 1;
         }
-        if self.pos == start { None } else { Some(v) }
+        // `swift-demangle` reads no larger number either.
+        if self.pos == start || v > 0x7FFF_FFFF { None } else { Some(v) }
     }
 
     /// INDEX ::= '_' | NATURAL '_'  →  0 | n+1
@@ -1294,8 +1317,9 @@ impl<'a> D<'a> {
     /// specialization is serialized, then one digit follows; neither is printed. One letter per
     /// argument follows, then `_`, then the return's letter. `n` leaves that argument as it is and
     /// prints nothing; the other letters are the phrases below, and an `X` after `d`, `e`, `g` or
-    /// `o` adds ` and Exploded`. Any other letter, a missing digit or a missing `_` is reported
-    /// invalid rather than guessed.
+    /// `o` adds ` and Exploded`. An argument can also be a closure (`c`, `E`, or `C` for the one of
+    /// another argument) or a constant (`p`). Any other letter, a missing digit or a missing `_` is
+    /// reported invalid rather than guessed.
     fn function_signature_specialization(&mut self) -> R<()> {
         let serialized = self.next_if(b'q');
         if !self.next()?.is_ascii_digit() {
@@ -1303,7 +1327,7 @@ impl<'a> D<'a> {
         }
         let mut entries = Vec::new();
         if serialized {
-            entries.push("serialized".to_string());
+            entries.push(vec![("serialized".to_string(), SpecOperand::Nothing)]);
         }
         let mut index = 0u64;
         loop {
@@ -1311,19 +1335,124 @@ impl<'a> D<'a> {
             if c == b'_' {
                 break;
             }
-            self.specialization_entry(&mut entries, &format!("Arg[{index}]"), c)?;
+            let place = format!("Arg[{index}]");
+            match c {
+                b'c' => entries.push(vec![(format!("{place} = [Closure Propagated : "), SpecOperand::Closure)]),
+                b'E' => entries.push(vec![(format!("{place} = [Escaping Closure Propagated : "), SpecOperand::Closure)]),
+                b'C' => {
+                    let same = self.natural().ok_or("expected an argument number")?;
+                    entries.push(vec![(format!("{place} = [Same As Argument {same}]"), SpecOperand::Nothing)]);
+                }
+                b'p' => entries.push(self.propagated_constant(&place)?),
+                _ => self.specialization_entry(&mut entries, &place, c)?,
+            }
             index = index.saturating_add(1);
         }
         let ret = self.next()?;
         self.specialization_entry(&mut entries, "Return", ret)?;
+        // The names and types are on the stack in the order of the letters: the last one is on top.
+        for (text, operand) in entries.iter_mut().flatten().rev() {
+            let filled = self.specialization_operand(*operand)?;
+            text.push_str(&filled);
+        }
+        let entries: Vec<String> = entries.into_iter().map(|pieces| pieces.into_iter().map(|(text, _)| text).collect()).collect();
         let prefix = format!("function signature specialization <{}> of", entries.join(", "));
         let inner = self.pop()?;
         self.push(N::Global { prefix, inner: Box::new(inner), suffix: String::new() })
     }
 
+    /// `p`: a constant that stands in for an argument. The ones after a struct (`S`) are its fields.
+    fn propagated_constant(&mut self, place: &str) -> R<Vec<(String, SpecOperand)>> {
+        let mut pieces = Vec::new();
+        let mut start = format!("{place} = ");
+        let mut fields = false;
+        loop {
+            let (what, operand) = match self.next()? {
+                b'f' => ("Function : ".to_string(), SpecOperand::Symbol),
+                b'g' => ("Global : ".to_string(), SpecOperand::Symbol),
+                b'i' => (format!("Integer : {}]", self.digits()?), SpecOperand::Nothing),
+                // The number is the float's bits, which is how `swift-demangle` prints it too.
+                b'd' => (format!("Float : {}]", self.digits()?), SpecOperand::Nothing),
+                b's' => {
+                    let encoding = match self.next()? {
+                        b'b' => "u8",
+                        b'c' => "objc",
+                        b'w' => "u16",
+                        _ => return Err("unsupported string encoding".into()),
+                    };
+                    (format!("String : {encoding}'"), SpecOperand::Text)
+                }
+                b'k' => ("KeyPath : ".to_string(), SpecOperand::KeyPath),
+                b'S' => {
+                    fields = true;
+                    ("Struct : ".to_string(), SpecOperand::Type)
+                }
+                _ => return Err("unsupported propagated constant".into()),
+            };
+            pieces.push((format!("{start}[Constant Propagated {what}"), operand));
+            start.clear();
+            if !fields || !matches!(self.peek(), Some(b'f' | b'g' | b'i' | b'd' | b's' | b'k' | b'S')) {
+                return Ok(pieces);
+            }
+        }
+    }
+
+    /// A number, as written.
+    fn digits(&mut self) -> R<String> {
+        let mut digits = String::new();
+        while let Some(c) = self.peek().filter(u8::is_ascii_digit) {
+            digits.push(char::from(c));
+            self.pos += 1;
+        }
+        if digits.is_empty() { Err("expected a number".into()) } else { Ok(digits) }
+    }
+
+    /// What `operand` stands for on the stack, with the bracket that ends its entry. The text counts
+    /// towards what the symbol may expand to.
+    fn specialization_operand(&mut self, operand: SpecOperand) -> R<String> {
+        let text = match operand {
+            SpecOperand::Nothing => String::new(),
+            SpecOperand::Symbol => {
+                let symbol = self.pop_name()?;
+                let read = if self.depth < MAX_SYMBOL_DEPTH { demangle_within(&symbol, &mut self.budget, self.depth + 1).demangled } else { None };
+                format!("{}]", read.unwrap_or(symbol))
+            }
+            // A `_` in front keeps a first digit from being read as part of the length.
+            SpecOperand::Text => {
+                let text = self.pop_name()?;
+                format!("{}']", text.strip_prefix('_').unwrap_or(&text))
+            }
+            SpecOperand::Type => format!("{}]", self.specialization_type()?),
+            SpecOperand::KeyPath => {
+                let value = self.specialization_type()?;
+                let root = self.specialization_type()?;
+                format!("{}<{root},{value}>]", self.pop_name()?)
+            }
+            // `swift-demangle` prints the symbol as it is, writes the types one after the other and
+            // leaves the entry's own bracket open.
+            SpecOperand::Closure => {
+                let mut types = Vec::new();
+                while !matches!(self.stack.last(), Some(N::Ident(_))) {
+                    types.push(self.specialization_type()?);
+                }
+                types.reverse();
+                format!("{}, Argument Types : [{}]", self.pop_name()?, types.concat())
+            }
+        };
+        self.budget = self.budget.checked_sub(text.len()).ok_or("symbol expands too much")?;
+        Ok(text)
+    }
+
+    fn specialization_type(&mut self) -> R<String> {
+        match self.witness_type()? {
+            N::Variadic(_) => Err("a variadic parameter's type stands alone".into()),
+            ty => Ok(render(&ty, 0)),
+        }
+    }
+
     /// One letter of a `Tf` specialization list, appended to `entries` as `<place> = <phrase>`
     /// unless it is `n`, which prints nothing.
-    fn specialization_entry(&mut self, entries: &mut Vec<String>, place: &str, c: u8) -> R<()> {
+    fn specialization_entry(&mut self, entries: &mut Vec<Vec<(String, SpecOperand)>>, place: &str, c: u8) -> R<()> {
         let phrase = match c {
             b'd' => "Dead",
             b'e' => "Existential To Protocol Constrained Generic",
@@ -1338,7 +1467,7 @@ impl<'a> D<'a> {
         };
         let exploded = matches!(c, b'd' | b'e' | b'g' | b'o') && self.next_if(b'X');
         let and_exploded = if exploded { " and Exploded" } else { "" };
-        entries.push(format!("{place} = {phrase}{and_exploded}"));
+        entries.push(vec![(format!("{place} = {phrase}{and_exploded}"), SpecOperand::Nothing)]);
         Ok(())
     }
 
@@ -3164,6 +3293,12 @@ fn runtime_name(body: &str) -> Result<String, String> {
 
 /// Demangle one symbol.
 pub fn demangle(sym: &str) -> Demangled {
+    demangle_within(sym, &mut MAX_EXPANSION.clone(), 0)
+}
+
+/// Demangle a symbol that is `depth` symbols deep inside another one, and take what it expands to
+/// from their common `budget`.
+fn demangle_within(sym: &str, budget: &mut usize, depth: usize) -> Demangled {
     let out = |status, demangled: Option<String>, reason: Option<String>| Demangled { symbol: sym.to_string(), status, demangled, reason };
     if !looks_swift(sym) {
         return out(Status::Unchanged, None, None);
@@ -3179,16 +3314,14 @@ pub fn demangle(sym: &str) -> Demangled {
         };
     }
     let body = s.get(2..).unwrap_or("");
-    // A suffix after '.' (e.g. `.cold.1`) is not part of the mangling.
-    let (body, suffix) = match body.find('.') {
-        Some(p) => (body.get(..p).unwrap_or(""), body.get(p..).unwrap_or("")),
-        None => (body, ""),
-    };
-    let mut d = D::new(body.as_bytes());
+    let mut d = D { budget: *budget, depth, ..D::new(body.as_bytes()) };
     let res = (|| -> R<String> {
-        while d.pos < d.s.len() {
+        // A suffix that starts with '.' (e.g. `.cold.1`) is not part of the mangling. A '.' in a
+        // text the optimizer put into the name is read with that text.
+        while d.peek().is_some_and(|c| c != b'.') {
             d.operator()?;
         }
+        let suffix = body.get(d.pos..).unwrap_or("");
         if d.stack.len() != 1 {
             return Err(format!("{} nodes left after decoding", d.stack.len()));
         }
@@ -3203,6 +3336,7 @@ pub fn demangle(sym: &str) -> Demangled {
         }
         Ok(text)
     })();
+    *budget = d.budget;
     match res {
         Ok(t) => out(Status::Demangled, Some(t), None),
         Err(e) => out(Status::Invalid, None, Some(e)),
