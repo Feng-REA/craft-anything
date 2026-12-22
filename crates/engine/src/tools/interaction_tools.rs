@@ -655,7 +655,9 @@ const COMMAND_BREAKS: [char; 7] = [';', '&', '|', '(', ')', '<', '>'];
 /// word, and its parts between operators, after `=` and after a short option (`-I../x`), is
 /// resolved against every one of those folders and followed through links; a wildcard is
 /// matched against the original's folder name by name, and against what is on disk, so one that
-/// passes through a link (`link/*.txt`, `l*/x`) is followed too ([`wildcard_opens`]). This reads the text alone: a path the
+/// passes through a link (`link/*.txt`, `l*/x`, `l*/../x`) is followed too ([`wildcard_opens`]).
+/// A word is also read as bash expands its braces ([`brace_words`]), and bash's extended patterns
+/// and dash's `.*` (which matches `..`) count as wildcards. This reads the text alone: a path the
 /// command builds when it runs (`$VAR`, `$(…)`, a script's own `cd`), or a folder above the
 /// original that a program walks into (`find ..`), isn't seen.
 fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> bool {
@@ -681,7 +683,9 @@ fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> b
         }
     }
     let mut folders = vec![from.to_path_buf()];
-    let mut looks = MAX_WILDCARD_LOOKS;
+    // `shopt -s nocaseglob` (or `bash -O nocaseglob`) makes bash's wildcards ignore case.
+    let blind_case = command.to_ascii_lowercase().contains("nocaseglob");
+    let mut budget = WildcardBudget::new(blind_case);
     let mut i = 0;
     while let Some(token) = tokens.get(i) {
         i += 1;
@@ -704,12 +708,14 @@ fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> b
         };
         let Some(target) = target else { continue };
         let target = target.to_string_lossy();
-        let mut moved: Vec<PathBuf> = folders.iter().filter_map(|f| resolve_as_opened(f, &target)).collect();
-        if target.contains(WILDCARDS) {
+        // Where the system opens the path, and where the shell's own `cd` (which reads `..` off
+        // the text first) puts it.
+        let mut moved: Vec<PathBuf> = folders.iter().flat_map(|f| [resolve_as_opened(f, &target), resolve(f, &target)]).flatten().collect();
+        if has_wildcard(&target) {
             // The shell moves to what the wildcard matches, through any link it matches, so the
             // paths after it are opened from there.
             for folder in folders.clone() {
-                match wildcard_folders(&folder.join(&*target), &mut looks) {
+                match wildcard_folders(&folder.join(&*target), &mut budget) {
                     Some(matched) => moved.extend(matched),
                     None => return true,
                 }
@@ -728,19 +734,34 @@ fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> b
         return true;
     }
     let roots: Vec<PathBuf> = std::iter::once(root.to_path_buf()).chain(crate::workspace::real_path(root)).collect();
-    let mut names: Vec<String> = Vec::new();
+    let mut spellings: Vec<String> = Vec::new();
     for word in &words {
-        names.extend(path_spellings(&word.text));
+        spellings.extend(path_spellings(&word.text));
         if word.text.contains(COMMAND_BREAKS) {
             for part in word.text.split(COMMAND_BREAKS) {
-                names.extend(path_spellings(part));
+                spellings.extend(path_spellings(part));
             }
         }
     }
+    // Each as written (dash) and as bash expands its braces.
+    let mut names: Vec<String> = Vec::new();
+    for spelling in spellings {
+        if spelling.contains('{') {
+            names.extend(brace_words(&spelling).into_iter().filter(|word| *word != spelling));
+        }
+        names.push(spelling);
+    }
     names.into_iter().filter_map(|name| expand_home(&name, home.as_deref())).any(|name| {
         let name = name.to_string_lossy();
-        folders.iter().filter_map(|f| resolve_as_opened(f, &name)).any(|p| {
-            if name.contains(WILDCARDS) { roots.iter().any(|r| glob_reaches(&p, r, project)) || wildcard_opens(&p, &lands, &mut looks) } else { lands(&p) }
+        folders.iter().any(|f| {
+            if has_wildcard(&name) {
+                // By name, then on disk from the path as written, so a `..` after a wildcard
+                // is applied to what the wildcard matched.
+                resolve_as_opened(f, &name).is_some_and(|p| roots.iter().any(|r| glob_reaches(&p, r, project, blind_case)))
+                    || wildcard_opens(&f.join(&*name), &lands, &mut budget)
+            } else {
+                resolve_as_opened(f, &name).is_some_and(|p| lands(&p))
+            }
         })
     })
 }
@@ -748,15 +769,63 @@ fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> b
 /// Characters that make a word a wildcard for the shell.
 const WILDCARDS: [char; 3] = ['*', '?', '['];
 
+/// Whether a word is a wildcard for some shell: `*`, `?`, `[`, or bash's extended patterns
+/// (`@(…)`, `+(…)`, `!(…)`), which `shopt -s extglob` or `bash -O extglob` turn on.
+fn has_wildcard(text: &str) -> bool {
+    text.contains(WILDCARDS) || ["@(", "+(", "!("].iter().any(|opener| text.contains(opener))
+}
+
 /// The most folder entries one command's wildcards may make [`wildcard_opens`] look at; a command
 /// that needs more is refused, since what it opens isn't known.
 const MAX_WILDCARD_LOOKS: usize = 200_000;
 
-/// Whether a wildcard path (already resolved) matches something on disk that `lands` where it
-/// mustn't, following the links it passes through: the folder a wildcard reads, a link it matches,
-/// or the path that follows. `**` matches folders at any depth but isn't followed through links,
-/// which are checked themselves. A folder that can't be read gives the shell nothing either.
-fn wildcard_opens(pattern: &Path, lands: &dyn Fn(&Path) -> bool, looks: &mut usize) -> bool {
+/// The most characters one part of a wildcard path may have; no file name is longer, and a longer
+/// part is refused rather than matched against every name in a folder.
+const MAX_WILDCARD_PART: usize = 1024;
+
+/// The most matching steps one command's wildcards may take, shared by every name they are
+/// matched against; past it the command is refused.
+const MAX_WILDCARD_STEPS: usize = 20_000_000;
+
+/// What one command's wildcards may still spend (folder entries looked at and matching steps),
+/// and whether the command may make them ignore case.
+struct WildcardBudget {
+    looks: usize,
+    steps: usize,
+    blind_case: bool,
+}
+
+impl WildcardBudget {
+    fn new(blind_case: bool) -> Self {
+        WildcardBudget { looks: MAX_WILDCARD_LOOKS, steps: MAX_WILDCARD_STEPS, blind_case }
+    }
+}
+
+/// The names a wildcard part may also match that a folder listing doesn't give: `.` and `..`,
+/// which dash (and bash before 5.2) match to a part that starts with a dot (`.*`), and where each
+/// leads from `at`, `..` applied where the system applies it.
+fn dot_entries(text: &str, pattern: &ShellPattern, at: &Path, budget: &mut WildcardBudget) -> Option<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    if !text.starts_with('.') {
+        return Some(out);
+    }
+    if pattern.matches(".", &mut budget.steps)? {
+        out.push(at.to_path_buf());
+    }
+    if pattern.matches("..", &mut budget.steps)? {
+        out.push(resolve_as_opened(at, "..")?);
+    }
+    Some(out)
+}
+
+/// Whether a wildcard path matches something on disk that `lands` where it mustn't, following the
+/// links it passes through: the folder a wildcard reads, a link it matches, or the path that
+/// follows. The path isn't resolved first, so a `..` after a wildcard is applied to what the
+/// wildcard matched, where the system applies it (`l*/../x` through a link `lnk`). `**` matches
+/// folders at any depth but isn't followed through links, which are checked themselves. A folder
+/// that doesn't exist gives the shell nothing; one that can't be listed for another reason, a part
+/// too long to match, or a command past its budget is refused.
+fn wildcard_opens(pattern: &Path, lands: &dyn Fn(&Path) -> bool, budget: &mut WildcardBudget) -> bool {
     let parts: Vec<Component<'_>> = pattern.components().collect();
     let mut open = vec![(PathBuf::new(), 0usize)];
     while let Some((at, depth)) = open.pop() {
@@ -767,10 +836,22 @@ fn wildcard_opens(pattern: &Path, lands: &dyn Fn(&Path) -> bool, looks: &mut usi
             continue;
         };
         let text = part.as_os_str().to_string_lossy();
-        // A Windows path's `\\?\` prefix isn't a wildcard.
-        if !matches!(part, Component::Normal(_)) || !text.contains(WILDCARDS) {
-            open.push((at.join(part), depth + 1));
-            continue;
+        match part {
+            Component::ParentDir => {
+                let Some(up) = resolve_as_opened(&at, "..") else { return true };
+                open.push((up, depth + 1));
+                continue;
+            }
+            Component::CurDir => {
+                open.push((at, depth + 1));
+                continue;
+            }
+            // A Windows path's `\\?\` prefix isn't a wildcard.
+            Component::Normal(_) if has_wildcard(&text) => {}
+            _ => {
+                open.push((at.join(part), depth + 1));
+                continue;
+            }
         }
         if lands(&at) {
             return true;
@@ -779,7 +860,15 @@ fn wildcard_opens(pattern: &Path, lands: &dyn Fn(&Path) -> bool, looks: &mut usi
         if any_depth {
             open.push((at.clone(), depth + 1));
         }
-        let pattern = as_the_shell_matches(&text);
+        // Read once for every name in the folder.
+        let Some(pattern) = ShellPattern::of(&text, budget.blind_case) else { return true };
+        let Some(dots) = dot_entries(&text, &pattern, &at, budget) else { return true };
+        for dot in dots {
+            if lands(&dot) {
+                return true;
+            }
+            open.push((dot, depth + 1));
+        }
         let entries = match wildcard_listing(&at) {
             Ok(Some(entries)) => entries,
             Ok(None) => continue,
@@ -787,10 +876,12 @@ fn wildcard_opens(pattern: &Path, lands: &dyn Fn(&Path) -> bool, looks: &mut usi
         };
         for entry in entries {
             let Ok(entry) = entry else { return true };
-            let Some(left) = looks.checked_sub(1) else { return true };
-            *looks = left;
-            if !wildcard_matches(&pattern, &as_the_shell_matches_name(&entry.file_name().to_string_lossy())) {
-                continue;
+            let Some(left) = budget.looks.checked_sub(1) else { return true };
+            budget.looks = left;
+            match pattern.matches(&entry.file_name().to_string_lossy(), &mut budget.steps) {
+                None => return true,
+                Some(false) => continue,
+                Some(true) => {}
             }
             let path = entry.path();
             let kind = entry.file_type().ok();
@@ -825,9 +916,9 @@ fn wildcard_listing(at: &Path) -> Result<Option<std::fs::ReadDir>, ()> {
 
 /// The paths a `cd` to a wildcard (not yet resolved, so a `..` after a link is applied where the
 /// system applies it) may move the shell to. `None` when that isn't known: a folder on the way
-/// can't be listed, or it matches more than [`MAX_COMMAND_FOLDERS`] or more names than `looks`
-/// allows.
-fn wildcard_folders(pattern: &Path, looks: &mut usize) -> Option<Vec<PathBuf>> {
+/// can't be listed, a part is too long to match, or it matches more than [`MAX_COMMAND_FOLDERS`]
+/// or more than the budget allows.
+fn wildcard_folders(pattern: &Path, budget: &mut WildcardBudget) -> Option<Vec<PathBuf>> {
     let parts: Vec<Component<'_>> = pattern.components().collect();
     let mut open = vec![(PathBuf::new(), 0usize)];
     let mut found = Vec::new();
@@ -851,7 +942,7 @@ fn wildcard_folders(pattern: &Path, looks: &mut usize) -> Option<Vec<PathBuf>> {
                 open.push((at, depth + 1));
                 continue;
             }
-            Component::Normal(_) if text.contains(WILDCARDS) => {}
+            Component::Normal(_) if has_wildcard(&text) => {}
             _ => {
                 open.push((at.join(part), depth + 1));
                 continue;
@@ -861,12 +952,15 @@ fn wildcard_folders(pattern: &Path, looks: &mut usize) -> Option<Vec<PathBuf>> {
         if any_depth {
             open.push((at.clone(), depth + 1));
         }
-        let pattern = as_the_shell_matches(&text);
+        let pattern = ShellPattern::of(&text, budget.blind_case)?;
+        for dot in dot_entries(&text, &pattern, &at, budget)? {
+            open.push((dot, depth + 1));
+        }
         let Some(entries) = wildcard_listing(&at).ok()? else { continue };
         for entry in entries {
             let entry = entry.ok()?;
-            *looks = looks.checked_sub(1)?;
-            if !wildcard_matches(&pattern, &as_the_shell_matches_name(&entry.file_name().to_string_lossy())) {
+            budget.looks = budget.looks.checked_sub(1)?;
+            if !pattern.matches(&entry.file_name().to_string_lossy(), &mut budget.steps)? {
                 continue;
             }
             let path = entry.path();
@@ -884,14 +978,9 @@ fn wildcard_folders(pattern: &Path, looks: &mut usize) -> Option<Vec<PathBuf>> {
     Some(found)
 }
 
-/// A wildcard as the system's shell matches it against a name. cmd's `?` may also match nothing and
-/// its `*.*` a name without a dot, so on Windows both are read as `*`, which can only match more.
-fn as_the_shell_matches(pattern: &str) -> String {
-    shell_pattern(pattern, cfg!(windows))
-}
-
-/// [`as_the_shell_matches`] for a named system. On Windows a name with no extension also matches
-/// a trailing `.*` (`lnk.*` matches `lnk`), so that is read as `*` too.
+/// [`ShellPattern::read`]'s rewriting for Windows. cmd's `?` may also match nothing and its `*.*`
+/// a name without a dot, so both are read as `*`, which can only match more; a name with no
+/// extension also matches a trailing `.*` (`lnk.*` matches `lnk`), so that is read as `*` too.
 fn shell_pattern(pattern: &str, windows: bool) -> String {
     if !windows {
         return pattern.to_string();
@@ -903,9 +992,157 @@ fn shell_pattern(pattern: &str, windows: bool) -> String {
     pattern
 }
 
-/// A file's name for [`as_the_shell_matches`]: Windows ignores case.
-fn as_the_shell_matches_name(name: &str) -> String {
-    if cfg!(windows) { name.to_lowercase() } else { name.to_string() }
+/// The most words one word's braces may expand to before the check reads each brace as `*`.
+const MAX_BRACE_WORDS: usize = 256;
+
+/// The words bash makes of one word by brace expansion (`{li,x}nk` is `link xnk`, `l{h..j}nk` is
+/// `lhnk link ljnk`); dash leaves them as they are, and the word itself is checked too. When the
+/// expansion would make more than [`MAX_BRACE_WORDS`] words, each brace is read as `*` instead,
+/// which matches every name the expansion could (by name, and on disk).
+fn brace_words(word: &str) -> Vec<String> {
+    match expand_braces(word, MAX_BRACE_WORDS) {
+        Some(words) => words,
+        None => vec![braces_as_wildcards(word)],
+    }
+}
+
+/// [`brace_words`] with a limit; `None` past it.
+fn expand_braces(word: &str, limit: usize) -> Option<Vec<String>> {
+    let chars: Vec<char> = word.chars().collect();
+    let mut search = 0;
+    // The first `{` that makes an expansion: a matching `}` with a `,` or a sequence between.
+    let (open, close, alternatives) = loop {
+        let Some(open) = chars.iter().skip(search).position(|c| *c == '{').map(|p| p + search) else {
+            return Some(vec![word.to_string()]);
+        };
+        search = open + 1;
+        // `${…}` is a variable, not a brace expansion.
+        if open > 0 && chars.get(open - 1) == Some(&'$') {
+            continue;
+        }
+        let Some(close) = matching_brace(&chars, open) else { continue };
+        let inside: String = chars.get(open + 1..close).unwrap_or_default().iter().collect();
+        let mut alternatives = top_level_commas(&inside);
+        if alternatives.len() < 2 {
+            match brace_sequence(&inside, limit) {
+                Some(Some(sequence)) => alternatives = sequence,
+                Some(None) => continue,
+                None => return None,
+            }
+        }
+        break (open, close, alternatives);
+    };
+    let prefix: String = chars.get(..open).unwrap_or_default().iter().collect();
+    let rest: String = chars.get(close + 1..).unwrap_or_default().iter().collect();
+    let tails = expand_braces(&rest, limit)?;
+    let mut out = Vec::new();
+    for alternative in alternatives {
+        for middle in expand_braces(&alternative, limit)? {
+            for tail in &tails {
+                if out.len() >= limit {
+                    return None;
+                }
+                out.push(format!("{prefix}{middle}{tail}"));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The index of the `}` that closes the `{` at `open`.
+fn matching_brace(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in chars.iter().enumerate().skip(open) {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The parts of a brace's text between its top-level commas.
+fn top_level_commas(inside: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut depth = 0usize;
+    for c in inside.chars() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(last) = parts.last_mut() {
+            last.push(c);
+        }
+    }
+    parts
+}
+
+/// A brace sequence (`a..e`, `1..10`, `1..10..2`): `Some(Some(words))`, `Some(None)` when the text
+/// isn't one, and `None` when it has more than `limit` words.
+fn brace_sequence(inside: &str, limit: usize) -> Option<Option<Vec<String>>> {
+    let ends: Vec<&str> = inside.split("..").collect();
+    let (Some(from), Some(to)) = (ends.first(), ends.get(1)) else { return Some(None) };
+    if ends.len() > 3 {
+        return Some(None);
+    }
+    let step = match ends.get(2) {
+        Some(step) => match step.parse::<i64>() {
+            Ok(step) => step.unsigned_abs().max(1),
+            Err(_) => return Some(None),
+        },
+        None => 1,
+    };
+    let numeric = from.parse::<i64>().is_ok() && to.parse::<i64>().is_ok();
+    let mut from_chars = from.chars();
+    let mut to_chars = to.chars();
+    let (from, to) = match (from.parse::<i64>(), to.parse::<i64>(), from_chars.next(), from_chars.next(), to_chars.next(), to_chars.next()) {
+        (Ok(a), Ok(b), ..) => (a, b),
+        (_, _, Some(a), None, Some(b), None) if a.is_ascii() && b.is_ascii() => (i64::from(u32::from(a)), i64::from(u32::from(b))),
+        _ => return Some(None),
+    };
+    let count = from.abs_diff(to) / step + 1;
+    if count > u64::try_from(limit).unwrap_or(u64::MAX) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut at = from;
+    for _ in 0..count {
+        let word = if numeric { at.to_string() } else { u32::try_from(at).ok().and_then(char::from_u32).map(String::from).unwrap_or_default() };
+        out.push(word);
+        at = if from <= to { at.saturating_add_unsigned(step) } else { at.saturating_sub_unsigned(step) };
+    }
+    Some(Some(out))
+}
+
+/// A word with every brace group read as `*`.
+fn braces_as_wildcards(word: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for c in word.chars() {
+        match c {
+            '{' => {
+                if depth == 0 {
+                    out.push('*');
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => depth -= 1,
+            c if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// A command word that moves the shell to another folder (bash, cmd and PowerShell spellings).
@@ -949,20 +1186,33 @@ fn expand_home(word: &str, home: Option<&Path>) -> Option<PathBuf> {
 /// Whether a wildcard path (already resolved) may match `root` or something in it: each of its
 /// parts matches the folder's part at the same depth, or a `**` matches the rest. Its literal
 /// start inside the project doesn't count, as the project may sit inside the original's folder.
-fn glob_reaches(pattern: &Path, root: &Path, project: &Path) -> bool {
+/// This is by name; [`wildcard_opens`] follows what a wildcard matches on disk, links and a `..`
+/// after a wildcard included.
+fn glob_reaches(pattern: &Path, root: &Path, project: &Path, blind_case: bool) -> bool {
     let parts: Vec<String> = pattern.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    let literal: PathBuf = pattern.components().take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?', '['])).collect();
+    let literal: PathBuf = pattern.components().take_while(|c| !has_wildcard(&c.as_os_str().to_string_lossy())).collect();
     if really_inside(project, &literal) {
         return false;
     }
-    let fold = |s: &str| if cfg!(windows) { s.to_lowercase() } else { s.to_string() };
+    let mut steps = MAX_WILDCARD_STEPS;
     for (depth, dir) in root.components().enumerate() {
         let Some(part) = parts.get(depth) else { return false };
         if part == "**" {
             return true;
         }
-        if !wildcard_matches(&fold(part), &fold(&dir.as_os_str().to_string_lossy())) {
-            return false;
+        let dir = dir.as_os_str().to_string_lossy();
+        let matched = if has_wildcard(part) {
+            ShellPattern::of(part, blind_case).and_then(|pattern| pattern.matches(&dir, &mut steps))
+        } else if cfg!(windows) {
+            Some(part.to_lowercase() == dir.to_lowercase())
+        } else {
+            Some(*part == dir)
+        };
+        match matched {
+            Some(true) => {}
+            Some(false) => return false,
+            // Too long to match: what it matches isn't known.
+            None => return true,
         }
     }
     true
@@ -987,19 +1237,30 @@ struct BracketClass {
 }
 
 impl BracketClass {
+    /// Whether `c` may be matched, in any locale a shell may run in. What is certainly in the set
+    /// is read narrowly (code points, the C locale's classes); a locale may add to it (a letter
+    /// range taking in the other case), so a plain set also takes those, and a negated one counts
+    /// only what is certainly in it, since negating a widened set would match less.
     fn matches(&self, c: char) -> bool {
         // Named classes and ranges outside ASCII depend on the shell's locale: count them as a
         // match either way.
         if !c.is_ascii() && (!self.named.is_empty() || !self.ranges.is_empty()) {
             return true;
         }
-        let folded = |x: char| [x, x.to_ascii_lowercase(), x.to_ascii_uppercase()];
-        let inside = self.chars.contains(&c)
-            || self.named.iter().any(|class| class(c))
-            // Some locales order ranges by letter rather than by case: count both cases.
-            || self.ranges.iter().any(|(low, high)| folded(c).iter().any(|x| (low..=high).contains(&x)));
-        inside != self.negated
+        let certain = self.chars.contains(&c) || self.named.iter().any(|class| class(c)) || self.ranges.iter().any(|(low, high)| (*low..=*high).contains(&c));
+        if self.negated {
+            return !certain;
+        }
+        let folded = [c.to_ascii_lowercase(), c.to_ascii_uppercase()];
+        // Some locales order ranges by letter rather than by case: count both cases.
+        certain || self.ranges.iter().any(|(low, high)| folded.iter().any(|x| (low..=high).contains(&x)))
     }
+}
+
+/// A range whose ends are both digits, both lower-case or both upper-case letters, which every
+/// locale orders the same way inside; any other range is ordered by the locale.
+fn plain_range(low: char, high: char) -> bool {
+    [char::is_ascii_digit, char::is_ascii_lowercase, char::is_ascii_uppercase].iter().any(|kind| kind(&low) && kind(&high))
 }
 
 /// A POSIX named class (`[:alpha:]`), in the C locale.
@@ -1026,8 +1287,9 @@ fn named_class(name: &str) -> Option<fn(char) -> bool> {
 /// `None` when where it ends isn't certain: no closing `]`, a `[:`, `[=` or `[.` without its end
 /// (shells then read that `[` and `:` as members, so `l[[:i]nk` matches `link`), an unknown class
 /// name, or a range that ends in `[`. Where the end is certain but a part can't be read exactly (a
-/// complete equivalence class `[=e=]` or collating symbol `[.a.]`, a reversed range), the whole
-/// expression matches any one character, since what it matches decides what the check looks at.
+/// complete equivalence class `[=e=]` or collating symbol `[.a.]`, a reversed range, a range the
+/// locale orders such as `0-z`), the whole expression matches any one character, since what it
+/// matches decides what the check looks at.
 fn bracket_class(chars: &[char], start: usize) -> Option<(WildcardPiece, usize)> {
     let mut i = start;
     let negated = matches!(chars.get(i), Some('!' | '^'));
@@ -1070,7 +1332,7 @@ fn bracket_class(chars: &[char], start: usize) -> Option<(WildcardPiece, usize)>
             if end == '[' {
                 // A range ending in a class or symbol may end the expression elsewhere.
                 return None;
-            } else if c <= end {
+            } else if c <= end && plain_range(c, end) {
                 class.ranges.push((c, end));
             } else {
                 unsure = true;
@@ -1083,42 +1345,100 @@ fn bracket_class(chars: &[char], start: usize) -> Option<(WildcardPiece, usize)>
     }
 }
 
-/// Shell wildcard matching of one path part: `*` any run, `?` one character, and a complete
-/// bracket expression ([`bracket_class`]): named classes, a leading `]` and negation.
-fn wildcard_matches(pattern: &str, name: &str) -> bool {
+/// One part of a wildcard path as the system's shells may read it, read once and then matched
+/// against each name in a folder. On Windows it has two readings, since PowerShell reads
+/// brackets as a set and cmd as themselves, and a name matches if either does.
+struct ShellPattern {
+    readings: Vec<Vec<WildcardPiece>>,
+    fold_case: bool,
+}
+
+impl ShellPattern {
+    /// The part as this system's shells read it, ignoring case when `blind_case`; `None` when it
+    /// is longer than [`MAX_WILDCARD_PART`].
+    fn of(text: &str, blind_case: bool) -> Option<Self> {
+        Self::read(text, cfg!(windows), blind_case)
+    }
+
+    /// [`ShellPattern::of`] for a named system.
+    fn read(text: &str, windows: bool, blind_case: bool) -> Option<Self> {
+        if text.chars().count() > MAX_WILDCARD_PART {
+            return None;
+        }
+        let text = shell_pattern(text, windows);
+        let text = if blind_case { text.to_lowercase() } else { text };
+        let mut readings = vec![wildcard_pieces(&text, true)];
+        if windows && text.contains('[') {
+            readings.push(wildcard_pieces(&text, false));
+        }
+        Some(ShellPattern { readings, fold_case: windows || blind_case })
+    }
+
+    /// Whether `name` matches, spending `steps`; `None` once they run out.
+    fn matches(&self, name: &str, steps: &mut usize) -> Option<bool> {
+        let name: Vec<char> = if self.fold_case { name.to_lowercase().chars().collect() } else { name.chars().collect() };
+        for pieces in &self.readings {
+            if pieces_match(pieces, &name, steps)? {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+}
+
+/// The pieces of one wildcard part: `*` any run, `?` one character, and a complete bracket
+/// expression ([`bracket_class`]) when `brackets`. Where a shell may read the rest differently
+/// (a bracket expression whose end isn't certain, or bash's extended patterns `?(…)`, `*(…)`,
+/// `+(…)`, `@(…)` and `!(…)`), the rest of the part matches anything.
+fn wildcard_pieces(pattern: &str, brackets: bool) -> Vec<WildcardPiece> {
     let chars: Vec<char> = pattern.chars().collect();
-    let mut pat: Vec<WildcardPiece> = Vec::new();
+    let mut pieces: Vec<WildcardPiece> = Vec::new();
     let mut i = 0;
     while let Some(&c) = chars.get(i) {
         i += 1;
+        if matches!(c, '?' | '*' | '+' | '@' | '!') && chars.get(i) == Some(&'(') {
+            pieces.push(WildcardPiece::Run);
+            break;
+        }
         match c {
-            '*' => pat.push(WildcardPiece::Run),
-            '?' => pat.push(WildcardPiece::AnyOne),
-            '[' => match bracket_class(&chars, i) {
+            '*' => {
+                // A run of `*` matches what one does.
+                if !matches!(pieces.last(), Some(WildcardPiece::Run)) {
+                    pieces.push(WildcardPiece::Run);
+                }
+            }
+            '?' => pieces.push(WildcardPiece::AnyOne),
+            '[' if brackets => match bracket_class(&chars, i) {
                 Some((piece, next)) => {
-                    pat.push(piece);
+                    pieces.push(piece);
                     i = next;
                 }
                 // Where it ends isn't certain: the rest of the part may match anything.
                 None => {
-                    pat.push(WildcardPiece::Run);
+                    pieces.push(WildcardPiece::Run);
                     break;
                 }
             },
-            c => pat.push(WildcardPiece::Literal(c)),
+            c => pieces.push(WildcardPiece::Literal(c)),
         }
     }
+    pieces
+}
+
+/// Whether `name` matches `pieces`, one step for each character compared; `None` once `steps`
+/// run out.
+fn pieces_match(pieces: &[WildcardPiece], name: &[char], steps: &mut usize) -> Option<bool> {
     let one = |piece: &WildcardPiece, ch: char| match piece {
         WildcardPiece::AnyOne => true,
         WildcardPiece::Literal(c) => *c == ch,
         WildcardPiece::Class(class) => class.matches(ch),
         WildcardPiece::Run => false,
     };
-    let name: Vec<char> = name.chars().collect();
     let (mut p, mut n) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     while let Some(&ch) = name.get(n) {
-        match pat.get(p) {
+        *steps = steps.checked_sub(1)?;
+        match pieces.get(p) {
             Some(WildcardPiece::Run) => {
                 star = Some((p, n));
                 p += 1;
@@ -1133,11 +1453,18 @@ fn wildcard_matches(pattern: &str, name: &str) -> bool {
                     n = sn + 1;
                     star = Some((sp, sn + 1));
                 }
-                None => return false,
+                None => return Some(false),
             },
         }
     }
-    pat.get(p..).is_some_and(|rest| rest.iter().all(|piece| matches!(piece, WildcardPiece::Run)))
+    Some(pieces.get(p..).is_some_and(|rest| rest.iter().all(|piece| matches!(piece, WildcardPiece::Run))))
+}
+
+/// A POSIX shell's match of one wildcard part against a name, for tests.
+#[cfg(test)]
+fn wildcard_matches(pattern: &str, name: &str) -> bool {
+    let mut steps = usize::MAX;
+    ShellPattern::read(pattern, false, false).and_then(|pattern| pattern.matches(name, &mut steps)) == Some(true)
 }
 
 /// The host of an http(s) address, lower case, without a leading `www.`.
@@ -2417,7 +2744,9 @@ mod tests {
         std::fs::write(app.join("src/deep/a.rs"), "x").unwrap();
         let secret = app.join("src").join("deep");
         let lands = |p: &Path| p.starts_with(&secret);
-        let opens = |pattern: &str, mut looks: usize| wildcard_opens(&app.join(pattern), &lands, &mut looks);
+        let opens = |pattern: &str, looks: usize| {
+            wildcard_opens(&app.join(pattern), &lands, &mut WildcardBudget { looks, steps: MAX_WILDCARD_STEPS, blind_case: false })
+        };
         for pattern in ["src/deep/*", "src/*", "s*/deep/a.rs", "*/d*p/*.rs", "**/a.rs"] {
             assert!(opens(pattern, 1000), "{pattern}");
         }
@@ -2473,7 +2802,7 @@ mod tests {
         std::fs::write(game.join("file"), "x").unwrap();
         let w = Workspace::create(&dir.path().join("projects"), "g", "Recreate this game", TargetRef::Local { path: game.clone() }).unwrap();
         let app = w.app_dir();
-        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::create_dir_all(app.join("src").join("deep")).unwrap();
         std::fs::write(app.join("src").join("main.rs"), "x").unwrap();
         // A link to a folder beside the original, not to the original itself.
         std::os::unix::fs::symlink(&peer, app.join("link")).unwrap();
@@ -2488,6 +2817,23 @@ mod tests {
         {
             assert!(refused(command), "{command}");
         }
+        // A negated set isn't widened: in the C locale `[!A-Z]` is everything but capitals.
+        assert!(refused("cd l[!A-Z]nk && cat ../orig/file"));
+        assert!(refused("cd l[![:upper:]]nk && cat ../orig/file"));
+        // A `..` after a wildcard is applied to what it matched, through the link.
+        assert!(refused("cat l*/../orig/file"));
+        assert!(refused("cat ./l?nk/./../orig/file"));
+        // bash's braces and extended patterns, and dash's `.*`, which matches `..`.
+        assert!(refused("cat {li,x}nk/../orig/file"));
+        assert!(refused("cat l{h..j}nk/../orig/file"));
+        assert!(refused("shopt -s extglob; cat l@(i)nk/../orig/file"));
+        assert!(refused("cat l+(i)nk/../orig/file"));
+        assert!(refused("shopt -s nocaseglob; cat L*/../orig/file"));
+        assert!(!refused("cat L*/../orig/file"), "without it, bash and dash match case");
+        let up = vec![".*"; app.strip_prefix(dir.path()).unwrap().components().count()].join("/");
+        assert!(refused(&format!("cat {up}/orig/file")));
+        // A part longer than any name isn't matched against every name in a folder.
+        assert!(refused(&format!("cat {}/file", "*a".repeat(MAX_WILDCARD_PART))));
         // A folder the wildcard can't list now may be listable when it runs.
         let long = "x".repeat(300);
         assert!(refused(&format!("cat {long}/*/file")));
@@ -2507,6 +2853,11 @@ mod tests {
             "rm -rf build/*",
             "mkdir gen && cp src/* gen/ && ls gen/*",
             "cd l* && ls",
+            "cat src/*/../main.rs",
+            "cp src/{main,lib}.rs gen/",
+            "ls .* src/.*",
+            "for i in {1..5000}; do echo $i; done",
+            "cat src/l[!A-Z]b.rs",
         ] {
             assert!(!refused(command), "{command}");
         }
@@ -2528,6 +2879,31 @@ mod tests {
         for pattern in ["l[[=i=]]nk", "l[[.i.]]nk", "l[[:bogus:]]nk", "l[z-a]nk", "l[!z-a]nk", "l[[:i]nk", "l[[=i]nk", "l[[.i]nk", "l[a-[:alpha:]]nk"] {
             assert!(wildcard_matches(pattern, "link"), "{pattern}");
         }
+        // A negated set counts only what is certainly in it; a plain one also takes the other case.
+        for (pattern, name) in [("l[!A-Z]nk", "link"), ("l[![:upper:]]nk", "link"), ("l[!0-z]nk", "link"), ("l[!a-z]nk", "l\u{e9}nk"), ("l[A-Z]nk", "link")] {
+            assert!(wildcard_matches(pattern, name), "{pattern} {name}");
+        }
+        for (pattern, name) in [("l[!a-z]nk", "link"), ("l[![:lower:]]nk", "link"), ("l[!A-Z]nk", "lInk")] {
+            assert!(!wildcard_matches(pattern, name), "{pattern} {name}");
+        }
+        // bash's extended patterns match whatever follows them.
+        for pattern in ["l@(i)nk", "l+(i)nk", "l!(x)nk", "l?(i)nk", "l*(i)nk"] {
+            assert!(wildcard_matches(pattern, "link"), "{pattern}");
+        }
+        // Too long to read, and too much matching work, are refused rather than matched.
+        assert!(ShellPattern::of(&"*a".repeat(MAX_WILDCARD_PART), false).is_none());
+        let pattern = ShellPattern::read("*a*a*a*b", false, false).unwrap();
+        assert_eq!(pattern.matches(&"a".repeat(200), &mut 100), None);
+        assert_eq!(pattern.matches("aaab", &mut 100), Some(true));
+        // cmd reads brackets as themselves, PowerShell as a set: either may match.
+        let windows = ShellPattern::read("l[i]nk", true, false).unwrap();
+        assert_eq!((windows.matches("l[i]nk", &mut 100), windows.matches("LINK", &mut 100)), (Some(true), Some(true)));
+        // Brace expansion as bash does it; too many words read each brace as `*`.
+        assert_eq!(brace_words("{li,x}nk"), ["link", "xnk"]);
+        assert_eq!(brace_words("l{h..j}nk/{a,b{c,d}}"), ["lhnk/a", "lhnk/bc", "lhnk/bd", "link/a", "link/bc", "link/bd", "ljnk/a", "ljnk/bc", "ljnk/bd"]);
+        assert_eq!(brace_words("x{1..9..4}"), ["x1", "x5", "x9"]);
+        assert_eq!(brace_words("${HOME}/{}"), ["${HOME}/{}"]);
+        assert_eq!(brace_words("f{1..100000}"), ["f*"]);
         // cmd matches `lnk.*` to a name with no extension; a POSIX shell doesn't.
         assert!(wildcard_matches(&shell_pattern("lnk.*", true), "lnk"));
         assert!(wildcard_matches(&shell_pattern("LNK.*", true), "lnk.txt"));
