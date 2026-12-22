@@ -700,34 +700,45 @@ fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> b
         while glued.is_none() && tokens.get(i).and_then(Option::as_deref).is_some_and(|t| (t.starts_with('-') && t != "-") || t.eq_ignore_ascii_case("/d")) {
             i += 1;
         }
-        let target = match glued.or_else(|| tokens.get(i).and_then(Option::as_deref)) {
+        let targets: Vec<PathBuf> = match glued.or_else(|| tokens.get(i).and_then(Option::as_deref)) {
             Some("-") => continue,
-            Some(dir) => expand_home(dir, home.as_deref()),
+            Some(dir) => {
+                // As written (dash) and as bash expands its braces, before `~`.
+                let mut written = vec![dir.to_string()];
+                if dir.contains('{') {
+                    let Some(words) = brace_words(dir) else { return true };
+                    written.extend(words.into_iter().filter(|word| word != dir));
+                }
+                written.iter().filter_map(|word| expand_home(word, home.as_deref())).collect()
+            }
             // `cd` alone goes home.
-            None => home.clone(),
+            None => home.clone().into_iter().collect(),
         };
-        let Some(target) = target else { continue };
-        let target = target.to_string_lossy();
-        // Where the system opens the path, and where the shell's own `cd` (which reads `..` off
-        // the text first) puts it.
-        let mut moved: Vec<PathBuf> = folders.iter().flat_map(|f| [resolve_as_opened(f, &target), resolve(f, &target)]).flatten().collect();
-        if has_wildcard(&target) {
-            // The shell moves to what the wildcard matches, through any link it matches, so the
-            // paths after it are opened from there.
-            for folder in folders.clone() {
-                match wildcard_folders(&folder.join(&*target), &mut budget) {
-                    Some(matched) => moved.extend(matched),
-                    None => return true,
+        // Each target is read from the folders before this `cd`.
+        let before = folders.clone();
+        for target in targets {
+            let target = target.to_string_lossy();
+            // Where the system opens the path, and where the shell's own `cd` (which reads `..`
+            // off the text first) puts it.
+            let mut moved: Vec<PathBuf> = before.iter().flat_map(|f| [resolve_as_opened(f, &target), resolve(f, &target)]).flatten().collect();
+            if has_wildcard(&target) {
+                // The shell moves to what the wildcard matches, through any link it matches, so
+                // the paths after it are opened from there.
+                for folder in &before {
+                    match wildcard_folders(&folder.join(&*target), &mut budget) {
+                        Some(matched) => moved.extend(matched),
+                        None => return true,
+                    }
                 }
             }
-        }
-        for m in moved {
-            if !folders.contains(&m) {
-                folders.push(m);
+            for m in moved {
+                if !folders.contains(&m) {
+                    folders.push(m);
+                }
             }
-        }
-        if folders.len() > MAX_COMMAND_FOLDERS {
-            return true;
+            if folders.len() > MAX_COMMAND_FOLDERS {
+                return true;
+            }
         }
     }
     if folders.iter().any(|f| lands(f)) {
@@ -2891,6 +2902,12 @@ mod tests {
         // A `cd` to a wildcard goes through the link it matches, so `..` lands beside it.
         assert!(refused("cd l* && cat ../orig/file"));
         assert!(refused("cd /nowhere-at-all || cd l?nk; cat ../orig/file"));
+        // bash expands a `cd` target's braces too, and a wildcard after them.
+        std::os::unix::fs::symlink(&peer, app.join("l1nk")).unwrap();
+        assert!(refused("cd l{1..1}nk && cat ../orig/file"));
+        assert!(refused("cd {l,x}1* && cat ../orig/file"));
+        // More folders than the check follows are refused, braces included.
+        assert!(refused("cd src/{a..z}{a..i} && ls"));
         // Bracket expressions are read whole: named classes, a leading `]`, negation.
         for command in
             ["cd l[[:alpha:]]nk && cat ../orig/file", "cd l[]i]nk && cat ../orig/file", "cd l[!x]nk && cat ../orig/file", "cd l[[:i]nk && cat ../orig/file"]
@@ -2935,6 +2952,8 @@ mod tests {
             "rm -rf build/*",
             "mkdir gen && cp src/* gen/ && ls gen/*",
             "cd l* && ls",
+            "cd {src,} && cat main.rs",
+            "cd s{r..r}c && cat main.rs",
             "cat src/*/../main.rs",
             "cp src/{main,lib}.rs gen/",
             "ls .* src/.*",
