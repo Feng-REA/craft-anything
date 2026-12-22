@@ -58,7 +58,7 @@ pub struct RustSymbols {
     pub rust_v0: usize,
     /// No Rust-mangled names at all (stripped, or names kept in a separate debug file).
     pub stripped: bool,
-    /// Leading path component of demangled names, by frequency.
+    /// The crates the names are from, by frequency.
     pub crates: Vec<Counted>,
     pub samples: Vec<SymbolSample>,
 }
@@ -379,9 +379,12 @@ fn rust_symbols(bin: &Binary) -> RustSymbols {
             out.rust_legacy += 1;
         }
         let short = format!("{d:#}");
-        let krate = short.trim_start_matches('<').split("::").next().unwrap_or("").to_string();
-        let is_std = STD_CRATES.contains(&krate.as_str());
-        bump(&mut crates, krate);
+        let krate = v0_crate(name).or_else(|| first_crate(&short).map(str::to_string));
+        // Only the standard library has methods on types that belong to no crate, such as `<u8>::pow`.
+        let is_std = krate.as_deref().is_none_or(|k| STD_CRATES.contains(&k));
+        if let Some(k) = krate {
+            bump(&mut crates, k);
+        }
         let sample = SymbolSample { mangled: name.to_string(), demangled: short };
         if !is_std && out.samples.len() < 40 {
             out.samples.push(sample);
@@ -393,6 +396,38 @@ fn rust_symbols(bin: &Binary) -> RustSymbols {
     out.stripped = out.rust_legacy + out.rust_v0 == 0;
     out.crates = ranked(crates);
     out
+}
+
+/// The crate a v0 name's path starts in (RFC 2603). For a method that is the crate with its `impl`,
+/// whatever type it is on. None for a trait's default method, whose name starts with the type.
+fn v0_crate(name: &str) -> Option<String> {
+    // A number like `s1c_` tells two of the same name apart.
+    fn past_number(s: &str) -> &str {
+        s.strip_prefix('s').and_then(|s| s.split_once('_')).map_or(s, |(_, rest)| rest)
+    }
+    let mut path = name.trim_start_matches('_').strip_prefix('R')?;
+    loop {
+        let (kind, rest) = path.split_at_checked(1)?;
+        path = match kind {
+            "N" => rest.get(1..)?,
+            "I" => rest,
+            "M" | "X" => past_number(rest),
+            "C" => {
+                let id = past_number(rest).trim_start_matches('u');
+                let (len, text) = id.split_at_checked(id.find(|c: char| !c.is_ascii_digit())?)?;
+                let after = text.strip_prefix('_').unwrap_or(text).get(len.parse().ok()?..)?;
+                let root = path.strip_suffix(after)?;
+                return rustc_demangle::try_demangle(&format!("_R{root}")).ok().map(|name| format!("{name:#}"));
+            }
+            _ => return None,
+        };
+    }
+}
+
+/// The first crate a demangled name mentions: `t` in `<u8 as t::Go>::go`.
+fn first_crate(name: &str) -> Option<&str> {
+    let before = name.get(..name.find("::")?)?;
+    before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().filter(|word| !word.is_empty())
 }
 
 /// The cargo-auditable `.dep-v0` section: `Ok(None)` when absent.
@@ -490,6 +525,47 @@ mod tests {
         assert!(r.symbols.stripped);
     }
 
+    fn sym(name: &str) -> crate::Symbol {
+        crate::Symbol {
+            name: name.into(),
+            demangled: None,
+            addr: 0,
+            size: 0,
+            kind: crate::SymbolKind::Function,
+            global: true,
+            weak: false,
+            defined: true,
+            dynamic: false,
+        }
+    }
+
+    /// Names from a program `t` of a few lines, whose trait `Go` is on `u8` and `[u16]`.
+    #[test]
+    fn a_symbol_counts_for_the_crate_it_is_from() {
+        let own = [
+            "_RNvCs9iLEuQrSxnw_1t4main",
+            "_RNvMs0_Cs9iLEuQrSxnw_1tNtB5_3Foo3new",
+            "_RNvXCs9iLEuQrSxnw_1thNtB2_2Go2go",
+            "_RNCNvXs_Cs9iLEuQrSxnw_1tStNtB6_2Go2go0B6_",
+            "_RNvYhNtCs9iLEuQrSxnw_1t2Go5twiceB5_",
+            "_ZN28_$LT$u8$u20$as$u20$t..Go$GT$2go17he23b8d7588f2a3a0E",
+            "_ZN39_$LT$$u5b$u16$u5d$$u20$as$u20$t..Go$GT$2go28_$u7b$$u7b$closure$u7d$$u7d$17hfaa6665d779b488aE",
+        ];
+        let cores = [
+            "_RNvMNtNtCsjIpoRzUjyHQ_4core4char7methodsc8to_digitCs9iLEuQrSxnw_1t",
+            "_RNvXs1g_NtCsjIpoRzUjyHQ_4core3fmtRNtCs9iLEuQrSxnw_1t3FooNtB6_5Debug3fmtBy_",
+            "_ZN42_$LT$$RF$T$u20$as$u20$core..fmt..Debug$GT$3fmt17h5d9f629dc854ebf9E",
+        ];
+        // `Go` on `Option<u8>`, in a program compiled as `café`.
+        let accented = "_RNvXs_Cs2HKaIbAj49h_u7caf_dmaINtNtCsjIpoRzUjyHQ_4core6option6OptionhENtB4_2Go2go";
+        let mut bin = Binary::raw(crate::Arch::X86_64, 0, 0, 0);
+        bin.symbols = cores.iter().chain(&own).chain([&accented]).map(|name| sym(name)).collect();
+        let symbols = inspect(&[], Some(&bin)).symbols;
+        let crates: Vec<_> = symbols.crates.iter().map(|c| (c.value.as_str(), c.count)).collect();
+        assert_eq!(crates, [("t", own.len()), ("core", cores.len()), ("caf\u{e9}", 1)]);
+        assert!(symbols.samples.iter().map(|s| s.mangled.as_str()).eq(own.into_iter().chain([accented]).chain(cores)), "the program's own come first");
+    }
+
     #[test]
     fn symbols_and_auditable_section() {
         let json = br#"{"format":1,"packages":[{"name":"app","version":"0.1.0","source":"local","dependencies":[1],"root":true},{"name":"serde","version":"1.0.193","source":"crates.io"}]}"#;
@@ -500,17 +576,6 @@ mod tests {
         if let Some(s) = bin.sections.first_mut() {
             s.name = ".dep-v0".into();
         }
-        let sym = |name: &str| crate::Symbol {
-            name: name.into(),
-            demangled: None,
-            addr: 0,
-            size: 0,
-            kind: crate::SymbolKind::Function,
-            global: true,
-            weak: false,
-            defined: true,
-            dynamic: false,
-        };
         bin.symbols = vec![
             sym("_ZN4core9panicking5panic17h0123456789abcdefE"),
             sym("_ZN5myapp6config4load17hfedcba9876543210E"),
