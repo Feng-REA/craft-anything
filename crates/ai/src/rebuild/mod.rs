@@ -983,15 +983,21 @@ impl Worker {
     /// replace what was asked for after it, and one already asked for keeps its first time, so what
     /// was written since still counts.
     fn ask_for_stack<'a>(&self, ws: &mut Workspace, requests: impl Iterator<Item = (&'a str, std::time::SystemTime)>) {
-        let named = requests.filter_map(|(text, at)| Some((at, self.kinds.named(text, &ws.manifest.target)?)));
-        let Some((at, stack)) = named.max_by_key(|(at, _)| *at) else { return };
-        let at_ms = at.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        match &mut ws.manifest.asked_stack {
-            Some(asked) if asked.last_ms > at_ms => return,
-            Some(asked) if asked.stack == stack => asked.last_ms = at_ms,
-            asked => *asked = Some(AskedStack { stack: stack.to_string(), at_ms, last_ms: at_ms }),
+        let ms = |time: std::time::SystemTime| time.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let mut changed = false;
+        for (text, at) in requests {
+            let Some(stack) = self.kinds.named(text, &ws.manifest.target) else { continue };
+            let last_ms = ms(at);
+            // A request from before they had a time: what is there now was there before it.
+            let at_ms = if last_ms == 0 { ms(std::time::SystemTime::now()) } else { last_ms };
+            match &mut ws.manifest.asked_stack {
+                Some(asked) if asked.last_ms > last_ms => continue,
+                Some(asked) if asked.stack == stack => asked.last_ms = last_ms,
+                asked => *asked = Some(AskedStack { stack: stack.to_string(), at_ms, last_ms }),
+            }
+            changed = true;
         }
-        if let Err(e) = ws.save() {
+        if changed && let Err(e) = ws.save() {
             // Only the error's code: its message can name the project's folder.
             log::warn!("Saving the stack that was asked for failed: {:?}", e.code);
         }
@@ -1004,7 +1010,12 @@ impl Worker {
     /// files anyway, which is then what's in the folder.
     fn pick_up_asked_stack(&self, ws: &mut Workspace, opts: &RunOptions) {
         let earlier = ws.manifest.asked_stack.clone();
-        self.ask_for_stack(ws, opts.message.iter().map(|m| (m.as_str(), opts.asked)));
+        if opts.carried_notes.is_empty() {
+            self.ask_for_stack(ws, opts.message.iter().map(|m| (m.as_str(), opts.asked)));
+        } else {
+            // The message is these notes, joined; each has its own time.
+            self.ask_for_stack(ws, opts.carried_notes.iter().map(|c| (c.note.shown.as_str(), c.note.added.unwrap_or(opts.asked))));
+        }
         // A request that is new has nothing to show yet, whatever the times of the files say.
         if let Some(asked) = earlier.filter(|e| ws.manifest.asked_stack.as_ref().is_some_and(|a| a.at_ms == e.at_ms)) {
             let before = stacks::language_files_before(&ws.app_dir(), asked.at_ms);

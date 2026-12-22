@@ -71,9 +71,13 @@ fn rust_build(dir: &Path) -> Workspace {
     ws
 }
 
+fn run(root: &Path, message: Option<&str>, turns: &[Turn], cut_off: bool) -> Workspace {
+    run_with(root, &RunOptions { message: message.map(str::to_string), ..RunOptions::default() }, turns, cut_off)
+}
+
 /// One run that ends without being told to the project, as when the app is killed; the project as
 /// it was left on disk.
-fn run(root: &Path, message: Option<&str>, turns: &[Turn], cut_off: bool) -> Workspace {
+fn run_with(root: &Path, opts: &RunOptions, turns: &[Turn], cut_off: bool) -> Workspace {
     let mut ws = Workspace::open(root).unwrap();
     let progress = root.join(BUILD_PROGRESS_FILE);
     let _ = std::fs::remove_file(&progress);
@@ -100,8 +104,7 @@ fn run(root: &Path, message: Option<&str>, turns: &[Turn], cut_off: bool) -> Wor
         },
         options: Default::default(),
     };
-    let opts = RunOptions { message: message.map(str::to_string), ..RunOptions::default() };
-    let error = worker.run(&mut ws, entry, Some(api), None, super::super::KeptHistory::default(), &opts).unwrap_err();
+    let error = worker.run(&mut ws, entry, Some(api), None, super::super::KeptHistory::default(), opts).unwrap_err();
     let expected = if cut_off { "fixture sign-in" } else { "build-progress.json" };
     assert!(error.message.contains(expected), "the run ended another way: {error:?}");
     Workspace::open(root).unwrap()
@@ -185,4 +188,57 @@ fn an_older_note_does_not_replace_a_newer_request() {
         let m = run(&ws.root, Some("Rewrite it in Python"), turns, false).manifest;
         assert_eq!(m.stack, "Python", "asked for before the note: {before_the_note}");
     }
+}
+
+/// Notes a stopped run left are sent as one message. Each counts from when it was written: the
+/// newest that names a stack wins, unless the person has asked for another one since. One that asks
+/// for the same again doesn't make the first one newer.
+#[test]
+fn notes_sent_as_one_message_keep_their_times() {
+    let ago = |minutes: u64| SystemTime::now() - Duration::from_secs(minutes * 60);
+    let ms = |time: SystemTime| time.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let python = AskedStack { stack: "Python".into(), at_ms: ms(ago(30)), last_ms: ms(ago(30)) };
+    const GO: &[&str] = &["go.mod"];
+    let cases =
+        [(None, vec![("Rewrite it in Python", 60), ("No, rewrite it in Go", 50)], GO, "Go"), (Some(python), vec![("Rewrite it in Go", 60)], MOVED, "Python")];
+    for (pending, notes, files, stack) in cases {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = rust_build(d.path());
+        ws.manifest.asked_stack = pending;
+        ws.save().unwrap();
+        let left = |words: &str, minutes| notes::Left { text: words.into(), shown: words.into(), pictures: Vec::new(), added: Some(ago(minutes)) };
+        let opts = RunOptions {
+            message: Some(notes.iter().map(|(words, _)| *words).collect::<Vec<_>>().join("\n\n")),
+            carried_notes: notes.iter().map(|(words, minutes)| notes::Carried { id: 91, note: left(words, *minutes) }).collect(),
+            ..RunOptions::default()
+        };
+        assert_eq!(run_with(&ws.root, &opts, &[(files, None)], false).manifest.stack, stack, "{notes:?}");
+    }
+    // When each language was asked for, as the build keeps it.
+    for (notes, first) in [(&["Python", "Python"][..], 0), (&["Python", "Go", "Python"][..], 2)] {
+        let d = tempfile::tempdir().unwrap();
+        let ws = rust_build(d.path());
+        let at: Vec<_> = (0..notes.len() as u64).map(|n| ago(60 - n)).collect();
+        let note = |n: usize| notes::Left { text: notes[n].into(), shown: format!("Rewrite it in {}", notes[n]), pictures: Vec::new(), added: Some(at[n]) };
+        let opts = RunOptions {
+            message: Some("notes".into()),
+            carried_notes: (0..notes.len()).map(|n| notes::Carried { id: 91, note: note(n) }).collect(),
+            ..RunOptions::default()
+        };
+        let asked = run_with(&ws.root, &opts, &[(NOTHING, None)], true).manifest.asked_stack.unwrap();
+        assert_eq!((asked.stack.as_str(), asked.at_ms, asked.last_ms), ("Python", ms(at[first]), ms(at[notes.len() - 1])), "{notes:?}");
+    }
+}
+
+/// A request that waited in the queue since a version that kept no time isn't met by files that
+/// were there before it.
+#[test]
+fn a_request_without_a_time_is_not_met_by_a_file_that_was_there() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = rust_build(d.path());
+    write_at(&ws.app_dir().join("main.py"), SystemTime::now() - Duration::from_secs(3600));
+    let opts = RunOptions { message: Some("Rewrite it in Python".into()), asked: SystemTime::UNIX_EPOCH, ..RunOptions::default() };
+    run_with(&ws.root, &opts, &[(NOTHING, None)], true);
+    assert_eq!(run(&ws.root, Some("Go on"), &[(NOTHING, None)], false).manifest.stack, "Rust (console)");
+    assert_eq!(run(&ws.root, Some("Go on"), &[(MOVED, None)], false).manifest.stack, "Python");
 }
