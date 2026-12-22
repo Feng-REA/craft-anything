@@ -1102,6 +1102,26 @@ impl<'a> D<'a> {
         self.push(N::Global { prefix, inner: Box::new(conf), suffix: String::new() })
     }
 
+    /// `MX` and a letter: the descriptor of a place other types are declared in. `MXM` is a
+    /// module's, `MXE` an extension's, and `MXX` stands for a function or a private declaration.
+    /// `swift-demangle` refuses a generic type with its arguments, another global, or the name of a
+    /// local declaration (which holds a NUL here) without the type it names, as the place.
+    fn context_descriptor(&mut self) -> R<()> {
+        if matches!(self.stack.last(), Some(N::Ident(name)) if name.contains('\u{0}')) {
+            return Err("context descriptor of a name".into());
+        }
+        let (prefix, context) = match self.next()? {
+            b'M' => ("module descriptor", self.witness_module()?),
+            b'E' => ("extension descriptor", self.pop_context()?),
+            b'X' => ("anonymous descriptor", self.pop_context()?),
+            _ => return Err("unsupported context descriptor".into()),
+        };
+        if matches!(context, N::Bound { .. }) {
+            return Err("context descriptor of a type with arguments".into());
+        }
+        self.push(N::Global { prefix: prefix.into(), inner: Box::new(context), suffix: String::new() })
+    }
+
     fn witness_module(&mut self) -> R<N> {
         match self.pop()? {
             N::Ident(name) => Ok(N::Module(name)),
@@ -1812,6 +1832,7 @@ impl<'a> D<'a> {
                 let kind = self.next()?;
                 let p = match kind {
                     b'a' => "type metadata accessor for",
+                    b'b' => "canonical specialized generic type metadata accessor for",
                     b'n' => "nominal type descriptor for",
                     b'N' => "noncanonical specialized generic type metadata for",
                     b'm' => "metaclass for",
@@ -1827,11 +1848,16 @@ impl<'a> D<'a> {
                     b'u' => "method lookup function for",
                     b'V' => "property descriptor for",
                     b'c' => "protocol conformance descriptor for",
+                    b'g' => "opaque type descriptor accessor for",
+                    b'h' => "opaque type descriptor accessor impl for",
                     b'j' => "opaque type descriptor accessor key for",
-                    b'X' => "extension descriptor for",
+                    b'k' => "opaque type descriptor accessor var for",
+                    b'X' => return self.context_descriptor(),
                     b'z' => "flag for loading of canonical specialized generic type metadata for",
                     b'K' => "metadata instantiation cache for",
-                    b'D' => "demangling cache variable for type metadata for",
+                    b'D' | b'd' => "demangling cache variable for type metadata for",
+                    b'R' => "mangled name ref for type metadata for",
+                    b'M' => "specialized generic metaclass for",
                     b'F' => "reflection metadata field descriptor",
                     b'A' => "reflection metadata associated type descriptor",
                     b'P' => "generic type metadata pattern for",
@@ -1844,8 +1870,11 @@ impl<'a> D<'a> {
                 };
                 // These describe one type, so the operand must be a whole type, as for a value
                 // witness: a module, a function, a conformance or another global is not one.
-                if matches!(kind, b'D' | b'F' | b'P' | b'B' | b'U' | b't' | b's') {
-                    if matches!(self.stack.last(), Some(N::Global { .. } | N::Entity { .. } | N::Conformance { .. } | N::Extension { .. })) {
+                if matches!(kind, b'D' | b'd' | b'R' | b'b' | b'M' | b'F' | b'P' | b'B' | b'U' | b't' | b's') {
+                    if matches!(
+                        self.stack.last(),
+                        Some(N::Global { .. } | N::Entity { .. } | N::Conformance { .. } | N::Extension { .. } | N::OpaqueDecl(_) | N::Variadic(_))
+                    ) {
                         return Err("metadata of a non-type".into());
                     }
                     let ty = self.pop_type()?;
