@@ -95,8 +95,9 @@ fn wanted(kinds: &KindRegistry, m: &Manifest) -> Option<(Built, Why)> {
     if cx.says(DESKTOP_WORDS) {
         return Some((Built::Program, Why::Request));
     }
-    // The request's own words, without the target or stack: "a website" is the website kind.
-    if kinds.detect(&m.request, &TargetRef::None, "").is_some_and(|k| k.id() == WebsiteKind::ID) {
+    // The request's own words, without the target or stack. The website kind is asked directly:
+    // in "a website for my game" the game kind scores higher, and what's asked for is a website.
+    if WebsiteKind.detect(&DetectCx::new(&m.request, &TargetRef::None, "")).is_some() {
         return Some((Built::Site, Why::Request));
     }
     if let Some(b) = stack_builds(&m.stack) {
@@ -161,6 +162,9 @@ mod tests {
     #[test]
     fn a_website_request_opens_the_page() {
         let (_d, ws) = both("Make a website for my bakery", "Builder's choice", TargetRef::None);
+        assert_eq!(opened(&ws).unwrap(), Opens { opens: Built::Site, other: Some(Built::Program), why: Why::Request });
+        // Another kind's word beside it doesn't hide it, whatever the build ended up with.
+        let (_d, ws) = both("Make a website for my game", "Unity", TargetRef::None);
         assert_eq!(opened(&ws).unwrap(), Opens { opens: Built::Site, other: Some(Built::Program), why: Why::Request });
         let (_d, ws) = both("Make it in Next.js", "Next.js + TypeScript", TargetRef::None);
         assert_eq!(opened(&ws).unwrap(), Opens { opens: Built::Site, other: Some(Built::Program), why: Why::NamedStack });
