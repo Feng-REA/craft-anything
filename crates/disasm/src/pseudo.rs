@@ -1234,7 +1234,11 @@ impl Lifter<'_> {
         match src.kind {
             Kind::Cmp => {
                 if matches!(c, Cond::Sign | Cond::NotSign) {
-                    format!("{a} - {b} {op} 0")
+                    // C subtracts bytes and words as 32-bit numbers; the sign is that of the byte or word.
+                    match src.ops.first().map(x86_width) {
+                        Some(n @ (1 | 2)) if self.mode.is_x86() => format!("(int{}_t)({a} - {b}) {op} 0", 8 * n),
+                        _ => format!("{a} - {b} {op} 0"),
+                    }
                 } else {
                     format!("{a} {op} {b}{unsigned}")
                 }
@@ -2016,6 +2020,9 @@ mod tests {
             (&[0x81, 0xff, 0x18, 0xfc, 0xff, 0xff, 0x0f, 0x97, 0xc0, 0xc3], &["al = edi > 0xfffffc18 /* unsigned */;"]),
             // cmp r9w, 0x8000; setl al; ret
             (&[0x66, 0x41, 0x81, 0xf9, 0x00, 0x80, 0x0f, 0x9c, 0xc0, 0xc3], &["al = r9w < -0x8000;"]),
+            // cmp byte [rdi], 0x80; sets al; ret, and cmp edi, esi; setns al; ret
+            (&[0x80, 0x3f, 0x80, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int8_t)(*(int8_t*)(rdi) - -0x80) < 0;"]),
+            (&[0x39, 0xf7, 0x0f, 0x99, 0xc0, 0xc3], &["al = edi - esi >= 0;"]),
             // test dil, 0x80; sets al; ret
             (&[0x40, 0xf6, 0xc7, 0x80, 0x0f, 0x98, 0xc0, 0xc3], &["al = (dil & -0x80) < 0;"]),
             // cmp edi, esi; lock adc [rcx], eax; ret
