@@ -3348,6 +3348,11 @@ Owner: open · Status: in progress
       — claimed: muraa-p, branch feature/r3.11-standalone-pyz
 - [x] Collect native function evidence from every body block and infer parameters from its actual entry block.
       — claimed: Afloat16, branch bugfix/r3.11-native-function-block-evidence-20261110
+- [x] A tail call is listed at the instruction that leaves the function. The list of what a function
+      calls, its call graph and the paths between functions gave the end of the function instead,
+      which is another place when the function has more code after the jump, and never the jump
+      itself.
+      — claimed: haranishi, branch bugfix/r3.11-tail-call-site
 - [x] Discard stale overran-function cross-references once function boundaries settle while maintaining a strict global `max_xrefs` cap in function discovery order and backfilling clipped slots cleanly.
       — claimed: Plastic-time, branch bugfix/r3.11-overran-function-xrefs
 - [x] Resolve known library argument counts across ELF symbol-version (`@GLIBC_…`, `@@GLIBC_…`) and Darwin symbol-variant (`$UNIX2003`, `$INODE64`) suffixes when lifting imported calls to pseudo-C.
