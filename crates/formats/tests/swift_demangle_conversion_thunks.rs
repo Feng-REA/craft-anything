@@ -166,6 +166,7 @@ fn a_lowered_function_type_without_its_parts_is_invalid() {
         "$sIegy_D",           // a parameter without its type
         "$sSiIeg_D",          // a type without its letter
         "$s4main1fyyFIegy_D", // a function in place of a type
+        "$sSidIegy_D",        // the type of a variadic parameter, outside a tuple
         "$sSiSSIegoy_D",      // a parameter after a result
         "$sSiIegyTw_D",       // marks in the wrong order
         "$sSiIegY_D",         // a yield that isn't said to be passed in any way
@@ -183,13 +184,16 @@ fn a_lowered_function_type_without_its_parts_is_invalid() {
 }
 
 /// A short symbol can ask for a very long text. Each type of the first one holds the one before it
-/// twice, the second passes a long name 257 times, and the third is a tuple of 513 long types.
+/// twice, the second passes a long name 257 times, the third is a tuple of 513 long types, and the
+/// fourth has two signatures with a long name 128 times in each.
 #[test]
 fn a_lowered_function_type_that_expands_too_much_is_invalid() {
     let doubling: String = ('A'..='N').map(|before| format!("SayA2{before}Iegyy_G")).collect();
     let passed = format!("4main1000{}VA64CA64CA64CA64CIeg{}_D", "a".repeat(1000), "y".repeat(257));
     let tuple = format!("Say{}Ieg{}_G_{}t", "Si".repeat(100), "y".repeat(100), "A64A".repeat(8));
-    for code in [format!("SayIeg_G{doubling}"), passed, tuple] {
+    let long = format!("4main1000{}V_A64CA64CtRszl", "a".repeat(1000));
+    let signatures = format!("{long}AC_A64CA64CtRszlySiIsg_D");
+    for code in [format!("SayIeg_G{doubling}"), passed, tuple, signatures] {
         assert_eq!(demangle(&format!("$s{code}")).reason.as_deref(), Some("symbol expands too much"), "{code}");
     }
 }

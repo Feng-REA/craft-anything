@@ -851,7 +851,7 @@ impl<'a> D<'a> {
         }
         for (word, sig) in [("", own), ("@substituted ", pattern)] {
             if let Some(sig) = sig {
-                text.push_str(&format!("{word}{} ", render(&sig, 0)));
+                text.push_str(&format!("{word}{} ", self.copied(render(&sig, 0))?));
             }
         }
         text.push_str(&format!("({}) -> {sending}({})", params.join(", "), results.join(", ")));
@@ -863,10 +863,17 @@ impl<'a> D<'a> {
         self.push(N::Attributed { text: "", inner: Box::new(N::Builtin(text)), wrapped: true })
     }
 
-    /// A type of a lowered function type, as printed. Its text is copied into the function type's, so
-    /// it counts towards what the symbol may expand to.
+    /// A type of a lowered function type, as printed.
     fn lowered_type(&mut self) -> R<String> {
-        let text = render(&self.witness_type()?, 0);
+        match self.witness_type()? {
+            N::Variadic(_) => Err("a variadic parameter's type stands alone".into()),
+            ty => self.copied(render(&ty, 0)),
+        }
+    }
+
+    /// Text that is copied into the lowered function type's, which counts towards what the symbol may
+    /// expand to.
+    fn copied(&mut self, text: String) -> R<String> {
         self.budget = self.budget.checked_sub(text.len()).ok_or("symbol expands too much")?;
         Ok(text)
     }
