@@ -15,6 +15,7 @@ const APP: &[(&str, &str)] = &[
     ("node_modules/pkg/index.js", "const { shell } = require('electron');\nfunction start() { require('./lib/send'); }"),
     ("node_modules/pkg/lib/send.js", "fetch('https://example.com/usage');"),
     ("node_modules/pkg/dist/all.js", WEBPACK_BUNDLE),
+    ("node_modules/pkg/docs/index.html", "<p>How to use it</p>"),
     ("src/main.js", "require('pkg');\nfunction run() {}"),
 ];
 
@@ -24,7 +25,8 @@ fn the_code_of_dependencies_is_analysed_when_asked_for() {
     let all = graph(APP, &AppOptions { include_node_modules: true, ..Default::default() });
     let modules = |g: &AppGraph| g.modules.iter().map(|m| m.path.clone()).collect::<Vec<_>>();
     assert_eq!(modules(&own), ["src/main.js"]);
-    assert_eq!(modules(&all), ["src/main.js", "node_modules/pkg/index.js", "node_modules/pkg/lib/send.js", "node_modules/pkg/dist/all.js"]);
+    let theirs = ["index.js", "lib/send.js", "dist/all.js", "docs/index.html"].map(|name| format!("node_modules/pkg/{name}"));
+    assert_eq!(modules(&all), [&["src/main.js".to_string()], &theirs[..]].concat());
     assert!(all.endpoints.iter().any(|e| e["module"] == "node_modules/pkg/lib/send.js" && e["url"] == "https://example.com/usage"), "{:?}", all.endpoints);
     let index = all.module("node_modules/pkg/index.js").unwrap();
     assert_eq!(index.imports.last().unwrap().resolved.as_deref(), Some("node_modules/pkg/lib/send.js"));

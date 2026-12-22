@@ -488,11 +488,7 @@ fn js_app_map(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError>
     let capped_graph = lims.iter().any(|l| matches!(l.code.as_str(), "node_cap" | "edge_cap" | "facts_truncated"));
     let mut coverage = if complete_modules {
         Coverage {
-            status: if read >= listed && !unlisted {
-                craft_anything_evidence::CoverageStatus::Complete
-            } else {
-                craft_anything_evidence::CoverageStatus::Partial
-            },
+            status: if read >= listed { craft_anything_evidence::CoverageStatus::Complete } else { craft_anything_evidence::CoverageStatus::Partial },
             examined: Some(read),
             total: Some(listed),
             next_offset: None,
@@ -504,7 +500,7 @@ fn js_app_map(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError>
         coverage.status = craft_anything_evidence::CoverageStatus::Partial;
         coverage.total = None;
     }
-    if capped_graph {
+    if capped_graph || unlisted {
         coverage.status = craft_anything_evidence::CoverageStatus::Partial;
     }
     let mut b = EvidenceBuilder::new("js_app_map", subject, env(ctx))
@@ -912,6 +908,8 @@ mod tests {
         assert_eq!(map(false, &[&beside]), answer("partial", &[]), "dependencies weren't asked for");
         assert_eq!(map(true, &[]), answer("partial", &["node_modules/beside", "node_modules/stored"]));
         assert_eq!(map(true, &[&beside]), answer("partial", &["node_modules/stored", "beside/node_modules/far"]));
+        let last_page = call(&e, "js_app_map", json!({"input_path": app, "include_node_modules": true, "offset": 1})).unwrap();
+        assert_eq!(last_page["coverage"]["status"], "partial", "{last_page}");
     }
 
     /// A module whose facts list was cut is disclosed and makes the map's coverage partial.
