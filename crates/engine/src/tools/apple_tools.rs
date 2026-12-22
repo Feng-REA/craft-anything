@@ -113,7 +113,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "apple_dylibs_resolve",
             "Library resolution",
-            "Follow how the dynamic linker would find every library an app bundle's programs load: @executable_path, @loader_path and @rpath chains, load-once, weak links and architecture slices, with outcomes resolved, system, unresolved or undetermined and findings such as skipped-rpath-entry. Never follows links out of the bundle.",
+            "Follow how the dynamic linker would find every library an app bundle's programs load: @executable_path, @loader_path and @rpath chains, load-once, weak links and architecture slices, with outcomes resolved, system (left to a system folder), unresolved (unresolved-weak when the program can do without it) or undetermined (it may be in another folder outside the bundle, which isn't opened) and findings such as skipped-rpath-entry. Never follows links out of the bundle.",
             "Check that an app's built-in libraries can all be found, and how.",
             Apple,
             e,
@@ -1042,8 +1042,19 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
-fn is_system(name: &str) -> bool {
-    name.starts_with("/usr/lib/") || name.starts_with("/System/") || name.starts_with("/Library/Apple/")
+fn is_system(path: &Path) -> bool {
+    ["/usr/lib", "/System", "/Library/Apple"].iter().any(|folder| path.starts_with(folder))
+}
+
+/// The outcome for a library that only a place outside the bundle may hold; `None` when it can't.
+fn outside(path: &Path) -> Option<&'static str> {
+    if !is_system(path) {
+        return Some("undetermined");
+    }
+    // Nearly every Swift program searches /usr/lib/swift, for all its libraries. The system's
+    // frameworks are elsewhere, so one that is lost from the bundle must still be reported.
+    let framework = path.ancestors().any(|a| a.extension().is_some_and(|e| e == "framework"));
+    (!framework || !path.starts_with("/usr/lib")).then_some("system")
 }
 
 /// An image waiting to be loaded: path, inherited run paths (text, defining folder), wanted slice.
@@ -1076,6 +1087,8 @@ enum Probe {
     Found(PathBuf),
     Absent,
     Escapes(PathBuf),
+    /// Not looked at; the outcome when no other place has the library.
+    Outside(&'static str),
 }
 
 impl Resolver<'_> {
@@ -1083,17 +1096,40 @@ impl Resolver<'_> {
         rel_to(&self.bundle, p)
     }
 
-    fn inside(&self, canon: &Path) -> bool {
-        canon.starts_with(&self.bundle_canon) || self.roots.iter().any(|r| std::fs::canonicalize(r).is_ok_and(|rc| canon.starts_with(rc)))
+    /// A real file's path below the bundle or root it is in, as that was given; `None` elsewhere.
+    fn inside(&self, canon: &Path) -> Option<PathBuf> {
+        if let Ok(rel) = canon.strip_prefix(&self.bundle_canon) {
+            return Some(self.bundle.join(rel));
+        }
+        self.roots.iter().find_map(|r| canon.strip_prefix(std::fs::canonicalize(r).ok()?).ok().map(|rel| r.join(rel)))
     }
 
+    /// Look for a file. It is found under its real path, which `@loader_path` in it starts from.
     fn probe(&self, cand: &Path) -> Probe {
         match std::fs::canonicalize(cand) {
-            Ok(c) if !c.is_file() => Probe::Absent,
-            Ok(c) if self.inside(&c) => Probe::Found(normalize(cand)),
-            Ok(c) => Probe::Escapes(c),
-            Err(_) => Probe::Absent,
+            Ok(c) => match self.inside(&c) {
+                Some(_) if !c.is_file() => Probe::Absent,
+                Some(real) => Probe::Found(real),
+                None => Probe::Escapes(c),
+            },
+            Err(_) => self.leaves(cand).map_or(Probe::Absent, Probe::Escapes),
         }
+    }
+
+    /// Where a missing file is looked for when a link on the way to it leads out of the bundle. What
+    /// it leads to needn't be on this computer.
+    fn leaves(&self, cand: &Path) -> Option<PathBuf> {
+        let mut path = cand.to_path_buf();
+        // As many links as macOS follows, and far more folders than a bundle has inside each other.
+        for _ in 0..32 {
+            let Some(base) = std::iter::once(&self.bundle).chain(&self.roots).find(|b| path.starts_with(b)) else { return Some(path) };
+            // The outermost link first: what those behind it lead to depends on where it leads.
+            let links = path.ancestors().take(64).take_while(|a| a != base).filter_map(|a| Some((a, std::fs::read_link(a).ok()?)));
+            let (link, to) = links.last()?;
+            path = normalize(&link.parent()?.join(to).join(path.strip_prefix(link).ok()?));
+            path = self.inside(&path).unwrap_or(path);
+        }
+        None
     }
 
     fn load(&mut self, path: &Path, want: Option<&str>) -> Result<Img, String> {
@@ -1128,16 +1164,28 @@ impl Resolver<'_> {
         }
     }
 
-    fn absolute_candidates(&self, abs: &Path) -> Vec<PathBuf> {
-        let mut v = Vec::new();
-        if abs.starts_with(&self.bundle) {
-            v.push(abs.to_path_buf());
+    /// The places to look for `path`, and what is there. Only the bundle and the roots are read; a
+    /// path as the program names it (`absolute`) is also looked up below each root.
+    fn places(&self, path: &Path, absolute: bool) -> Vec<(PathBuf, Probe)> {
+        let path = normalize(path);
+        let in_bundle = path.starts_with(&self.bundle);
+        let mut found = Vec::new();
+        if in_bundle || (!absolute && self.roots.iter().any(|r| path.starts_with(r))) {
+            found.push(path.clone());
         }
-        let stripped = abs.strip_prefix("/").unwrap_or(abs);
-        for r in &self.roots {
-            v.push(normalize(&r.join(stripped)));
+        if absolute {
+            let stripped = path.strip_prefix("/").unwrap_or(&path);
+            found.extend(self.roots.iter().map(|r| normalize(&r.join(stripped))));
         }
-        v
+        let mut places: Vec<_> = found.into_iter().map(|c| (c.clone(), self.probe(&c))).collect();
+        // The system's own libraries are seldom files, so a root without one doesn't settle it.
+        if !in_bundle
+            && (places.is_empty() || is_system(&path))
+            && let Some(outcome) = outside(&path)
+        {
+            places.push((path, Probe::Outside(outcome)));
+        }
+        places
     }
 
     /// Trace one entry program (an executable or a plug-in bundle hosted by `exe`).
@@ -1174,7 +1222,9 @@ impl Resolver<'_> {
                 let mut resolved: Option<PathBuf> = None;
                 let mut via = None;
                 let mut absent_before = Vec::new();
-                if is_system(&d.name) {
+                // The outcome by the places that may hold the library but can't be read.
+                let mut elsewhere = None;
+                if is_system(Path::new(&d.name)) {
                     outcome = "system";
                 } else if let Some(rest) = d.name.strip_prefix("@rpath/") {
                     if rpaths.is_empty() {
@@ -1185,13 +1235,8 @@ impl Resolver<'_> {
                             candidates.push(json!({"rpath": rp, "path": null, "status": "relative-run-path"}));
                             continue;
                         };
-                        let cands = if base.is_absolute() && !rp.starts_with('@') {
-                            self.absolute_candidates(&base.join(rest))
-                        } else {
-                            vec![normalize(&base.join(rest))]
-                        };
-                        for c in cands {
-                            match self.probe(&c) {
+                        for (c, probe) in self.places(&base.join(rest), !rp.starts_with('@')) {
+                            match probe {
                                 Probe::Found(f) => {
                                     candidates.push(json!({"rpath": rp, "path": self.rel(&c), "status": "present"}));
                                     if resolved.is_none() {
@@ -1206,9 +1251,19 @@ impl Resolver<'_> {
                                     }
                                 }
                                 Probe::Escapes(to) => {
+                                    elsewhere = elsewhere.filter(|o| *o == "undetermined").or(Some("unresolved"));
                                     candidates.push(json!({"rpath": rp, "path": self.rel(&c), "status": "escapes-bundle"}));
                                     t.findings.push(json!({"finding": "symlink-escapes-bundle", "image": self.rel(&img.path), "dependency": d.name, "target": to.display().to_string()}));
                                 }
+                                // macOS opens no path of more than 1,024 bytes.
+                                Probe::Outside(_) if rp.len() > 1024 => {}
+                                // Any other folder makes the rest uncertain. More of the same aren't
+                                // listed: a file can name thousands.
+                                Probe::Outside(o) if elsewhere.is_none() || (o == "undetermined" && elsewhere != Some(o)) => {
+                                    elsewhere = Some(o);
+                                    candidates.push(json!({"rpath": rp, "path": self.rel(&c), "status": o}));
+                                }
+                                Probe::Outside(_) => {}
                             }
                         }
                         if resolved.is_some() {
@@ -1221,14 +1276,12 @@ impl Resolver<'_> {
                             t.findings
                                 .push(json!({"finding": "skipped-rpath-entry", "image": self.rel(&img.path), "dependency": d.name, "absent": absent_before}));
                         }
+                    } else if let Some(o) = elsewhere {
+                        outcome = o;
                     }
                 } else if let Some(base) = self.expand(&d.name, &exe_dir, &loader_dir) {
-                    let cands = if d.name.starts_with('@') { vec![base] } else { self.absolute_candidates(&base) };
-                    if cands.is_empty() {
-                        outcome = "undetermined";
-                    }
-                    for c in cands {
-                        match self.probe(&c) {
+                    for (c, probe) in self.places(&base, !d.name.starts_with('@')) {
+                        match probe {
                             Probe::Found(f) => {
                                 candidates.push(json!({"path": self.rel(&c), "status": "present"}));
                                 resolved = Some(f);
@@ -1239,6 +1292,10 @@ impl Resolver<'_> {
                             Probe::Escapes(to) => {
                                 candidates.push(json!({"path": self.rel(&c), "status": "escapes-bundle"}));
                                 t.findings.push(json!({"finding": "symlink-escapes-bundle", "image": self.rel(&img.path), "dependency": d.name, "target": to.display().to_string()}));
+                            }
+                            Probe::Outside(o) => {
+                                candidates.push(json!({"path": self.rel(&c), "status": o}));
+                                outcome = o;
                             }
                         }
                     }
@@ -1304,9 +1361,11 @@ fn apple_dylibs_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     };
     let mut roots = Vec::new();
     for r in &p.roots {
-        roots.push(super::artifact_tools::abs_path(r, "roots entry")?);
+        roots.push(normalize(&super::artifact_tools::abs_path(r, "roots entry")?));
     }
     let mut res = Resolver { bundle: bundle.clone(), bundle_canon, roots, arch: p.architecture.map(DyldArch::name), max_images: p.max_images, bytes_read: 0 };
+    // A framework's program is usually given through its links; the loader works from the real file.
+    let main_exe = std::fs::canonicalize(&main_exe).ok().and_then(|real| res.inside(&real)).unwrap_or(main_exe);
     let mut t = Trace::default();
     res.trace(&main_exe, &main_exe, &mut t, &ctx.cancel)?;
     // Other programs in the bundle: executables (their own @executable_path) and plug-in bundles (hosted by the main executable).
@@ -1360,9 +1419,15 @@ fn apple_dylibs_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         ),
         Limitation::new(
             "system_libraries",
-            "Paths under /usr/lib and /System are reported as system: they normally live in the OS shared cache and are not checked on this host.",
+            "Paths under /usr/lib and /System are reported as system: they normally live in the OS shared cache and are not checked on this host. That includes a library the bundle doesn't have when the program also searches such a folder, so one that was lost from the bundle can look the same.",
         ),
     ];
+    if t.counts.contains_key("undetermined") {
+        lims.push(Limitation::new(
+            "outside_bundle",
+            "Undetermined libraries may be in a folder outside the bundle. Those folders aren't opened, so this can't say whether the libraries are there. If you have a copy of the folders, pass it in roots.",
+        ));
+    }
     if walked.truncated {
         lims.push(Limitation::new(
             "truncated",
@@ -1701,6 +1766,138 @@ mod tests {
         // The bundle tools also accept the bundle folder.
         let m = call(&e, "apple_macho_show", json!({"path": app}));
         assert_eq!(m["result"]["selected"]["arch"], "arm64");
+    }
+
+    /// Write an app bundle: its main program's load commands, then its other Mach-O files (path in
+    /// `Contents`, file type, load commands).
+    fn app_with(app: &std::path::Path, main: &[Vec<u8>], others: &[(&str, u32, Vec<Vec<u8>>)]) {
+        let write = |rel: &str, bytes: &[u8]| {
+            let p = app.join("Contents").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, bytes).unwrap();
+        };
+        write("Info.plist", fx::to_xml(&fx::dict(vec![("CFBundleExecutable", fx::s("Main"))])).as_bytes());
+        write("MacOS/Main", &fx::macho_min(fx::CPU_ARM64, 2, main, &[]));
+        for (rel, filetype, commands) in others {
+            write(rel, &fx::macho_min(fx::CPU_ARM64, *filetype, commands, &[]));
+        }
+    }
+
+    /// The loader also looks in run paths that lead out of the bundle. Those folders aren't read, so a
+    /// library that may be there isn't missing, and the answer doesn't depend on this computer.
+    #[test]
+    fn a_library_that_may_be_outside_the_bundle_is_not_called_missing() {
+        let e = Engine::new(crate::testing::session());
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Outside.app");
+        let load = |name| fx::lc_dylib(0xc, name);
+        let main = [
+            fx::lc_rpath("/usr/lib/swift"),
+            fx::lc_rpath("@executable_path/../Frameworks"),
+            fx::lc_dylib(0x8000_0018, "@rpath/libruntime.dylib"),
+            load("@rpath/Inside.dylib"),
+            load("@rpath/Lost.framework/Lost"),
+            load("@rpath/Leaving.dylib"),
+            load("@rpath/Folder/Leaving.dylib"),
+            load("@loader_path/../../../Shared/Present.dylib"),
+            load("@loader_path/../../../Shared/Absent.dylib"),
+        ];
+        let tool = |run_paths: &[&str]| -> Vec<_> {
+            let libraries = ["@rpath/libkit.dylib", "@rpath/libother.dylib", "@rpath/Leaving.dylib"];
+            run_paths.iter().map(|p| fx::lc_rpath(p)).chain(libraries.map(load)).collect()
+        };
+        let first = tool(&["/opt/kit/lib", "/usr/lib/swift", "@executable_path/../Frameworks", "/usr/lib"]);
+        let last = tool(&["/usr/lib/swift", "@executable_path/../Frameworks", "/opt/kit/lib"]);
+        app_with(&app, &main, &[("Frameworks/Inside.dylib", 6, vec![]), ("Helpers/First", 2, first), ("Helpers/Last", 2, last)]);
+        let library = fx::macho_min(fx::CPU_ARM64, 6, &[], &[]);
+        let root = dir.path().join("root");
+        for folder in [dir.path().join("Shared"), root.join("opt/kit/lib")] {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("Present.dylib"), &library).unwrap();
+            std::fs::write(folder.join("libkit.dylib"), &library).unwrap();
+        }
+
+        let outcomes = |r: &serde_json::Value, image: &str| -> Vec<String> {
+            let image = r["result"]["images"].as_array().unwrap().iter().find(|i| i["path"] == image).unwrap();
+            image["dependencies"].as_array().unwrap().iter().map(|d| d["outcome"].as_str().unwrap().to_string()).collect()
+        };
+        let r = call(&e, "apple_dylibs_resolve", json!({"path": app}));
+        // The system keeps no frameworks where the first run path leads, so the lost one is still found out.
+        let expected = ["system", "resolved", "unresolved", "system", "system", "undetermined", "undetermined"];
+        assert_eq!(outcomes(&r, "Contents/MacOS/Main"), expected, "{}", r["result"]);
+        let helpers = ["Contents/Helpers/First", "Contents/Helpers/Last"];
+        for helper in helpers {
+            assert_eq!(outcomes(&r, helper), ["undetermined"; 3], "{helper}");
+        }
+        assert_eq!(r["result"]["findings"], json!([]));
+        assert!(r["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "outside_bundle"));
+        // With a copy of the other folder at hand, what that lacks is left to the system folders.
+        let r = call(&e, "apple_dylibs_resolve", json!({"path": app, "roots": [root]}));
+        for helper in helpers {
+            assert_eq!(outcomes(&r, helper), ["resolved", "system", "system"], "{helper}");
+        }
+        // A link in the bundle that leads out of it isn't taken for a system library, whatever there is
+        // at its end. It doesn't settle what another folder may have.
+        #[cfg(unix)]
+        for (library, links) in [
+            (3, &[("Leaving.dylib", dir.path().join("Shared/Present.dylib").to_str().unwrap())][..]),
+            (3, &[("Leaving.dylib", dir.path().join("Shared").to_str().unwrap())]),
+            (3, &[("Leaving.dylib", dir.path().join("Shared/Absent.dylib").to_str().unwrap())]),
+            (3, &[("Leaving.dylib", "Folder/Other.dylib"), ("Folder", "../../../Nowhere")]),
+            (4, &[("Folder", "../../../Nowhere")]),
+            // The second starts from the bundle itself, not from `Frameworks`.
+            (4, &[("Folder", "../.."), ("../../Leaving.dylib", "../Nowhere.dylib")]),
+        ] {
+            let at = |name: &str| app.join("Contents/Frameworks").join(name);
+            for (name, target) in links {
+                std::os::unix::fs::symlink(target, at(name)).unwrap();
+            }
+            let r = call(&e, "apple_dylibs_resolve", json!({"path": app}));
+            assert_eq!(outcomes(&r, "Contents/MacOS/Main")[library], "unresolved", "{links:?}");
+            assert!(r["result"]["findings"].as_array().unwrap().iter().any(|f| f["finding"] == "symlink-escapes-bundle"), "{links:?}");
+            for helper in helpers {
+                assert_eq!(outcomes(&r, helper)[2], "undetermined", "{helper} {links:?}");
+            }
+            for (name, _) in links {
+                std::fs::remove_file(at(name)).unwrap();
+            }
+        }
+    }
+
+    /// The loader takes `@loader_path` from the real file, also when a framework is loaded, or
+    /// opened here, through its links.
+    #[cfg(unix)]
+    #[test]
+    fn a_framework_reached_through_its_links_finds_the_libraries_next_to_the_real_file() {
+        use std::os::unix::fs::symlink;
+        let e = Engine::new(crate::testing::session());
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Linked.app");
+        let load = |name| fx::lc_dylib(0xc, name);
+        let kit = "Frameworks/Kit.framework/Versions/A/Kit";
+        let helper = "Frameworks/Kit.framework/Versions/A/Libraries/Helper.dylib";
+        let main = [
+            fx::lc_rpath("@executable_path/../Frameworks"),
+            load("@rpath/Kit.framework/Kit"),
+            load("@rpath/Kit.framework/Versions/Current/Kit"),
+            load("@rpath/Kit.framework/Versions/A/Kit"),
+        ];
+        app_with(&app, &main, &[(kit, 6, vec![load("@loader_path/Libraries/Helper.dylib")]), (helper, 6, vec![])]);
+        let framework = app.join("Contents/Frameworks/Kit.framework");
+        symlink("A", framework.join("Versions/Current")).unwrap();
+        symlink("Versions/Current/Kit", framework.join("Kit")).unwrap();
+        // The bundle itself may be given through a link too.
+        let linked_app = dir.path().join("Alias.app");
+        symlink(&app, &linked_app).unwrap();
+
+        for start in [app, linked_app, framework] {
+            let r = call(&e, "apple_dylibs_resolve", json!({"path": start}));
+            let r = &r["result"];
+            let images: Vec<&str> = r["images"].as_array().unwrap().iter().map(|i| i["path"].as_str().unwrap()).collect();
+            let kits = images.iter().filter(|p| p.ends_with("Versions/A/Kit")).count();
+            assert_eq!((kits, images.iter().filter(|p| p.ends_with("Helper.dylib")).count()), (1, 1), "{images:?}");
+            assert_eq!((&r["outcomes"]["unresolved"], &r["unreferenced_images"]), (&json!(null), &json!([])), "{r}");
+        }
     }
 
     /// Both bundle walks read only `truncated`: a folder that couldn't be listed was "a limit",
