@@ -4,7 +4,7 @@
 //! graph isn't structured. Calls get resolved names and arguments from the calling convention;
 //! string literals are inlined.
 
-use crate::decode::{ArmConsts, Cond, Flow, Insn, Kind, MemOp, Mode, Op, Shift, canonical_reg};
+use crate::decode::{ArmConsts, Cond, Flow, Insn, Kind, MemOp, Mode, Op, Shift, UNRESOLVED, canonical_reg};
 use crate::image::Image;
 use crate::program::{Function, Program};
 use craft_anything_formats::Format;
@@ -479,6 +479,7 @@ impl Lifter<'_> {
                 self.prog.import_slots.get(&s).map(|x| x.name.clone()).or_else(|| self.addr_name(s)).unwrap_or_else(|| format!("(*{s:#x})"))
             }
             _ => match i.ops.first() {
+                Some(Op::Reg(r)) if i.is_unresolved_branch() => r.clone(),
                 Some(Op::Reg(r)) => format!("(*{r})"),
                 Some(Op::Mem(m)) => {
                     let m = m.clone();
@@ -788,7 +789,7 @@ impl Lifter<'_> {
                 (_, Flow::Return) => {
                     stmt = Some(if self.ret_reg.is_empty() { "return;".into() } else { format!("return {};", self.ret_reg) });
                 }
-                (_, Flow::Jump { target }) if self.tail_calls.contains(target) => {
+                (_, Flow::Jump { target }) if self.tail_calls.contains(target) || self.prog.import_slots.get(target).is_some_and(|s| s.kind == "external") => {
                     // A jump out of the function is a tail call: it returns what the callee returns.
                     let name = self.addr_name(*target).unwrap_or_else(|| format!("sub_{target:x}"));
                     if self.calls.len() < 512 {
@@ -823,6 +824,7 @@ impl Lifter<'_> {
                             let args = self.reg_args(&defs, &mut dead, crate::arity::import_arity(&name).unwrap_or(0));
                             format!("return {name}({}); /* tail call */", args.join(", "))
                         }
+                        None if i.is_unresolved_branch() => format!("goto {UNRESOLVED};"),
                         None => format!("goto *{}; /* computed jump */", d.clone().unwrap_or_default()),
                     });
                 }

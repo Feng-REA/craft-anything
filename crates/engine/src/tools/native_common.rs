@@ -170,6 +170,11 @@ pub fn ev(ctx: &Ctx<'_>, op: &str, params: Value) -> Result<EvidenceBuilder, Too
     Ok(super::evidence_for_active(ctx.session, op)?.params(params))
 }
 
+/// Said about an object file, in which the addresses are ours and not the file's.
+pub fn address_note(bin: &craft_anything_formats::Binary) -> Option<craft_anything_evidence::Limitation> {
+    bin.addresses_are_ours().then(|| craft_anything_evidence::Limitation::new("object_file_addresses", craft_anything_formats::relocatable::ADDRESSES_ARE_OURS))
+}
+
 /// Build evidence from an analysis report (without wrapping it), for the summary-first helper.
 pub fn report_evidence(ctx: &Ctx<'_>, op: &str, params: Value, r: Report) -> Result<craft_anything_evidence::Evidence, ToolError> {
     report_evidence_with(ctx, op, params, r, Coverage::complete(1))

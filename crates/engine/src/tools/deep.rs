@@ -55,6 +55,8 @@ pub enum Unavailable {
     OpenFailed,
     /// Ghidra opened the program but has no function at this address and couldn't make one.
     NoFunction,
+    /// Ghidra gives this part of an object file another place than we do, and we can't tell which.
+    OtherLayout,
     /// Ghidra answered with no pseudo-C for the function.
     NoAnswer,
     /// Ghidra opened the program but decompiling this function failed.
@@ -71,6 +73,7 @@ impl Unavailable {
             Unavailable::NotStarted => "Ghidra couldn't start",
             Unavailable::OpenFailed => "Ghidra couldn't open this program",
             Unavailable::NoFunction => "Ghidra has no function here",
+            Unavailable::OtherLayout => "Ghidra places this part of an object file elsewhere",
             Unavailable::NoAnswer => "Ghidra had no answer",
             Unavailable::DecompileFailed => "Ghidra couldn't decompile this function",
         }
@@ -78,7 +81,7 @@ impl Unavailable {
 
     /// Whether Ghidra itself failed (rather than answering that there is no function there).
     pub fn is_failure(self) -> bool {
-        !matches!(self, Unavailable::NoFunction | Unavailable::NoAnswer)
+        !matches!(self, Unavailable::NoFunction | Unavailable::OtherLayout | Unavailable::NoAnswer)
     }
 
     /// The error code for a request that only Ghidra could have answered.
@@ -88,7 +91,7 @@ impl Unavailable {
             Unavailable::NoBytes => ErrorCode::FeatureMissing,
             Unavailable::Stopped => ErrorCode::Cancelled,
             Unavailable::DecompileFailed => ErrorCode::ProgramFailed,
-            Unavailable::NoFunction | Unavailable::NoAnswer => ErrorCode::NotFound,
+            Unavailable::NoFunction | Unavailable::OtherLayout | Unavailable::NoAnswer => ErrorCode::NotFound,
         }
     }
 }
@@ -486,6 +489,13 @@ pub enum At {
     Engine(u64),
 }
 
+/// Is what we have at `a` as far from the image base in Ghidra? Not in an object file, whose sections
+/// both of us place in our own way: Ghidra 12.1 packs those of an ELF one closer than we do and sorts
+/// those of a COFF one by name. Only the first section of an ELF one starts at the base in both.
+fn same_layout(bin: &craft_anything_formats::Binary, a: u64) -> bool {
+    !bin.addresses_are_ours() || bin.format == craft_anything_formats::Format::Elf && bin.section_at(a).is_some_and(|s| s.addr == 0)
+}
+
 /// Decompile the function at `at` with the deep engine if available. `our_base` is the image
 /// base the built-in engine reads the program at; Ghidra may have loaded it elsewhere (a
 /// position-independent ELF goes to 0x100000), so addresses are moved between the two.
@@ -498,6 +508,12 @@ pub fn pseudo_code(ctx: &mut Ctx<'_>, at: At, our_base: u64, params: serde_json:
         At::Ours(a) => rebase.to_engine(a),
         At::Engine(a) => a,
     };
+    if super::native_common::native(ctx).is_ok_and(|st| !same_layout(&st.img.bin, rebase.from_engine(entry))) {
+        return Err(Some(NotUsed::new(
+            Unavailable::OtherLayout,
+            "This file isn't linked yet, and Ghidra lays out its sections in another way than this app, so the address could be another function's there.",
+        )));
+    }
     // Said while it waits: as the tool's progress, and in the project's inbox for the app's feed,
     // which the progress doesn't reach when a coding agent runs this tool (#1714).
     let progress = ctx.progress;
@@ -549,7 +565,7 @@ fn user_renames(ctx: &mut Ctx<'_>, rebase: ghidra::Rebase) -> Renames {
     let Ok(t) = ctx.session.active() else { return out };
     for (&a, name) in &t.annotations.names {
         let theirs = rebase.to_engine(a);
-        for prefix in ["FUN", "DAT", "LAB"] {
+        for prefix in ["FUN", "DAT", "LAB"].into_iter().filter(|_| same_layout(&st.img.bin, a)) {
             out.entry(format!("{prefix}_{theirs:08x}")).or_insert_with(|| (name.clone(), a));
         }
         if let Some(symbol) = st.prog.name_at(a).filter(|n| n != name && !n.starts_with("sub_")) {
@@ -803,7 +819,7 @@ mod tests {
             if entry < self.base {
                 return Err(ghidra::GhidraError::Bridge { code: "not_found".into(), message: "the address is not in executable memory".into() });
             }
-            let pseudocode = Some(format!("int FUN_{entry:08x}(void) {{ return 0; }}"));
+            let pseudocode = Some(format!("int FUN_{entry:08x}(void) {{ return FUN_{:08x}(); }}", entry + 0x10));
             Ok(Some(DeepFunction { entry, name: format!("FUN_{entry:08x}"), signature: None, pseudocode, created: false }))
         }
         fn list_functions(&self) -> Result<Vec<DeepFunction>, ghidra::GhidraError> {
@@ -837,6 +853,35 @@ mod tests {
         let r = call(&e, "native_function_pseudocode", json!({"function": ghidra_name}));
         assert_eq!(moved.asked.load(Ordering::SeqCst), l.code_va + SHIFT + 0x7a00);
         assert_eq!(r["result"]["entry"], format!("{:#x}", l.code_va + 0x7a00));
+    }
+
+    /// Ghidra 12.1.4 puts the first section of an ELF object file at its base, the others closer behind
+    /// it than we do, and a COFF one's `.text` at 0x2500.
+    #[test]
+    fn only_the_first_section_of_an_elf_object_file_is_looked_up_in_ghidra() {
+        let e = engine_with("two.o", &tk::object_file::two_functions(["ext", "alpha"]));
+        let ghidra = Arc::new(Moved { base: 0x10_0000, asked: AtomicU64::new(0) });
+        with_deep(&e, ghidra.clone());
+        call(&e, "native_name_set", json!({"address": "0x10", "name": "second"}));
+        let r = call(&e, "native_function_pseudocode", json!({"function": "alpha"}));
+        assert_eq!((&r["environment"]["engine"], ghidra.asked.load(Ordering::SeqCst)), (&json!("ghidra"), 0x10_0000), "{r}");
+        // What Ghidra has 0x10 behind its base is something else than what the person named here.
+        assert!(r["result"]["pseudo_code"].as_str().unwrap().contains("FUN_00100010()"), "{r}");
+        let r = call(&e, "native_function_pseudocode", json!({"function": "beta"}));
+        assert_fallback(&r, "other_layout", "another function's");
+        let other_layout = |e: &crate::Engine, function: &str| {
+            let err = call_err(e, "native_function_pseudocode", json!({"function": function}));
+            assert_eq!(err.details.unwrap()["deep_engine_unavailable"]["reason"], "other_layout", "{function}");
+        };
+        other_layout(&e, "FUN_0010001a");
+
+        // One `.text` of four `ret`, and no symbols.
+        let coff =
+            [&[0x64, 0x86, 1, 0][..], &[0; 16], b".text\0\0\0", &[0; 8], &[4, 0, 0, 0, 60, 0, 0, 0], &[0; 12], &[0x20, 0, 0x50, 0x60], &[0xc3; 4]].concat();
+        let e = engine_with("one.obj", &coff);
+        with_deep(&e, ghidra.clone());
+        other_layout(&e, "0x2");
+        assert_eq!(ghidra.asked.load(Ordering::SeqCst), 0x10_0000, "asked only for alpha");
     }
 
     /// A deep engine that waits before answering, and what the project's inbox showed meanwhile.
@@ -1356,7 +1401,7 @@ mod tests {
             let r = call(&e, "native_function_pseudocode", json!({"function": asked}));
             assert_eq!(r["environment"]["engine"], "ghidra", "{r}");
             assert_eq!(r["result"]["function"], "start_here", "{r}");
-            assert_eq!(r["result"]["pseudo_code"], "int start_here(void) { return 0; }");
+            assert_eq!(r["result"]["pseudo_code"], format!("int start_here(void) {{ return FUN_{:08x}(); }}", l.code_va + SHIFT + 0x10));
             assert_eq!(r["summary"], "Pseudo-C for start_here from the Deep engine (1 lines).");
             assert!(r["limitations"].as_array().unwrap().iter().any(|x| x["code"] == "user_names_applied"), "{r}");
         }

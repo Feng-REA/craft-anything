@@ -5,6 +5,7 @@
 use super::native_common::{ev, hex, name_of, native, params_json, resolve_function, select_document, spec, user_names};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::native as an;
+use craft_anything_disasm::program::RELOCATIONS_NOT_FOLLOWED;
 use craft_anything_disasm::pseudo::lift;
 use craft_anything_disasm::{Flow, XrefKind};
 use craft_anything_evidence::{Confidence, Coverage, Limitation, Location, ToolError};
@@ -293,14 +294,19 @@ fn native_function_callees_list(ctx: &mut Ctx<'_>, params: Value) -> Result<Tool
         let name = name_of(t, &st.prog, f.entry).unwrap_or_else(|| f.name.clone());
         let list = an::callees(&st.prog, f, &names);
         let unresolved = list.iter().filter(|c| c["indirect"] == true).count();
+        let missing = list.iter().filter(|c| c["indirect"] == false && c["target"].is_null() && c["import"] == false).count();
         let mut b = ev(ctx, "native_function_callees_list", params_json(&p))?
             .result(json!({"function": f.name, "entry": hex(f.entry), "callees": list}))
-            .summary(format!("{name} makes {} calls ({unresolved} unresolved).", list.len()))
+            .summary(format!("{name} makes {} calls ({} unresolved).", list.len(), unresolved + missing))
             .confidence(Confidence::Derived)
             .coverage(Coverage::complete(list.len() as u64))
             .location(Location::address(f.entry));
         if unresolved > 0 {
             b = b.limitation(Limitation::new("indirect_calls_unresolved", "calls through registers are listed without a target"));
+        }
+        if missing > 0 {
+            let (code, why) = RELOCATIONS_NOT_FOLLOWED;
+            b = b.limitation(Limitation::new(code, format!("{missing} calls are listed without a target: {why}")));
         }
         Ok(ToolOutput::evidence(b.build()?))
     })
@@ -657,7 +663,10 @@ fn native_call_site_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
             ("resolved", vec![json!({"address": hex(target), "name": name_of(t, &st.prog, target)})], vec![])
         }
         (_, _, Some(Flow::IndirectCall { slot: Some(s) } | Flow::IndirectJump { slot: Some(s) })) => {
-            ("resolved", vec![json!({"slot": hex(s), "name": name_of(t, &st.prog, s), "pointer_value": st.img.bin.read_ptr(&st.img.data, s).map(hex)})], vec![])
+            ("resolved", vec![json!({"slot": hex(s), "name": name_of(t, &st.prog, s), "pointer_value": st.img.pointer_at(s).map(hex)})], vec![])
+        }
+        (_, _, Some(Flow::IndirectCall { slot: None } | Flow::IndirectJump { slot: None })) if insn.as_ref().is_some_and(|i| i.is_unresolved_branch()) => {
+            ("unresolved", vec![], vec![Limitation::new(RELOCATIONS_NOT_FOLLOWED.0, RELOCATIONS_NOT_FOLLOWED.1)])
         }
         (_, _, Some(Flow::IndirectCall { slot: None } | Flow::IndirectJump { slot: None })) => (
             "unresolved",
@@ -702,6 +711,7 @@ fn native_data_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         Some(v)
     };
     let ptr = img.pointer_size() as usize;
+    let object_file = img.bin.kind == "relocatable";
     let describe = |v: u64| -> Value {
         if let Some(f) = st.prog.functions.get(&v) {
             json!({"points_to": "function", "address": hex(v), "name": name_of(t, &st.prog, f.entry)})
@@ -724,7 +734,10 @@ fn native_data_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
                 "i64" => rd(8).map(|v| json!(v as i64)),
                 "f32" => rd(4).map(|v| json!(f32::from_bits(v as u32)).to_string().into()),
                 "f64" => rd(8).map(|v| json!(f64::from_bits(v)).to_string().into()),
-                "pointer" => rd(ptr).map(|v| json!({"value": hex(v), "target": describe(v)})),
+                "pointer" => rd(ptr).map(|v| {
+                    let v = if object_file { img.pointer_at(a).ok_or(v) } else { Ok(v) };
+                    json!({"value": hex(v.unwrap_or_else(|v| v)), "target": v.map_or(Value::Null, describe)})
+                }),
                 "cstring" => img.read(a, 4096).map(|b| json!(String::from_utf8_lossy(b.split(|c| *c == 0).next().unwrap_or(&[])))),
                 "utf16" => img.read(a, 8192).map(|b| {
                     let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|u| *u != 0).collect();
@@ -737,14 +750,12 @@ fn native_data_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         None => {
             if let Some(s) = st.prog.string_at(a) {
                 ("string".into(), json!({"text": s.text, "encoding": s.encoding, "starts_at": hex(s.addr)}), Confidence::Derived)
-            } else if let Some(v) = rd(ptr).filter(|v| *v != 0 && img.is_mapped(*v)) {
+            } else if let Some(v) = img.pointer_at(a).filter(|v| (*v != 0 || object_file) && img.is_mapped(*v)) {
                 // A run of pointers is a table (vtable, callback list, string table).
                 let mut n = 1;
                 while n < 512
-                    && img
-                        .bin
-                        .read(&img.data, a + (n * ptr) as u64, ptr)
-                        .and_then(|_| img.bin.read_ptr(&img.data, a + (n * ptr) as u64))
+                    && a.checked_add((n * ptr) as u64)
+                        .and_then(|at| img.bin.read(&img.data, at, ptr).and_then(|_| img.pointer_at(at)))
                         .is_some_and(|v| img.is_mapped(v))
                 {
                     n += 1;
@@ -766,6 +777,7 @@ fn native_data_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         .result(json!({"address": hex(a), "type": ty, "value": value, "name": name_of(t, &st.prog, a), "section": img.bin.section_at(a).map(|s| s.name.clone()), "references_to": st.prog.xrefs_to.get(&a).map(Vec::len).unwrap_or(0)}))
         .summary(format!("{a:#x} looks like {ty}."))
         .confidence(conf)
+        .limitations(img.is_unresolved(a, ptr).then(|| Limitation::new(RELOCATIONS_NOT_FOLLOWED.0, RELOCATIONS_NOT_FOLLOWED.1)))
         .limitation(Limitation::new("no_type_recovery", "the clean-room engine doesn't recover declared types; this reads the bytes and infers what they look like"))
         .location(Location::address(a))
         .build()?;

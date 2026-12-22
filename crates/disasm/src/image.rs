@@ -2,8 +2,10 @@
 //! instruction decoding.
 
 use crate::DisasmError;
-use crate::decode::{Insn, Mode, decode};
+use crate::decode::{Flow, Insn, Kind, Mode, Op, UNRESOLVED, decode};
+use craft_anything_formats::relocatable::{Fixup, Holds};
 use craft_anything_formats::{Arch, Binary, Format, SymbolKind};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -92,6 +94,40 @@ impl Image {
         self.bin.read(&self.data, va, len)
     }
 
+    /// As `read`, with the addresses in an object file's code and data filled in as far as we know them.
+    pub fn read_linked(&self, va: u64, len: usize) -> Option<Cow<'_, [u8]>> {
+        let bytes = self.read(va, len)?;
+        let fixups = self.bin.fixups_in(va, len);
+        if fixups.is_empty() {
+            return Some(Cow::Borrowed(bytes));
+        }
+        let mut linked = bytes.to_vec();
+        for f in fixups.iter().filter(|f| f.holds != Holds::Unknown) {
+            for (at, filled) in (f.addr..f.end()).zip(f.value.to_le_bytes()) {
+                if let Some(byte) = at.checked_sub(va).and_then(|i| linked.get_mut(i as usize)) {
+                    *byte = filled;
+                }
+            }
+        }
+        Some(Cow::Owned(linked))
+    }
+
+    /// The pointer stored at `va`. In an object file only a relocation makes one, and it can be 0.
+    pub fn pointer_at(&self, va: u64) -> Option<u64> {
+        if self.bin.kind == "relocatable" { self.address_at(va, self.pointer_size()) } else { self.bin.read_ptr(&self.data, va) }
+    }
+
+    /// The address a relocation of an object file puts into the `width` bytes at `va`.
+    pub fn address_at(&self, va: u64, width: u64) -> Option<u64> {
+        let whole = |f: &&Fixup| f.holds == Holds::Address && f.addr == va && u64::from(f.width) == width;
+        self.bin.fixups_in(va, 1).first().filter(whole).map(|f| f.value)
+    }
+
+    /// Is an address missing in these bytes that we can't tell?
+    pub fn is_unresolved(&self, va: u64, len: usize) -> bool {
+        self.bin.fixups_in(va, len).iter().any(|f| f.holds == Holds::Unknown)
+    }
+
     pub fn is_exec(&self, va: u64) -> bool {
         self.bin.is_exec(va)
     }
@@ -103,8 +139,34 @@ impl Image {
     /// Decode the instruction at `va`.
     pub fn decode(&self, va: u64, fmt: bool) -> Option<Insn> {
         let mode = self.mode?;
-        let bytes = self.read(va, mode.max_insn_len())?;
-        decode(mode, bytes, va, fmt)
+        let bytes = self.read_linked(va, mode.max_insn_len())?;
+        let mut insn = decode(mode, &bytes, va, fmt)?;
+        if self.bin.kind == "relocatable" {
+            self.check_addresses(&mut insn);
+        }
+        Some(insn)
+    }
+
+    /// In an object file a number is an address only where a relocation says so, and what we can't
+    /// fill in is no address either.
+    fn check_addresses(&self, insn: &mut Insn) {
+        let (start, end) = (insn.addr, insn.end());
+        let fixups = self.bin.fixups_in(start, insn.len as usize);
+        let unknown = |f: &Fixup| f.holds == Holds::Unknown || f.addr < start || f.end() > end;
+        if fixups.iter().any(unknown) {
+            // An immediate is the last field of its instruction.
+            let last = fixups.iter().any(|f| unknown(f) && f.end() >= end);
+            hide_addresses(insn, last);
+        }
+        if self.mode.is_some_and(Mode::is_x86) {
+            let address = fixups.iter().find(|f| f.holds == Holds::Address && f.end() == end).map(|f| f.value);
+            let of = |op: &Op| match op {
+                Op::Mem(m) => m.addr,
+                Op::Imm(v) => address.filter(|&a| a == *v as u64 || a == u64::from(*v as u32)),
+                _ => None,
+            };
+            insn.refs = insn.ops.iter().filter_map(of).collect();
+        }
     }
 
     pub fn pointer_size(&self) -> u64 {
@@ -115,5 +177,40 @@ impl Image {
         } else {
             4
         }
+    }
+}
+
+/// Say `UNRESOLVED` where the instruction has a placeholder for an address. `last`: also where that is
+/// an immediate.
+fn hide_addresses(insn: &mut Insn, last: bool) {
+    insn.refs.clear();
+    let text = &mut insn.operands;
+    for op in &mut insn.ops {
+        match op {
+            Op::Mem(m) if m.addr.is_some() || m.base.is_none() => {
+                (m.addr, m.base, m.disp) = (None, Some(UNRESOLVED.into()), 0);
+                if let (Some(from), Some(to)) = (text.find('['), text.rfind(']')) {
+                    text.replace_range(from + 1..to.max(from + 1), UNRESOLVED);
+                }
+            }
+            Op::Imm(_) if !last => {}
+            Op::Addr(_) | Op::Imm(_) => {
+                *op = Op::Reg(UNRESOLVED.into());
+                if !text.is_empty() {
+                    text.truncate(text.rfind(", ").map_or(0, |comma| comma + 2));
+                    text.push_str(UNRESOLVED);
+                }
+            }
+            _ => {}
+        }
+    }
+    insn.flow = match insn.flow {
+        Flow::Call { .. } | Flow::IndirectCall { .. } => Flow::IndirectCall { slot: None },
+        Flow::Jump { .. } | Flow::IndirectJump { .. } => Flow::IndirectJump { slot: None },
+        Flow::Cond { .. } => Flow::Next,
+        other => other,
+    };
+    if matches!(insn.kind, Kind::Adr | Kind::Adrp) {
+        insn.kind = Kind::Other;
     }
 }

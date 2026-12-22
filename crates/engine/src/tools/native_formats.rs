@@ -337,9 +337,12 @@ fn native_layout_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         m.relro.as_deref().unwrap_or("n/a"),
         yn(m.canary)
     );
-    let mut lims = Vec::new();
+    let mut lims: Vec<Limitation> = super::native_common::address_note(&bin).into_iter().collect();
     if bin.symbols.len() > CAP || bin.symbols_truncated {
         lims.push(Limitation::new("symbols_capped", format!("the record keeps the first {CAP} symbols")));
+    }
+    if bin.symbols_truncated && bin.addresses_are_ours() {
+        lims.push(Limitation::new("symbols_missing", "the file has more symbols, or longer names, than are read; the rest are missing"));
     }
     if bin.relocations.len() > CAP || bin.relocation_count > bin.relocations.len() {
         lims.push(Limitation::new("relocations_capped", "only part of the relocation list is kept"));

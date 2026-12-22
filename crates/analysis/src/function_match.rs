@@ -349,8 +349,9 @@ fn prints(img: &Image, prog: &Program, ctl: &dyn Control, what: &str) -> Result<
     Ok(out)
 }
 
-/// What comparing two bodies found, and what differs beyond the bytes.
-fn compare(l: &Print, r: &Print, same_processor: bool) -> (BodyStatus, Vec<&'static str>) {
+/// What comparing two bodies found, and what differs beyond the bytes. `unlinked`: the bytes hold
+/// placeholders, the same ones whatever is called.
+fn compare(l: &Print, r: &Print, same_processor: bool, unlinked: bool) -> (BodyStatus, Vec<&'static str>) {
     if !same_processor || !l.whole || !r.whole {
         return (BodyStatus::NotCompared, Vec::new());
     }
@@ -371,7 +372,8 @@ fn compare(l: &Print, r: &Print, same_processor: bool) -> (BodyStatus, Vec<&'sta
         BodyStatus::Changed
     };
     // Equal bytes that reach different things are different code once it is linked.
-    if body == BodyStatus::SameApartFromAddresses && !differences.is_empty() {
+    let hides_addresses = body == BodyStatus::SameApartFromAddresses || unlinked && body == BodyStatus::Identical;
+    if hides_addresses && !differences.is_empty() {
         return (BodyStatus::Changed, differences);
     }
     (body, differences)
@@ -385,6 +387,8 @@ struct Matcher<'a> {
     left_free: Vec<bool>,
     right_free: Vec<bool>,
     same_processor: bool,
+    /// One of the two is an object file.
+    unlinked: bool,
     out: MatchResult,
     noted: Vec<(MatchMethod, Vec<usize>, Vec<usize>)>,
 }
@@ -422,7 +426,7 @@ impl Matcher<'_> {
         if let Some(x) = self.right_free.get_mut(ri) {
             *x = false;
         }
-        let (body, differences) = compare(l, r, self.same_processor);
+        let (body, differences) = compare(l, r, self.same_processor, self.unlinked);
         let confidence = match method {
             MatchMethod::ExactName | MatchMethod::NameWithoutHash => MatchConfidence::High,
             MatchMethod::IdenticalBytes if l.size >= STRONG_BODY_BYTES => MatchConfidence::High,
@@ -486,6 +490,7 @@ pub fn match_programs(left: (&Image, &Program), right: (&Image, &Program), ctl: 
         left_free: vec![true; lp.len()],
         right_free: vec![true; rp.len()],
         same_processor,
+        unlinked: [left.0, right.0].iter().any(|img| img.bin.kind == "relocatable"),
         out: MatchResult::default(),
         noted: Vec::new(),
     };

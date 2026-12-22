@@ -861,6 +861,7 @@ fn app_builds_line_up(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "A function listed on one side only isn't proof that it was added or removed: it may have been renamed and rewritten, inlined, split, not found by the analysis, or too small and unnamed to pair (bodies under 16 bytes aren't paired on bytes; counts has how many).",
         ),
     ];
+    lims.extend(super::native_common::address_note(&limg.bin).or_else(|| super::native_common::address_note(&rimg.bin)));
     if weak > 0 {
         lims.push(Limitation::new(
             "structural_pairs_are_guesses",
@@ -1249,7 +1250,7 @@ fn native_source_folder_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
         format!("{done} of {total} functions are written ({written_now} in this run); {remaining} remain. Run this again with the same folder to continue.")
     };
     let capped = st.prog.discovery_capped();
-    let mut lims = Vec::new();
+    let mut lims = Vec::from_iter(super::native_common::address_note(&st.img.bin));
     if functions_by_engine.contains_key("builtin") {
         lims.push(Limitation::new("pseudo_code_inferred", "Files attributed to the built-in decompiler contain register-level, approximate pseudo-C."));
     }
@@ -1616,6 +1617,17 @@ mod tests {
         );
         let counts = &v["result"]["counts"];
         assert_eq!((&counts["by_method"]["name_without_hash"], &counts["by_method"]["exact_name"], &counts["renamed"]), (&json!(3), &json!(0), &json!(0)));
+    }
+
+    /// Every call in an object file has the same bytes until it's linked.
+    #[test]
+    fn an_object_files_function_that_calls_another_one_is_changed() {
+        let build = |name: &str, calls| temp_file(name, &craft_anything_testkit::object_file::two_functions(calls));
+        let old = build("old.o", ["ext", "alpha"]);
+        for (calls, body) in [(["ext", "alpha"], "identical"), (["alpha", "ext"], "changed")] {
+            let v = call(&engine(), "app_builds_line_up", json!({"left": old, "right": build("new.o", calls)}));
+            assert_eq!(pair(&v, "beta")["body"], body, "{v}");
+        }
     }
 
     #[test]

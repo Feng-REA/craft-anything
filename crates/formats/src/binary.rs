@@ -8,7 +8,7 @@
 use crate::{FormatError, hex_addr};
 use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Caps on what we keep from one file.
 pub const MAX_SYMBOLS: usize = 400_000;
@@ -187,7 +187,8 @@ pub struct ImportSlot {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub library: Option<String>,
-    /// `slot` (pointer the loader fills) or `stub` (code that jumps through one).
+    /// `slot` (pointer the loader fills), `stub` (code that jumps through one), or `external` (an
+    /// address given to a symbol that an object file takes from elsewhere).
     pub kind: &'static str,
 }
 
@@ -254,6 +255,15 @@ pub struct Binary {
     pub libraries: Vec<String>,
     pub relocations: Vec<Relocation>,
     pub relocation_count: usize,
+    /// Object files: what the relocations put into the code and data, by address.
+    #[serde(skip)]
+    pub fixups: Vec<crate::relocatable::Fixup>,
+    /// Object files: there are more sections than we keep.
+    #[serde(skip)]
+    pub sections_truncated: bool,
+    /// Object files: there are more relocations than we follow.
+    #[serde(skip)]
+    pub relocations_truncated: bool,
     pub import_slots: Vec<ImportSlot>,
     /// Function entry points the container lists (Mach-O function starts, PE unwind table).
     #[serde(with = "hex_addr::vec")]
@@ -307,6 +317,9 @@ impl Binary {
             libraries: Vec::new(),
             relocations: Vec::new(),
             relocation_count: 0,
+            fixups: Vec::new(),
+            sections_truncated: false,
+            relocations_truncated: false,
             import_slots: Vec::new(),
             function_starts: Vec::new(),
             mitigations: Mitigations::default(),
@@ -372,6 +385,14 @@ impl Binary {
         data.get(off..end)
     }
 
+    /// The fields a relocation fills in that have a part in the `len` bytes at `va`.
+    pub fn fixups_in(&self, va: u64, len: usize) -> &[crate::relocatable::Fixup] {
+        let from = self.fixups.partition_point(|f| f.end() <= va);
+        let rest = self.fixups.get(from..).unwrap_or(&[]);
+        let n = rest.partition_point(|f| f.addr < va.saturating_add(len as u64));
+        rest.get(..n).unwrap_or(&[])
+    }
+
     /// How many file-backed bytes follow `va` inside its section (or segment).
     pub fn backed_len(&self, va: u64) -> Option<u64> {
         if let Some(s) = self.section_at(va)
@@ -419,6 +440,11 @@ impl Binary {
     /// True when `va` lands inside any section or segment.
     pub fn is_mapped(&self, va: u64) -> bool {
         self.section_at(va).is_some() || self.segment_at(va).is_some()
+    }
+
+    /// An object file whose sections all start at 0, so that we gave them addresses.
+    pub fn addresses_are_ours(&self) -> bool {
+        self.kind == "relocatable" && self.format != Format::MachO
     }
 
     /// Name of a defined function symbol at exactly `va`.
@@ -634,7 +660,9 @@ fn parse_object(data: &[u8], slice_offset: u64) -> Result<Binary, FormatError> {
     let mut b = Binary::raw(arch, 0, 0, 0);
     b.format = format;
     b.arch_name = arch_name;
-    b.bits = if file.is_64() { 64 } else { 32 };
+    // A COFF header doesn't say it, so there it's what the processor has.
+    let wide = file.is_64() || format == Format::Coff && matches!(b.arch, Arch::X86_64 | Arch::Aarch64);
+    b.bits = if wide { 64 } else { 32 };
     b.little_endian = file.is_little_endian();
     b.kind = kind;
     b.sections.clear();
@@ -691,6 +719,7 @@ fn parse_object(data: &[u8], slice_offset: u64) -> Result<Binary, FormatError> {
             alloc,
         });
     }
+    let moved = crate::relocatable::place_sections(&file, &mut b);
     for (i, seg) in file.segments().enumerate().take(MAX_SECTIONS) {
         let (o, mut n) = seg.file_range();
         n = n.min((data.len() as u64).saturating_sub(o));
@@ -716,11 +745,12 @@ fn parse_object(data: &[u8], slice_offset: u64) -> Result<Binary, FormatError> {
             }
         }
     }
-    // PE sections double as segments in `object`; keep one list.
-    if format == Format::Pe {
+    // PE and COFF sections double as segments in `object`; keep one list.
+    if matches!(format, Format::Pe | Format::Coff) {
         b.segments.clear();
     }
-    collect_symbols(&file, &mut b);
+    collect_symbols(&file, data.len(), &moved, &mut b);
+    crate::relocatable::read_fixups(crate::relocatable::MAX_FIXUPS, data.len(), &file, &moved, &mut b);
     // Imports and exports.
     match file.imports() {
         Ok(list) => {
@@ -834,19 +864,41 @@ fn sym_kind(k: object::SymbolKind) -> SymbolKind {
     }
 }
 
-fn collect_symbols(file: &object::File<'_>, b: &mut Binary) {
+fn collect_symbols(file: &object::File<'_>, file_size: usize, moved: &HashMap<object::SectionIndex, crate::relocatable::Place>, b: &mut Binary) {
+    let ours = b.addresses_are_ours();
+    let placed = |addr: u64, section: Option<object::SectionIndex>| addr.wrapping_add(section.and_then(|i| moved.get(&i)).map_or(0, |p| p.shift));
     let mut seen: BTreeSet<(String, u64)> = BTreeSet::new();
+    // Bytes left for names.
+    let mut name_room = if ours { file_size.saturating_mul(2).saturating_add(1 << 16) } else { usize::MAX };
+    let mut imported = BTreeSet::new();
     let mut push = |b: &mut Binary, s: &object::Symbol<'_, '_>, dynamic: bool| {
         let Ok(name) = s.name() else { return };
         if name.is_empty() {
             return;
         }
-        let kind = sym_kind(s.kind());
+        // A place in a section that has no addresses, or in none, is no place to name.
+        let unplaced = ours && !s.is_undefined() && s.section_index().is_none_or(|i| !moved.contains_key(&i));
+        let kind = if unplaced { SymbolKind::Other } else { sym_kind(s.kind()) };
         if matches!(kind, SymbolKind::Section | SymbolKind::File) {
             return;
         }
-        if !seen.insert((name.to_string(), s.address())) {
+        let addr = placed(s.address(), s.section_index());
+        let key = (name.to_string(), addr);
+        if seen.contains(&key) {
             return;
+        }
+        let Some(room) = name_room.checked_sub(name.len()) else {
+            b.symbols_truncated = true;
+            return;
+        };
+        name_room = room;
+        seen.insert(key);
+        // `object` only knows the imports of linked ELF and COFF files.
+        if ours && s.is_undefined() && b.imports.len() < MAX_IMPORTS {
+            let name = name.strip_prefix("__imp_").filter(|_| b.format == Format::Coff).unwrap_or(name);
+            if imported.insert(name.to_string()) {
+                b.imports.push(Import { name: name.to_string(), library: None, ordinal: None, slot: None });
+            }
         }
         if b.symbols.len() >= MAX_SYMBOLS {
             b.symbols_truncated = true;
@@ -855,7 +907,7 @@ fn collect_symbols(file: &object::File<'_>, b: &mut Binary) {
         b.symbols.push(Symbol {
             name: name.to_string(),
             demangled: demangle(name),
-            addr: s.address(),
+            addr,
             size: s.size(),
             kind,
             global: s.is_global(),
@@ -900,16 +952,23 @@ fn collect_symbols(file: &object::File<'_>, b: &mut Binary) {
     // Section relocations (object files).
     if file.kind() == object::ObjectKind::Relocatable {
         for sec in file.sections() {
+            // Without addresses, as debug data is, or outside of its section, a place can't be given.
+            let unplaced = ours && !moved.contains_key(&sec.index());
             for (off, r) in sec.relocations() {
                 b.relocation_count += 1;
-                if b.relocations.len() >= MAX_RELOCATIONS {
+                if b.relocations.len() >= MAX_RELOCATIONS || unplaced || (ours && off >= sec.size()) {
                     continue;
                 }
                 let symbol = match r.target() {
                     object::RelocationTarget::Symbol(idx) => file.symbol_by_index(idx).ok().and_then(|s| s.name().ok().map(String::from)),
                     _ => None,
                 };
-                b.relocations.push(Relocation { addr: sec.address().saturating_add(off), kind: format!("{:?}", r.kind()), symbol, addend: r.addend() });
+                b.relocations.push(Relocation {
+                    addr: placed(sec.address(), Some(sec.index())).saturating_add(off),
+                    kind: format!("{:?}", r.kind()),
+                    symbol,
+                    addend: r.addend(),
+                });
             }
         }
     }

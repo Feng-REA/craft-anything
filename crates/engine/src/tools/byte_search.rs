@@ -243,6 +243,7 @@ fn native_bytes_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         "file_bytes_only",
         "The file's bytes are searched as stored: compressed, encrypted or packed regions and data built at run time are not seen, so no match is not proof of absence.",
     )];
+    lims.extend(bin.and_then(super::native_common::address_note));
     if bin.is_none() {
         lims.push(Limitation::new("no_addresses", "This file is not a readable ELF, PE or Mach-O program, so matches carry file offsets only."));
     } else {
@@ -367,6 +368,24 @@ mod tests {
         assert_eq!(m["address"], format!("{:#x}", l.rodata_va));
         assert_eq!(m["section"], ".rodata");
         assert_eq!(m["matched"], "utf8");
+    }
+
+    #[test]
+    fn addresses_in_an_object_file_are_said_to_be_ours() {
+        let bytes = tk::object_file::two_functions(["ext", "alpha"]);
+        let e = engine_with("two.o", &bytes);
+        let path = tk::temp_file("two.o", &bytes).to_string_lossy().into_owned();
+        for (tool, params) in [
+            ("native_bytes_find", json!({"pattern": "e8 00 00"})),
+            ("native_address_show", json!({"address": "0x10"})),
+            ("native_functions_list", json!({})),
+            ("app_builds_line_up", json!({"left": path, "right": path})),
+        ] {
+            let r = call(&e, tool, params);
+            assert!(r["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "object_file_addresses"), "{tool}: {r}");
+        }
+        let r = call(&e, "native_functions_search", json!({"pattern": "ext"}));
+        assert_eq!((&r["result"]["matches"][0]["kind"], &r["result"]["imports"]), (&json!("import"), &json!(1)), "{r}");
     }
 
     #[test]

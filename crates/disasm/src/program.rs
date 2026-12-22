@@ -5,6 +5,7 @@ use crate::decode::{ArmConsts, Flow, Insn, Kind, Mode, Op};
 use crate::image::Image;
 use crate::{Control, DisasmError};
 use craft_anything_formats::hex_addr;
+use craft_anything_formats::relocatable::Holds;
 use craft_anything_formats::strings::Encoding;
 use craft_anything_formats::{Format, SymbolKind};
 use serde::Serialize;
@@ -173,7 +174,7 @@ pub struct ProgString {
 pub struct SlotInfo {
     pub name: String,
     pub library: Option<String>,
-    /// slot or stub
+    /// slot, stub or external
     pub kind: &'static str,
 }
 
@@ -208,6 +209,9 @@ pub struct Program {
     name_index: BTreeMap<String, u64>,
     symbol_noreturn: BTreeSet<u64>,
 }
+
+/// Code of the limitation, and why something in an object file has no target.
+pub const RELOCATIONS_NOT_FOLLOWED: (&str, &str) = ("relocations_not_followed", "the linker has yet to put in an address and this app can't tell which");
 
 const NORETURN: &[&str] = &[
     "exit",
@@ -300,7 +304,7 @@ impl Program {
         // Stubs: Mach-O stub entries from the indirect symbol table, plus PLT entries.
         let mut stubs: BTreeMap<u64, String> = BTreeMap::new();
         for (a, s) in &slots {
-            if s.kind == "stub" {
+            if s.kind != "slot" {
                 stubs.insert(*a, s.name.clone());
             }
         }
@@ -318,7 +322,7 @@ impl Program {
             seeds.push((clean(e), "entry_point"));
         }
         for s in &bin.symbols {
-            if s.defined && s.kind == SymbolKind::Function && s.addr != 0 {
+            if s.defined && s.kind == SymbolKind::Function && (s.addr != 0 || bin.kind == "relocatable") {
                 seeds.push((clean(s.addr), "symbol"));
             }
         }
@@ -544,7 +548,7 @@ impl Program {
         }
         // Names.
         let mut data_names = BTreeMap::new();
-        for s in bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Data && s.addr != 0) {
+        for s in bin.symbols.iter().filter(|s| s.defined && s.kind == SymbolKind::Data && (s.addr != 0 || bin.kind == "relocatable")) {
             data_names.entry(s.addr).or_insert_with(|| s.name.clone());
         }
         let main_guess = guess_main(img, mode, &functions, &slots);
@@ -594,6 +598,25 @@ impl Program {
         }
         if stats.truncated_functions > 0 {
             limitations.push(("functions_truncated".into(), format!("{} functions hit the per-function instruction limit", stats.truncated_functions)));
+        }
+        if bin.addresses_are_ours() && (bin.sections_truncated || bin.symbols_truncated) || bin.relocations_truncated {
+            limitations.push((
+                "function_limit".into(),
+                "the file has more sections, names or relocations than are read; functions may be missing, cut in two or not analysed".into(),
+            ));
+        }
+        if bin.relocations_truncated {
+            limitations.push((
+                RELOCATIONS_NOT_FOLLOWED.0.into(),
+                "the file has more relocations than are read; in the rest of its code, calls and references may be missing or lead to the wrong place".into(),
+            ));
+        }
+        let unresolved = bin.fixups.iter().filter(|f| f.holds == Holds::Unknown).count();
+        if unresolved > 0 {
+            limitations.push((
+                RELOCATIONS_NOT_FOLLOWED.0.into(),
+                format!("the file has {unresolved} places where {}; the calls, references and switch cases there aren't shown", RELOCATIONS_NOT_FOLLOWED.1),
+            ));
         }
         if bin.mitigations.stripped {
             limitations.push(("stripped_binary".into(), "no local symbols: most function names are generated (sub_…)".into()));
@@ -742,6 +765,8 @@ pub struct Callee {
 pub fn slot_label(s: &SlotInfo) -> String {
     if s.kind == "stub" {
         format!("{}@stub", s.name)
+    } else if s.kind == "external" {
+        s.name.clone()
     } else if s.library.as_deref().is_some_and(|l| l.to_ascii_lowercase().ends_with(".dll")) {
         format!("__imp_{}", s.name)
     } else {
@@ -922,6 +947,10 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     if let Some(name) = ctx.stubs.get(&target).filter(|_| a == first) {
                         sc.thunk_of = Some(name.clone());
                     }
+                    if let Some(call) = call_outside(ctx, a, target) {
+                        sc.calls.push(call);
+                        break;
+                    }
                     // An unconditional jump below the entry, to code this function hasn't
                     // reached another way, leaves it: a tail call to a function nothing else
                     // names (a stripped program's `frame_dummy` jumping to `register_tm_clones`,
@@ -937,6 +966,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                 }
                 Flow::Cond { target } => {
                     sc.xrefs.push(Xref { from: a, to: target, kind: XrefKind::Jump });
+                    sc.calls.extend(call_outside(ctx, a, target));
                     sc.leaders.insert(next);
                     // A branch to another function's entry is a conditional tail call, not this body.
                     if target != entry && known.contains(&target) {
@@ -961,7 +991,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                         sc.xrefs.push(Xref { from: a, to: s, kind: if import.is_some() { XrefKind::Import } else { XrefKind::Data } });
                     }
                     let noreturn = import.as_deref().is_some_and(is_noreturn);
-                    sc.calls.push(CallSite { site: a, target: None, import, indirect: true });
+                    sc.calls.push(CallSite { site: a, target: None, import, indirect: !ins.is_unresolved_branch() });
                     if noreturn && ins.cond.is_none() {
                         break;
                     }
@@ -972,6 +1002,9 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                             sc.thunk_of = Some(si.name.clone());
                         }
                         sc.calls.push(CallSite { site: a, target: None, import: Some(si.name.clone()), indirect: true });
+                    } else if ins.is_unresolved_branch() {
+                        // The assembler fills in a jump inside of a section, so this one leaves.
+                        sc.calls.push(CallSite { site: a, target: None, import: None, indirect: false });
                     } else if let Some(mut jt) = jump_table(img, &recent, &ins) {
                         // A switch stays inside its own function: entries outside the known
                         // function starts around the jump were read past the table's end.
@@ -1016,6 +1049,12 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
         }
     }
     sc
+}
+
+/// A jump from an object file into another one leaves as a call does.
+fn call_outside(ctx: &Ctx<'_>, site: u64, target: u64) -> Option<CallSite> {
+    let slot = ctx.slots.get(&target).filter(|s| s.kind == "external")?;
+    Some(CallSite { site, target: Some(target), import: Some(slot.name.clone()), indirect: false })
 }
 
 /// The first instruction of the function that isn't a landing pad (`endbr64`, `bti`).
@@ -1068,12 +1107,17 @@ fn jump_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<JumpTa
 
 fn read_table(img: &Image, site: u64, table: u64, size: u8, bound: usize, decode: impl Fn(u64) -> u64) -> Option<JumpTable> {
     let mut targets = Vec::new();
+    // In an object file an address is there only where a relocation says so. A table of distances has 4 bytes for each.
+    let addresses = img.bin.kind == "relocatable" && u64::from(size) == img.pointer_size();
     for i in 0..bound.min(1024) as u64 {
         let at = table.checked_add(i * u64::from(size))?;
-        let Some(raw) = img.read(at, usize::from(size)) else { break };
+        if img.is_unresolved(at, usize::from(size)) || addresses && img.address_at(at, size.into()).is_none() {
+            break;
+        }
+        let Some(raw) = img.read_linked(at, usize::from(size)) else { break };
         let v = match raw.len() {
-            8 => u64::from_le_bytes(raw.try_into().ok()?),
-            4 => u64::from(u32::from_le_bytes(raw.try_into().ok()?)),
+            8 => u64::from_le_bytes(raw.as_ref().try_into().ok()?),
+            4 => u64::from(u32::from_le_bytes(raw.as_ref().try_into().ok()?)),
             _ => break,
         };
         let t = decode(v);
@@ -1272,9 +1316,15 @@ fn pointer_scan(img: &Image, mode: Mode, limits: &Limits, functions: &BTreeMap<u
                 return;
             }
             let Some(w) = bytes.get(i..i + ptr as usize) else { break };
-            let v = if ptr == 8 { w.try_into().ok().map(u64::from_le_bytes) } else { w.try_into().ok().map(|x| u64::from(u32::from_le_bytes(x))) };
+            let v = if bin.kind == "relocatable" {
+                s.addr.checked_add(i as u64).and_then(|at| img.pointer_at(at))
+            } else if ptr == 8 {
+                w.try_into().ok().map(u64::from_le_bytes)
+            } else {
+                w.try_into().ok().map(|x| u64::from(u32::from_le_bytes(x)))
+            };
             if let Some(v) = v
-                && v != 0
+                && (v != 0 || bin.kind == "relocatable")
             {
                 let Some(from) = s.addr.checked_add(i as u64) else { break };
                 let code_target = clean_code_addr(mode, v);

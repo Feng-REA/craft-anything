@@ -284,7 +284,15 @@ pub struct Insn {
     pub sets_flags: bool,
 }
 
+/// What an operand says in place of an address that is still missing in an object file.
+pub const UNRESOLVED: &str = "unresolved";
+
 impl Insn {
+    /// A call or jump whose own target is still missing, unlike one through a register.
+    pub fn is_unresolved_branch(&self) -> bool {
+        matches!(self.ops.first(), Some(Op::Reg(r)) if r == UNRESOLVED)
+    }
+
     pub fn text(&self) -> String {
         if self.operands.is_empty() { self.mnemonic.clone() } else { format!("{} {}", self.mnemonic, self.operands) }
     }

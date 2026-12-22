@@ -91,7 +91,8 @@ pub struct GoPclntab {
     pub declared_functions: u64,
     /// Where entry addresses are based: `header` (the table's own text start), `text-section`
     /// (the header field is zero until load-time relocation, so the text section address is used),
-    /// or `absolute` (older layouts store full addresses).
+    /// `object-file` (the same, with the address we gave the section), or `absolute` (older layouts
+    /// store full addresses).
     pub text_start_source: &'static str,
     pub functions: Vec<GoFunction>,
     /// Some declared functions were omitted because of unreadable records/names or a limit.
@@ -266,12 +267,27 @@ pub fn inspect(data: &[u8], architecture: Option<&str>) -> Result<GoReport, Form
             buildinfo = found;
         }
     }
-    let text_va = file.sections().find(|s| matches!(s.name().ok(), Some(".text" | "__text"))).map(|s| s.address());
-    let pclntab = find_pclntab(&file, body, container, text_va, &mut warnings);
+    let mut text_va = file.sections().find(|s| matches!(s.name().ok(), Some(".text" | "__text"))).map(|s| s.address());
+    // In an object file that's 0, and the other tools go by the address we gave the section.
+    let object_file = file.kind() == object::ObjectKind::Relocatable;
+    let ours = object_file.then(|| crate::parse_binary(body).ok()).flatten().filter(|b| b.addresses_are_ours());
+    if let Some(b) = &ours {
+        text_va = b.sections.iter().find(|s| s.name == ".text" && s.alloc).map(|s| s.addr);
+    }
+    let mut pclntab = find_pclntab(&file, body, container, text_va, &mut warnings);
     let mut per_pkg: BTreeMap<String, usize> = BTreeMap::new();
     if let Some(p) = &pclntab {
         for f in &p.functions {
             *per_pkg.entry(package_of(&f.name)).or_default() += 1;
+        }
+    }
+    if let Some(p) = pclntab.as_mut().filter(|_| ours.is_some()) {
+        if p.text_start_source == "text-section" {
+            p.text_start_source = "object-file";
+        } else {
+            p.functions.clear();
+            p.truncated = true;
+            warnings.push("the function table has no addresses before the file is linked, so its functions are left out".into());
         }
     }
     let mut packages: Vec<GoPackage> = per_pkg.into_iter().map(|(package, functions)| GoPackage { package, functions }).collect();
