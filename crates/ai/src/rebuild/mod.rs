@@ -39,6 +39,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 pub mod activity;
+mod baseline;
 mod brief;
 mod check;
 pub mod feed;
@@ -1319,6 +1320,13 @@ impl Worker {
         let mut reminded = false;
         // The builder finished and only the check didn't: the build is there to check.
         let mut only_check = carrying_on && !first && opts.message.is_none() && ws.manifest.awaiting_check;
+        // A person's own project may have tests that fail already, whatever they ask for. They are
+        // run once before the builder changes anything, so the checks hold it only to what it
+        // breaks (R2.7, #3118). A resumed or retried run keeps the record the request began with;
+        // a new request replaces it, or removes it when the setting is off.
+        if new_request && !only_check && ws.manifest.own_project() {
+            self.record_own_tests_baseline(ws)?;
+        }
         loop {
             if !std::mem::take(&mut only_check) {
                 progress = BuildProgress::load(&ws.root)?;
@@ -1338,6 +1346,11 @@ impl Worker {
                 };
                 self.step(ws, Step::Build, Status::Building, doing)?;
                 ws.manifest.awaiting_check = false;
+                // What the builder is about to change hasn't been checked: a request that ends
+                // before a round holds the tests leaves the record of their start in place.
+                if ws.manifest.own_project() {
+                    baseline::Baseline::settle(&ws.root, false)?;
+                }
                 let language_files = stacks::language_files(&ws.app_dir());
                 let reply = self.builder_turn(ws, agent.as_mut(), &prompt, deep, fresh.take(), &mut fingerprints);
                 // Kept even when the turn failed: the conversation is still worth carrying.
