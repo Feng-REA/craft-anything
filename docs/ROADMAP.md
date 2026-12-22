@@ -1840,6 +1840,10 @@ Owner: open · Status: in progress
       #1688, #460), once Hermes's ACP mode says how it takes one; and run `hermes acp` live with a
       real Hermes, which hasn't been done here
 - [ ] An MCP tool for an agent's ACP switch (only the app and `ai acp` set it today)
+- [ ] Save the other backend options (program, folder, effort, model, on/off, tools, request rate)
+      the way the ACP switch is: they read the settings before taking the session, so two saved at
+      once can undo each other, and one can undo an ACP change (`config::change_backend` reads and
+      saves under one session guard, onto what's on disk)
 
 **Finding them:**
 - [ ] #105, #135, #259, #385 and #423 predate 0.3.0, which looks in more places, and came through

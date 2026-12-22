@@ -1074,6 +1074,11 @@ too, so such a config.toml was a first start and the next save put a file where 
 read's error describes the end of the path it followed, not the path: before treating "not
 found" as "nothing to lose", look at the path itself without following it (`symlink_metadata`).
 
+**A setting shown as saved, not as used.** The ACP switch and `ai acp` read the saved `acp` value,
+while a run ignores it over SSH and beside a chosen catalogue model, so both could say "on" for an
+agent that ran without it. A screen or command that says how something will run asks the function
+the run asks (`cli_agents::acp_transport`), and a choice that can't take effect is refused.
+
 **A save that changed memory first.** Adding an AI in the app put it in the session's settings,
 then the file write failed (on Windows, likely a virus scan holding config.toml), so the app showed
 the AI and its role while nothing was saved, and the error sat in the message bar behind the Settings
