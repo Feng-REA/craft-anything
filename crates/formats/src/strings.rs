@@ -164,7 +164,7 @@ fn wide_texts(data: &[u8], min_len: usize, max_count: usize) -> Vec<(usize, usiz
         // the upper byte of every Devanagari letter, so text with tabs has to go on to the unit.
         let mut at = start;
         loop {
-            let (stop, chars, _) = narrow_run(data, at);
+            let (stop, chars, multibyte) = narrow_run(data, at);
             let tabs = data.get(at..stop).is_some_and(|text| text.contains(&b'\t'));
             if chars < min_len || data.get(stop) != Some(&0) || (tabs && stop < end) {
                 break;
@@ -173,6 +173,9 @@ fn wide_texts(data: &[u8], min_len: usize, max_count: usize) -> Vec<(usize, usiz
             // Past the end when there is nothing but narrow strings here.
             if at.is_multiple_of(2) || at > end {
                 start = at;
+            } else if multibyte {
+                // No text starts at an odd place, and UTF-8 is none. ASCII may be the start of one: `未打开`.
+                start = end;
             }
         }
         if data.get(start..end).is_some_and(|text| is_wide_text(text, min_len)) {
@@ -319,6 +322,7 @@ mod tests {
         let texts = [
             "設定を保存しました",
             "请选择要打开的文件",
+            "未打开文件",
             "설정을 저장했습니다",
             "Größe ändern",
             "Zapisz później",
@@ -375,8 +379,8 @@ mod tests {
     /// The bytes of these make characters of one writing system too.
     #[test]
     fn what_was_found_before_isnt_lost_to_a_wide_text() {
-        for text in ["Путь: ", "A\tC\tE\tG\t"] {
-            let found = extract(&[text.as_bytes(), &[0, 0]].concat(), 0, 4, 10);
+        for (text, next) in [("Путь: ", ""), ("Путь: ", "\0x%d"), ("A\tC\tE\tG\t", "")] {
+            let found = extract(&[text.as_bytes(), next.as_bytes(), &[0, 0]].concat(), 0, 4, 10);
             assert_eq!(found.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), [text]);
         }
         // Too long to be kept whole, so its end is still found by itself.
