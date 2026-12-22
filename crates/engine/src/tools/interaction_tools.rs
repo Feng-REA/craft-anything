@@ -654,7 +654,8 @@ const COMMAND_BREAKS: [char; 7] = [';', '&', '|', '(', ')', '<', '>'];
 /// shell to is kept, and the folder before it too, since a `cd` before `;` or `||` may fail. Each
 /// word, and its parts between operators, after `=` and after a short option (`-I../x`), is
 /// resolved against every one of those folders and followed through links; a wildcard is
-/// matched against the original's folder name by name. This reads the text alone: a path the
+/// matched against the original's folder name by name, and against what is on disk, so one that
+/// passes through a link (`link/*.txt`, `l*/x`) is followed too ([`wildcard_opens`]). This reads the text alone: a path the
 /// command builds when it runs (`$VAR`, `$(…)`, a script's own `cd`), or a folder above the
 /// original that a program walks into (`find ..`), isn't seen.
 fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> bool {
@@ -724,13 +725,85 @@ fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> b
             }
         }
     }
+    let mut looks = MAX_WILDCARD_LOOKS;
     names.into_iter().filter_map(|name| expand_home(&name, home.as_deref())).any(|name| {
         let name = name.to_string_lossy();
-        folders
-            .iter()
-            .filter_map(|f| resolve_as_opened(f, &name))
-            .any(|p| if name.contains(['*', '?', '[']) { roots.iter().any(|r| glob_reaches(&p, r, project)) } else { lands(&p) })
+        folders.iter().filter_map(|f| resolve_as_opened(f, &name)).any(|p| {
+            if name.contains(WILDCARDS) { roots.iter().any(|r| glob_reaches(&p, r, project)) || wildcard_opens(&p, &lands, &mut looks) } else { lands(&p) }
+        })
     })
+}
+
+/// Characters that make a word a wildcard for the shell.
+const WILDCARDS: [char; 3] = ['*', '?', '['];
+
+/// The most folder entries one command's wildcards may make [`wildcard_opens`] look at; a command
+/// that needs more is refused, since what it opens isn't known.
+const MAX_WILDCARD_LOOKS: usize = 200_000;
+
+/// Whether a wildcard path (already resolved) matches something on disk that `lands` where it
+/// mustn't, following the links it passes through: the folder a wildcard reads, a link it matches,
+/// or the path that follows. `**` matches folders at any depth but isn't followed through links,
+/// which are checked themselves. A folder that can't be read gives the shell nothing either.
+fn wildcard_opens(pattern: &Path, lands: &dyn Fn(&Path) -> bool, looks: &mut usize) -> bool {
+    let parts: Vec<Component<'_>> = pattern.components().collect();
+    let mut open = vec![(PathBuf::new(), 0usize)];
+    while let Some((at, depth)) = open.pop() {
+        let Some(part) = parts.get(depth) else {
+            if lands(&at) {
+                return true;
+            }
+            continue;
+        };
+        let text = part.as_os_str().to_string_lossy();
+        // A Windows path's `\\?\` prefix isn't a wildcard.
+        if !matches!(part, Component::Normal(_)) || !text.contains(WILDCARDS) {
+            open.push((at.join(part), depth + 1));
+            continue;
+        }
+        if lands(&at) {
+            return true;
+        }
+        let any_depth = text == "**";
+        if any_depth {
+            open.push((at.clone(), depth + 1));
+        }
+        let pattern = as_the_shell_matches(&text);
+        let Ok(entries) = std::fs::read_dir(&at) else { continue };
+        for entry in entries.flatten() {
+            let Some(left) = looks.checked_sub(1) else { return true };
+            *looks = left;
+            if !wildcard_matches(&pattern, &as_the_shell_matches_name(&entry.file_name().to_string_lossy())) {
+                continue;
+            }
+            let path = entry.path();
+            let kind = entry.file_type().ok();
+            let link = kind.is_none_or(|k| k.is_symlink());
+            let folder = kind.is_some_and(|k| k.is_dir());
+            if link && lands(&path) {
+                return true;
+            }
+            if any_depth && folder {
+                open.push((path.clone(), depth));
+            }
+            // An ordinary file the last part matches is in a folder that was already checked.
+            if link || folder || depth + 1 < parts.len() {
+                open.push((path, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+/// A wildcard as the system's shell matches it against a name. cmd's `?` may also match nothing and
+/// its `*.*` a name without a dot, so on Windows both are read as `*`, which can only match more.
+fn as_the_shell_matches(pattern: &str) -> String {
+    if cfg!(windows) { pattern.to_lowercase().replace('?', "*").replace("*.*", "*") } else { pattern.to_string() }
+}
+
+/// A file's name for [`as_the_shell_matches`]: Windows ignores case.
+fn as_the_shell_matches_name(name: &str) -> String {
+    if cfg!(windows) { name.to_lowercase() } else { name.to_string() }
 }
 
 /// A command word that moves the shell to another folder (bash, cmd and PowerShell spellings).
@@ -2106,6 +2179,58 @@ mod tests {
         assert!(!matches!(&deep, Ok(Err(why)) if why == OFF_LIMITS), "{deep:?}");
     }
 
+    #[test]
+    fn a_wildcard_is_checked_against_what_it_matches_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        for folder in ["src/deep", "other"] {
+            std::fs::create_dir_all(app.join(folder)).unwrap();
+        }
+        std::fs::write(app.join("src/deep/a.rs"), "x").unwrap();
+        let secret = app.join("src").join("deep");
+        let lands = |p: &Path| p.starts_with(&secret);
+        let opens = |pattern: &str, mut looks: usize| wildcard_opens(&app.join(pattern), &lands, &mut looks);
+        for pattern in ["src/deep/*", "src/*", "s*/deep/a.rs", "*/d*p/*.rs", "**/a.rs"] {
+            assert!(opens(pattern, 1000), "{pattern}");
+        }
+        for pattern in ["oth*", "other/*", "src/x*", "gone/*", "*.toml"] {
+            assert!(!opens(pattern, 1000), "{pattern}");
+        }
+        assert!(opens("oth*", 1), "past the limit what it opens isn't known, so it's refused");
+    }
+
+    /// The same as the Unix test, with a junction, which needs no special rights to make.
+    #[cfg(windows)]
+    #[test]
+    fn clean_room_follows_a_junction_a_command_reads_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("orig");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("secret.txt"), "x").unwrap();
+        let w = Workspace::create(&dir.path().join("projects"), "g", "Recreate this game", TargetRef::Local { path: game.clone() }).unwrap();
+        let app = w.app_dir();
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("src").join("main.rs"), "x").unwrap();
+        let refused = |command: &str| off_limits_from(Some(&w), "Bash", &json!({"command": command}), Some(&app)).is_some();
+        assert!(!refused(r"type *.txt"), "no link yet");
+        let made =
+            craft_anything_platform::process::Process::new("cmd").args(["/D", "/C", "mklink", "/J"]).args([app.join("lnk"), game.clone()]).run().unwrap();
+        assert!(app.join("lnk").join("secret.txt").exists(), "{made:?}");
+        for command in [
+            r"type lnk\secret.txt",
+            r"type lnk\*.txt",
+            r"for /d %d in (l*) do type %d\secret.txt",
+            r"for /d %d in (*.*) do type %d\secret.txt",
+            r"type LN?\secret.txt",
+            r"type lnk?\secret.txt",
+        ] {
+            assert!(refused(command), "{command}");
+        }
+        for command in [r"type src\*.rs", "cargo build", "echo hello"] {
+            assert!(!refused(command), "{command}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn clean_room_follows_a_link_a_command_reads_through() {
@@ -2122,6 +2247,11 @@ mod tests {
         assert!(refused("cd link && cat file"));
         assert!(refused("cat l\\ink/file"), "a POSIX shell drops the backslash");
         assert!(!refused("cat src/main.rs"));
+        // A wildcard inside the link, one that matches the link, and one below it.
+        for command in ["cat link/*", "cat l*k/file", "cd l* && cat file", "for f in l*; do cat $f/file; done", "ls **/file"] {
+            assert!(refused(command), "{command}");
+        }
+        assert!(!refused("cat src/*.rs"));
         #[cfg(target_os = "linux")]
         {
             // Paths are compared as written: on a case-sensitive system ORIG isn't orig.
