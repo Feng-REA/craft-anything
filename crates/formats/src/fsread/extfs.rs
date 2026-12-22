@@ -229,12 +229,17 @@ fn inline_continuation<'a>(data: &'a [u8], sb: &Sb, inode_off: u64) -> Option<&'
         return None;
     }
     let mut pos = first;
-    while pos.checked_add(16)? <= inode.len() {
-        let entry = &inode[pos..pos + 16];
+    let mut found = None;
+    loop {
+        let end = pos.checked_add(16)?;
+        if end > inode.len() {
+            return None;
+        }
+        let entry = &inode[pos..end];
         let name_len = usize::from(entry[0]);
         let name_index = entry[1];
         if name_len == 0 && name_index == 0 {
-            return None;
+            break;
         }
         let value_offs = usize::from(u16::from_le_bytes([entry[2], entry[3]]));
         let value_inum = u32::from_le_bytes(entry[4..8].try_into().ok()?);
@@ -243,20 +248,22 @@ fn inline_continuation<'a>(data: &'a [u8], sb: &Sb, inode_off: u64) -> Option<&'
         let name_end = name_start.checked_add(name_len)?;
         let name = inode.get(name_start..name_end)?;
         if name_index == SYSTEM_INDEX && name == b"data" {
-            if value_inum != 0 {
+            if found.is_some() || value_inum != 0 {
                 return None;
             }
-            let value_start = first.checked_add(value_offs)?;
-            let value_end = value_start.checked_add(value_size)?;
-            if value_end > inode.len() {
-                return None;
-            }
-            return inode.get(value_start..value_end);
+            found = Some((value_offs, value_size));
         }
         let entry_len = (16usize.checked_add(name_len)?.checked_add(3)?) & !3;
         pos = pos.checked_add(entry_len)?;
     }
-    None
+    let (value_offs, value_size) = found?;
+    let entries_end = pos.checked_add(4)?;
+    let value_start = first.checked_add(value_offs)?;
+    let value_end = value_start.checked_add(value_size)?;
+    if value_end > inode.len() || value_start > inode.len() || (value_size != 0 && value_start < entries_end) {
+        return None;
+    }
+    inode.get(value_start..value_end)
 }
 
 /// Assemble `size` bytes of an inline-data inode from the 60-byte `i_block` payload and, past
@@ -280,7 +287,7 @@ fn inline_data(data: &[u8], sb: &Sb, inode_off: u64, size: u64) -> Option<Vec<u8
 }
 
 fn file_data(data: &[u8], sb: &Sb, inode_off: u64, flags: u32, size: u64, limits: &Limits, img: &mut FsImage) -> Option<Vec<u8>> {
-    if size == 0 {
+    if size == 0 && flags & INLINE_DATA_FL == 0 {
         return Some(Vec::new());
     }
     if size > limits.max_file_bytes || img.bytes.saturating_add(size) > limits.max_total_bytes {
@@ -353,28 +360,57 @@ fn walk(data: &[u8], sb: &Sb, ino: u32, parent: &str, limits: &Limits, img: &mut
         // Read the directory's data (a run of entry blocks) and parse entries.
         file_data(data, sb, inode_off, flags, size, &Limits { max_file_bytes: 64 << 20, ..*limits }, img).unwrap_or_default()
     };
-    let mut pos = if inline { 4usize } else { 0usize };
-    while pos + 8 <= dir_bytes.len() {
-        if img.entries.len() >= limits.max_entries {
+    // Ext4 stores entries in two separate regions: after the four-byte parent inode in i_block
+    // (at most 56 bytes), and in the system.data continuation starting at its offset zero. Neither
+    // region's last record extends into the other; both fill their own region.
+    let mut regions = [(0usize, 0usize); 2];
+    let mut region_count = 1usize;
+    if inline {
+        if dir_bytes.len() < 4 {
+            img.warn(format!("{parent}: inline directory is too short for its parent inode"));
             img.complete = false;
             return;
         }
-        let dr = Reader::new(&dir_bytes);
-        let child = dr.u32_le(pos).unwrap_or(0);
-        let raw_rec_len = dr.u16_le(pos + 4).unwrap_or(0) as usize;
-        let rec_len = if inline && (raw_rec_len == 0 || raw_rec_len == 0xffff) { dir_bytes.len() - pos } else { raw_rec_len };
-        let name_len = dr.u8(pos + 6).unwrap_or(0) as usize;
-        if rec_len < 8 || pos + rec_len > dir_bytes.len() {
-            break;
+        regions[0] = (4, (dir_bytes.len() - 4).min(56));
+        if dir_bytes.len() > 60 {
+            regions[1] = (60, dir_bytes.len() - 60);
+            region_count = 2;
         }
-        if child != 0 && name_len > 0 && name_len <= limits.max_name {
-            let name = String::from_utf8_lossy(dir_bytes.get(pos + 8..pos + 8 + name_len).unwrap_or(&[])).into_owned();
-            if !is_dot(&name) {
-                let path = join(parent, &name);
-                child_entry(data, sb, child, path, limits, img, depth, seen);
+    } else {
+        regions[0] = (0, dir_bytes.len());
+    }
+    for &(base, len) in &regions[..region_count] {
+        let region = &dir_bytes[base..base + len];
+        let mut pos = 0usize;
+        let mut malformed = false;
+        while pos + 8 <= region.len() {
+            if img.entries.len() >= limits.max_entries {
+                img.complete = false;
+                return;
             }
+            let dr = Reader::new(region);
+            let child = dr.u32_le(pos).unwrap_or(0);
+            let raw_rec_len = dr.u16_le(pos + 4).unwrap_or(0) as usize;
+            let rec_len = if inline && (raw_rec_len == 0 || raw_rec_len == 0xffff) { region.len() - pos } else { raw_rec_len };
+            let name_len = dr.u8(pos + 6).unwrap_or(0) as usize;
+            if rec_len < 8 || pos + rec_len > region.len() || (inline && pos + 8 + name_len > pos + rec_len) {
+                malformed = true;
+                break;
+            }
+            if child != 0 && name_len > 0 && name_len <= limits.max_name {
+                let name = String::from_utf8_lossy(region.get(pos + 8..pos + 8 + name_len).unwrap_or(&[])).into_owned();
+                if !is_dot(&name) {
+                    let path = join(parent, &name);
+                    child_entry(data, sb, child, path, limits, img, depth, seen);
+                }
+            }
+            pos += rec_len;
         }
-        pos += rec_len;
+        if inline && (malformed || pos != region.len()) {
+            img.warn(format!("{parent}: inline directory has a malformed entry list; remaining entries not read"));
+            img.complete = false;
+            return;
+        }
     }
 }
 
@@ -428,7 +464,7 @@ fn child_entry(data: &[u8], sb: &Sb, ino: u32, path: String, limits: &Limits, im
         let flags = r.u32_le(io + 32).unwrap_or(0);
         let target = if flags & INLINE_DATA_FL != 0 {
             let target = if sb.incompat & INLINE_DATA_FEATURE != 0 {
-                inline_data(data, sb, io as u64, size).map(|b| String::from_utf8_lossy(&b).into_owned())
+                file_data(data, sb, io as u64, flags, size, limits, img).map(|b| String::from_utf8_lossy(&b).into_owned())
             } else {
                 None
             };
