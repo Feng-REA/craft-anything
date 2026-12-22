@@ -1029,10 +1029,19 @@ fn real_signing_block(content_digest: &[u8; 32], tamper_sig: bool) -> Vec<u8> {
 /// Build the JAR (v1) `META-INF` files for `entries`: a MANIFEST.MF with per-file SHA-256 digests,
 /// a CERT.SF with the whole-manifest digest, and a CERT.RSA (detached PKCS#7 over CERT.SF).
 fn v1_files(entries: &[(&str, &[u8])]) -> Vec<(String, Vec<u8>)> {
+    v1_sign(v1_manifest(entries))
+}
+
+fn v1_manifest(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut mf = b"Manifest-Version: 1.0\r\nCreated-By: craft-anything-testkit\r\n\r\n".to_vec();
     for (name, body) in entries {
         mf.extend_from_slice(format!("Name: {name}\r\nSHA-256-Digest: {}\r\n\r\n", crypto::base64(&crypto::sha256(body))).as_bytes());
     }
+    mf
+}
+
+/// Sign the MANIFEST.MF `mf`: the `META-INF` files, with a CERT.SF and CERT.RSA for it.
+fn v1_sign(mf: Vec<u8>) -> Vec<(String, Vec<u8>)> {
     let sf =
         format!("Signature-Version: 1.0\r\nCreated-By: craft-anything-testkit\r\nSHA-256-Digest-Manifest: {}\r\n\r\n", crypto::base64(&crypto::sha256(&mf)))
             .into_bytes();
@@ -1080,5 +1089,18 @@ pub fn v1_signed_apk(extra: &[(&str, &[u8])]) -> Vec<u8> {
         entries.push((n.as_str(), b.as_slice()));
     }
     entries.extend_from_slice(extra);
+    zip_stored(&entries)
+}
+
+/// An APK signed only with a real JAR (v1) signature whose manifest lists `assets/old.txt` with an
+/// MD5 digest and nothing else, so that entry is signed for but can't be checked.
+pub fn v1_signed_apk_with_md5_entry() -> Vec<u8> {
+    let manifest = manifest_axml();
+    let dex = notes_dex();
+    let mut v1_manifest = v1_manifest(&[("AndroidManifest.xml", &manifest), ("classes.dex", &dex)]);
+    v1_manifest.extend_from_slice(b"Name: assets/old.txt\r\nMD5-Digest: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n");
+    let v1 = v1_sign(v1_manifest);
+    let mut entries: Vec<(&str, &[u8])> = vec![("AndroidManifest.xml", &manifest), ("classes.dex", &dex), ("assets/old.txt", b"old")];
+    entries.extend(v1.iter().map(|(n, b)| (n.as_str(), b.as_slice())));
     zip_stored(&entries)
 }

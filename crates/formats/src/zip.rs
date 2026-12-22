@@ -1,4 +1,5 @@
 //! Lenient ZIP inspection from craft-zip, preserving bounded reads and CRC validation.
+pub use craft_zip::lenient::file::directory_record_names;
 pub(crate) use craft_zip::lenient::has_entry;
 pub use craft_zip::lenient::{ZipArchive, ZipEntry, ZipError, crc32, looks_like_zip, parse, raw_entry_data, read_entry, read_entry_unverified};
 
