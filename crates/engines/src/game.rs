@@ -1074,7 +1074,12 @@ pub enum SignerRefusal {
 /// Read the signature check's output into typed facts. Pure: no PowerShell is run.
 pub fn parse_signer(output: &str) -> Result<SignerFacts, SignerRefusal> {
     use base64::Engine as _;
-    let report: SignatureReport = serde_json::from_str(output.trim()).map_err(|_| SignerRefusal::Malformed)?;
+    let output = output.trim();
+    // serde also fills a struct from an array by position; only the object the check prints counts.
+    if !output.starts_with('{') {
+        return Err(SignerRefusal::Malformed);
+    }
+    let report: SignatureReport = serde_json::from_str(output).map_err(|_| SignerRefusal::Malformed)?;
     let organizations = if report.subject.is_empty() {
         Vec::new()
     } else {
@@ -1859,6 +1864,20 @@ mod tests {
         ] {
             assert_eq!(check_signer(&out, &UNITY_PUBLISHER), Err(SignerRefusal::Malformed), "{out}");
         }
+    }
+
+    #[test]
+    fn signer_check_refuses_a_report_written_as_an_array() {
+        use base64::Engine as _;
+        let subject = base64::engine::general_purpose::STANDARD.encode(der_name(&[(O, "Unity Technologies ApS")]));
+        // The right values by position, without the names that say what they are.
+        let array = serde_json::json!(["Valid", subject, "00AABB"]).to_string();
+        for out in [array.clone(), format!(" {array}\r\n"), format!("[{array}]")] {
+            assert_eq!(check_signer(&out, &UNITY_PUBLISHER), Err(SignerRefusal::Malformed), "{out}");
+        }
+        // A field given twice stays refused too.
+        let twice = format!(r#"{{"status":"NotSigned","status":"Valid","subject":"{subject}","thumbprint":""}}"#);
+        assert_eq!(check_signer(&twice, &UNITY_PUBLISHER), Err(SignerRefusal::Malformed));
     }
 
     #[test]
