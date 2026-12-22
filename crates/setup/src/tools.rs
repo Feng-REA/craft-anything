@@ -2,7 +2,9 @@
 //! through `Engine::shared`), so it can be done without the app: what would change, applying it,
 //! the health checks, and removing our entries again. Ids follow docs/tool-ids.md.
 
+use crate::hermes::local_hermes_ais;
 use crate::{DoctorRequest, Host, PlanRequest};
+use craft_anything_engine::Settings;
 use craft_anything_engine::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::ToolError;
 use schemars::JsonSchema;
@@ -93,36 +95,60 @@ pub struct DoctorParams {
 #[serde(deny_unknown_fields)]
 pub struct NoParams {}
 
-fn the_plan(p: &SetupParams) -> Result<crate::Plan, ToolError> {
+/// The plan for `p` on `host`. The Hermes AIs in `settings` decide the Hermes profile as in the CLI
+/// (#2840): no static entry for a profile that only ACP AIs use, and a note when ACP and one-shot
+/// AIs share it.
+fn the_plan(host: &Host, settings: &Settings, p: &SetupParams) -> Result<crate::Plan, ToolError> {
+    let hermes = crate::hermes_profile(host, &local_hermes_ais(&settings.ai));
     let req = PlanRequest {
         clients: p.clients.clone(),
         all_detected: p.all_detected,
         command: crate::default_command()?,
         include_skill: p.skill,
-        session_server: Vec::new(),
+        session_server: hermes.session_server.clone(),
     };
-    crate::plan(&Host::current(), &req)
+    let mut plan = crate::plan(host, &req)?;
+    plan.notes.extend(hermes.note(&plan));
+    Ok(plan)
 }
 
-fn setup_plan(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn setup_plan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SetupParams = parse_params(params)?;
-    let plan = the_plan(&p)?;
+    let plan = the_plan(&Host::current(), &ctx.session.settings, &p)?;
     Ok(ToolOutput::Value(json!({"changes": plan.change_count(), "blocked": plan.blocked, "plan": plan})))
 }
 
-fn setup_apply(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn setup_apply(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SetupParams = parse_params(params)?;
-    let plan = the_plan(&p)?;
-    if plan.blocked {
-        return Ok(ToolOutput::Value(json!({"status": "blocked", "plan": plan})));
-    }
-    Ok(ToolOutput::Value(serde_json::to_value(crate::apply(&plan)).unwrap_or(Value::Null)))
+    apply_on(&Host::current(), &ctx.session.settings, &p).map(ToolOutput::Value)
 }
 
-fn setup_doctor(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+/// `setup_apply` on `host`. The plan's notes go with the report, so the caller sees why setup kept
+/// a Hermes entry.
+fn apply_on(host: &Host, settings: &Settings, p: &SetupParams) -> Result<Value, ToolError> {
+    let plan = the_plan(host, settings, p)?;
+    if plan.blocked {
+        return Ok(json!({"status": "blocked", "plan": plan}));
+    }
+    let mut report = serde_json::to_value(crate::apply(&plan)).unwrap_or(Value::Null);
+    if let (Some(fields), false) = (report.as_object_mut(), plan.notes.is_empty()) {
+        fields.insert("notes".into(), json!(plan.notes));
+    }
+    Ok(report)
+}
+
+fn setup_doctor(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: DoctorParams = parse_params(params)?;
-    let req = DoctorRequest { clients: p.clients, ..DoctorRequest::default() };
-    Ok(ToolOutput::Value(serde_json::to_value(crate::doctor(&Host::current(), &req)).unwrap_or(Value::Null)))
+    let report = doctor_on(&Host::current(), &ctx.session.settings, DoctorRequest { clients: p.clients, ..DoctorRequest::default() });
+    Ok(ToolOutput::Value(serde_json::to_value(report).unwrap_or(Value::Null)))
+}
+
+/// `setup_doctor` on `host`: the Hermes AIs in `settings` decide the Hermes checks as in the CLI.
+fn doctor_on(host: &Host, settings: &Settings, mut req: DoctorRequest) -> crate::DoctorReport {
+    let hermes = crate::hermes_profile(host, &local_hermes_ais(&settings.ai));
+    req.extra.extend(hermes.check());
+    req.session_server = hermes.session_server;
+    crate::doctor(host, &req)
 }
 
 fn setup_uninstall(_ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolError> {
@@ -147,5 +173,67 @@ mod tests {
             assert_eq!(err.code, craft_anything_evidence::ErrorCode::ConsentRequired, "{id}");
         }
         assert!(e.call("setup_plan", json!({"nope": 1}), CallOptions::new(Caller::Mcp)).is_err(), "unknown fields refused");
+    }
+
+    /// A home with a Hermes profile that holds an entry an older setup wrote, beside another server.
+    fn hermes_home() -> (tempfile::TempDir, Host) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = Host::with_home(dir.path());
+        host.os = crate::Os::Linux;
+        let cfg = dir.path().join(".hermes/config.yaml");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        let ours = "  craft-anything:\n    command: /opt/bin/craft-anything-cli\n    args: [mcp]\n";
+        std::fs::write(&cfg, format!("mcp_servers:\n  other:\n    command: other-server\n{ours}")).unwrap();
+        (dir, host)
+    }
+
+    /// Settings with Hermes AIs given as (name, ACP on).
+    fn settings(ais: &[(&str, bool)]) -> Settings {
+        let backends: String =
+            ais.iter().map(|(name, acp)| format!("[[backends]]\nname = \"{name}\"\nkind = \"agent_cli\"\nmodel = \"hermes\"\nacp = {acp}\n")).collect();
+        Settings { ai: backends.parse().unwrap(), ..Settings::default() }
+    }
+
+    fn hermes_entry(host: &Host) -> bool {
+        std::fs::read_to_string(host.home.join(".hermes/config.yaml")).unwrap().contains("craft-anything:")
+    }
+
+    /// `setup_apply` decides the Hermes profile from the session's AIs, as the CLI does (#2862
+    /// review): it removes the static entry for a profile that only ACP AIs use, and keeps it with a
+    /// note when a one-shot AI shares the profile.
+    #[test]
+    fn setup_apply_leaves_no_entry_for_an_acp_only_hermes_profile() {
+        let only_hermes = SetupParams { clients: vec!["hermes".into()], all_detected: false, skill: false };
+        let (_dir, host) = hermes_home();
+        let report = apply_on(&host, &settings(&[("Live", false)]), &only_hermes).unwrap();
+        assert!(hermes_entry(&host), "a one-shot AI keeps the entry: {report}");
+
+        let report = apply_on(&host, &settings(&[("Live", true)]), &only_hermes).unwrap();
+        assert_eq!(report["status"], "configured", "{report}");
+        assert!(!hermes_entry(&host), "ACP sessions get the server from Craft: {report}");
+        let cfg = std::fs::read_to_string(host.home.join(".hermes/config.yaml")).unwrap();
+        assert!(cfg.contains("other-server"), "{cfg}");
+
+        let (_dir, host) = hermes_home();
+        let report = apply_on(&host, &settings(&[("Live", true), ("Batch", false)]), &only_hermes).unwrap();
+        assert!(hermes_entry(&host), "{report}");
+        let note = report["notes"].as_array().and_then(|n| n.first()).and_then(Value::as_str).unwrap_or_default();
+        assert!(note.contains("\"Live\"") && note.contains("\"Batch\""), "{report}");
+    }
+
+    /// `setup_doctor` asks for no entry for an ACP-only Hermes profile and warns about a clash, as
+    /// the CLI's `doctor` does.
+    #[test]
+    fn setup_doctor_follows_the_hermes_ais_of_the_session() {
+        let (_dir, host) = hermes_home();
+        std::fs::write(host.home.join(".hermes/config.yaml"), "mcp_servers: {}\n").unwrap();
+        let check = |ais: &[(&str, bool)], name: &str| {
+            let req = DoctorRequest { clients: vec!["hermes".into()], self_test: false, engines: false, ..DoctorRequest::default() };
+            doctor_on(&host, &settings(ais), req).checks.into_iter().find(|c| c.name == name).map(|c| c.status)
+        };
+        use crate::CheckStatus;
+        assert_eq!(check(&[("Batch", false)], "registration:hermes"), Some(CheckStatus::Fail), "a one-shot AI needs the entry");
+        assert_eq!(check(&[("Live", true)], "registration:hermes"), Some(CheckStatus::Ok));
+        assert_eq!(check(&[("Live", true), ("Batch", false)], "ai:hermes-profile"), Some(CheckStatus::Warn));
     }
 }
