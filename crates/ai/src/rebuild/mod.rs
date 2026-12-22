@@ -837,8 +837,9 @@ impl Worker {
     /// tokens were lost, so the counts are marked incomplete. A reported `$0.00` stays distinct
     /// from a turn that reported no price.
     ///
-    /// `limits` are the plan's limit windows the turn's agent reported during it (#941).
-    fn record_usage(&mut self, turn: Option<&AgentEvent>, limits: &[LimitWindow]) {
+    /// `limits` are the plan's limit windows the turn's agent reported during it (#941), each with
+    /// what was saved of that window then.
+    fn record_usage(&mut self, turn: Option<&AgentEvent>, limits: &[(LimitWindow, Option<LimitWindow>)]) {
         let Some(clock) = self.usage.as_mut() else { return };
         let pending = clock.pending();
         let is_turn = matches!(turn, Some(AgentEvent::TurnDone { .. }));
@@ -867,7 +868,13 @@ impl Worker {
                 }
                 if let Some(AgentEvent::TurnDone { backend, input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate }) = turn {
                     u.add_run_turn(*input_tokens, *output_tokens, *tokens_unknown, *cost_usd, *cost_is_estimate, first_turn);
-                    u.plan = Some(PlanUsage::record(u.plan.take(), backend, limits, crate::cli_agents::unix_now()));
+                    // A question can have heard of the same plan after the turn's own report: a window
+                    // that was saved since stays.
+                    let known = u.plan.as_ref().filter(|p| p.agent == *backend);
+                    let saved = |name: &str| known.and_then(|p| p.window(name));
+                    let newest = limits.iter().filter(|(w, then)| saved(&w.window).is_none_or(|now| then.as_ref() == Some(now)));
+                    let reported: Vec<_> = newest.map(|(w, _)| w.clone()).collect();
+                    u.plan = Some(PlanUsage::record(u.plan.take(), backend, &reported, crate::cli_agents::unix_now()));
                 } else if clear_unstarted {
                     // A reset that failed before the run must not leave an old line under this run
                     // when it ends without a builder turn.
@@ -2123,7 +2130,7 @@ impl Worker {
         let mut reply = String::new();
         let mut failed = None;
         // The plan's limit windows the agent reports during this turn, saved with it (#941).
-        let mut limits: Vec<LimitWindow> = Vec::new();
+        let mut limits: Vec<(LimitWindow, Option<LimitWindow>)> = Vec::new();
         // What the finished turn billed a key, as the limit counts it.
         let mut turn_billed = 0.0;
         let mut said = HashMap::new();
@@ -2179,7 +2186,10 @@ impl Worker {
                         ws.manifest.decompiled = true
                     }
                     AgentEvent::Error { message, remediation, .. } => failed = Some((message.clone(), remediation.clone())),
-                    AgentEvent::PlanUsage { windows } => limits.extend(windows.iter().cloned()),
+                    AgentEvent::PlanUsage { windows } => {
+                        let saved = ProjectUsage::read(&ws.root).known().and_then(|u| u.plan);
+                        limits.extend(windows.iter().map(|w| (w.clone(), saved.as_ref().and_then(|p| p.window(&w.window)).cloned())));
+                    }
                     _ => {}
                 }
                 let done = matches!(e, AgentEvent::TurnDone { .. });

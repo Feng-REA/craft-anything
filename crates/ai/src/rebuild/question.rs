@@ -70,11 +70,16 @@ fn answered_from(session: Option<&str>, resumes: bool) -> AnsweredFrom {
     if session.is_some() && resumes { AnsweredFrom::BuildersSession } else { AnsweredFrom::TheFiles }
 }
 
+/// Whether `asked` is the AI that builds this project now. Another AI of the same kind may be
+/// another account or another computer, so the name decides.
+fn is_builder(cfg: &crate::AiConfig, ws: &Workspace, asked: &crate::BackendConfig) -> bool {
+    builder_backend(cfg, project_builder(cfg, ws)).is_ok_and(|b| b.config.name == asked.name)
+}
+
 /// The builder's saved session, when `asked` is the builder. Another AI of the same kind (another
 /// account, another computer) doesn't have it, and not finding it must not make the project forget it.
 fn builders_session(cfg: &crate::AiConfig, ws: &Workspace, asked: &crate::BackendConfig, deep: bool) -> Option<String> {
-    let builder = builder_backend(cfg, project_builder(cfg, ws)).ok()?;
-    (builder.config.name == asked.name).then(|| ws.manifest.agent_session_for_mode(&asked.model, deep).map(str::to_string)).flatten()
+    is_builder(cfg, ws, asked).then(|| ws.manifest.agent_session_for_mode(&asked.model, deep).map(str::to_string)).flatten()
 }
 
 /// The AI that would answer a question about a project whose saved builder is `saved` (`chosen`
@@ -178,7 +183,14 @@ pub fn ask(
         None
     };
     conv.send(&prompt(from));
-    let mut answered = collect(conv.as_mut(), cancel, WAIT);
+    // Another AI's plan isn't the one the builds use.
+    let builds = is_builder(&cfg, ws, &entry.config);
+    let limits = |windows: &[LimitWindow]| {
+        if builds {
+            save_limits(&ws.root, &entry.config.name, windows);
+        }
+    };
+    let mut answered = collect(conv.as_mut(), cancel, WAIT, &limits);
     // The builder's session isn't on this computer (the project was copied here): the question
     // is answered from the files instead.
     if answered.is_err() && from == AnsweredFrom::BuildersSession && conv.session_lost() {
@@ -194,7 +206,7 @@ pub fn ask(
         builder_before = None;
         conv = cli(None);
         conv.send(&prompt(from));
-        answered = collect(conv.as_mut(), cancel, WAIT);
+        answered = collect(conv.as_mut(), cancel, WAIT, &limits);
     }
     let (answer, cost_usd, cost_is_estimate) = answered?;
     // A copy of a session reports the whole session's running cost, not this question's (a
@@ -247,9 +259,31 @@ fn forget_lost_session(root: &Path, lost: &str) -> Result<bool, ToolError> {
     Ok(true)
 }
 
+/// Save the plan limits the project's builder reports while it answers a question (#941), as soon
+/// as it does, so that they and a build turn's keep their order. Limits last saved from another
+/// agent stay until a build turn replaces them: a run may be using that agent, which reports a
+/// window only when it changes.
+fn save_limits(root: &Path, agent: &str, windows: &[LimitWindow]) {
+    let saved = ProjectUsage::update(root, |u| {
+        if u.plan.as_ref().is_none_or(|p| p.agent == agent) {
+            u.plan = Some(PlanUsage::record(u.plan.take(), agent, windows, crate::cli_agents::unix_now()));
+        }
+    });
+    if let Err(e) = saved {
+        // Only the error's code: its message can name the project's folder.
+        log::warn!("Saving the plan limits reported during a question failed: {:?}", e.code);
+    }
+}
+
 /// The answer's text and cost, once its turn is done. `cost_is_estimate` says whether the cost is
-/// the agent's own estimate rather than a key's charge.
-fn collect(conv: &mut dyn Conversation, cancel: &CancelToken, wait: Duration) -> Result<(String, Option<f64>, bool), ToolError> {
+/// the agent's own estimate rather than a key's charge. `limits` gets the plan's limit windows the
+/// agent reports meanwhile.
+fn collect(
+    conv: &mut dyn Conversation,
+    cancel: &CancelToken,
+    wait: Duration,
+    limits: &dyn Fn(&[LimitWindow]),
+) -> Result<(String, Option<f64>, bool), ToolError> {
     let start = Instant::now();
     let mut text = String::new();
     let mut idle_since: Option<Instant> = None;
@@ -257,6 +291,7 @@ fn collect(conv: &mut dyn Conversation, cancel: &CancelToken, wait: Duration) ->
         for e in conv.poll() {
             match e {
                 AgentEvent::TextDelta { text: t } => text.push_str(&t),
+                AgentEvent::PlanUsage { windows } => limits(&windows),
                 AgentEvent::TurnDone { cost_usd, cost_is_estimate, .. } => return Ok((text.trim().to_string(), cost_usd, cost_is_estimate)),
                 AgentEvent::Error { message, remediation, .. } => {
                     let e = ToolError::new(ErrorCode::ProgramFailed, message);
@@ -538,6 +573,21 @@ mod tests {
         assert!(err.unwrap_err().message.contains("saved in Deep mode"), "the guard's message");
     }
 
+    /// #941: a question's plan limits join its own agent's earlier ones and leave another agent's.
+    #[test]
+    fn a_questions_plan_limits_never_touch_another_agents() {
+        let window = |name: &str, used| LimitWindow { window: name.into(), used: Some(used), ..Default::default() };
+        let d = tempfile::tempdir().unwrap();
+        let plan = || ProjectUsage::read(d.path()).known().unwrap().plan;
+        save_limits(d.path(), "Claude", &[window("five_hour", 0.2), window("seven_day", 0.1)]);
+        save_limits(d.path(), "Claude", &[window("five_hour", 0.6)]);
+        let saved = plan().unwrap();
+        assert_eq!((saved.agent.as_str(), saved.windows.as_slice()), ("Claude", [window("five_hour", 0.6), window("seven_day", 0.1)].as_slice()));
+
+        save_limits(d.path(), "Another", &[window("five_hour", 0.9)]);
+        assert_eq!(plan(), Some(saved), "Claude's figures stay as they were");
+    }
+
     /// A question that finds the builder's session missing forgets it, unless a build has saved
     /// another meanwhile: then that one stays.
     #[test]
@@ -605,11 +655,11 @@ mod tests {
             cost_is_estimate: false,
         };
         let mut ok = Scripted(vec![words("They're in "), words("app/src."), done]);
-        assert_eq!(collect(&mut ok, &CancelToken::default(), WAIT).unwrap(), ("They're in app/src.".to_string(), Some(0.02), false));
+        assert_eq!(collect(&mut ok, &CancelToken::default(), WAIT, &|_| {}).unwrap(), ("They're in app/src.".to_string(), Some(0.02), false));
         let mut bad = Scripted(vec![AgentEvent::Error { message: "not signed in".into(), remediation: Some("Sign in".into()), log: None }]);
-        let e = collect(&mut bad, &CancelToken::default(), WAIT).unwrap_err();
+        let e = collect(&mut bad, &CancelToken::default(), WAIT, &|_| {}).unwrap_err();
         assert_eq!((e.message.as_str(), e.remediation.as_deref()), ("not signed in", Some("Sign in")));
         let mut slow = Scripted(Vec::new());
-        assert_eq!(collect(&mut slow, &CancelToken::default(), Duration::from_millis(100)).unwrap_err().code, ErrorCode::TimedOut);
+        assert_eq!(collect(&mut slow, &CancelToken::default(), Duration::from_millis(100), &|_| {}).unwrap_err().code, ErrorCode::TimedOut);
     }
 }

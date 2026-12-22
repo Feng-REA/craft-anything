@@ -597,8 +597,13 @@ Every round spends the person's money or quota. One that can't do anything shoul
 - [ ] #941, second half: an optional limit the person sets (pause when a window passes N%, at the
       next turn boundary, with the existing Pause), read from the `plan` the builder last
       reported. The issue's comments ask a maintainer whether it should wait for a decision
-- [ ] Plan limits from other agents and from questions: only Claude Code's stream is read, and
-      only the builder's turns are saved (a question's turn reports limits too but isn't)
+- [x] Plan limits from questions: the limits Claude Code reports while it answers a question as the
+      project's builder are saved in `plan` as soon as it reports them, also when the question then
+      fails, and the app shows them (and the answer's cost) when the question ends. Another AI's
+      answer (#3102) never changes the builder's figures. Unit tests of the saving rule and the app's
+      reread, and a stand-in Claude Code question; not seen live
+      — claimed: haranishi, branch feature/r5.3-question-plan-limits
+- [ ] Plan limits from other agents: only Claude Code's stream is read
 - [ ] Check live that a real Claude Code subscription build shows its 5-hour and weekly rows
       left
 - [ ] Check live that the stop fires on a real API-backend build and the message reads well. It

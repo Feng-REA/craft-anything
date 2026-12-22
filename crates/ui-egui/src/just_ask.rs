@@ -260,6 +260,37 @@ mod tests {
         assert!(app.state.toasts.iter().any(|(t, err)| *err && t.contains("cost") && t.contains("Another writer")), "{:?}", app.state.toasts);
     }
 
+    /// #941: the plan limits and the cost a question saved show as soon as it ends, answered or not,
+    /// and before any build has counted time. A build running beside it keeps its time, and what the
+    /// build saved meanwhile isn't added again.
+    #[test]
+    fn a_question_shows_what_it_saved_in_the_projects_usage() {
+        use craft_anything_engine::workspace::{LimitWindow, PlanUsage, ProjectUsage};
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let d = tempfile::tempdir().unwrap();
+        app.usage.insert(d.path().to_path_buf(), crate::usage::ProjectClock::load(d.path()));
+        let ended = |app: &mut CraftApp, result| app.acted(0, "rebuild_question_ask", &json!({"project": d.path(), "question": "where?"}), result);
+        let windows = [LimitWindow { window: "five_hour".into(), used: Some(0.82), ..Default::default() }];
+        ProjectUsage::update(d.path(), |u| u.plan = Some(PlanUsage::record(None, "Claude", &windows, 1))).unwrap();
+        ended(&mut app, Err(ToolError::new(craft_anything_engine::evidence::ErrorCode::ProgramFailed, "You have hit your limit")));
+        let clock = &app.usage[d.path()];
+        assert!(clock.shown() && matches!(clock.limits(2), Some(crate::usage::PlanLimits::Rows { rows, .. }) if rows.len() == 1), "{clock:?}");
+
+        let since = Some(std::time::Instant::now());
+        app.usage.get_mut(d.path()).unwrap().since = since;
+        ProjectUsage::update(d.path(), |u| {
+            u.work_ms = 3_600_000;
+            u.add_turn(0, 0, Some(0.5), true);
+        })
+        .unwrap();
+        let answered = json!({"answer": "In app.", "from": "the_files", "backend": "Claude", "cost_usd": 0.5});
+        ended(&mut app, Ok(json!({"project": d.path(), "question": "where?", "answered": answered})));
+        let clock = &app.usage[d.path()];
+        assert!(clock.cost().is_some(), "{clock:?}");
+        assert_eq!(clock.since, since, "the running build's clock goes on");
+        assert!(clock.elapsed() < std::time::Duration::from_secs(3_600), "{clock:?}");
+    }
+
     #[test]
     fn a_question_is_marked_by_the_switch_or_btw() {
         let question = |t: &str, just_ask| question_in(t, just_ask).unwrap();

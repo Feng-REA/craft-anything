@@ -1429,7 +1429,14 @@ impl CraftApp {
                 Ok(_),
             ) => self.assets_changed(),
             (craft_anything_engine::tools::project_tools::USAGE_RESET_TOOL, r) => self.usage_reset(r),
-            ("rebuild_question_ask", r) => self.question_done(r),
+            ("rebuild_question_ask", r) => {
+                // Answered or not, it may have saved a cost and plan limits (#941).
+                let root = PathBuf::from(params["project"].as_str().unwrap_or_default());
+                if let Some(clock) = self.usage.get_mut(&root) {
+                    clock.question_saved(&root);
+                }
+                self.question_done(r);
+            }
             ("project_build_finish", Ok(v)) => {
                 if let Some(ws) = self.workspace.as_mut().filter(|w| v["project"].as_str().is_some_and(|p| w.root == std::path::Path::new(p))) {
                     let _ = ws.reload();
