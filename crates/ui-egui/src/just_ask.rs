@@ -271,4 +271,23 @@ mod tests {
         assert!(question_in("/btw", false).unwrap_err().contains("after /btw"));
         assert!(question_in("/bwt where", true).unwrap_err().contains("/bwt"), "a typo isn't sent, whatever the switch says");
     }
+
+    /// The next project of the same name gets a deleted one's folder, but not its questions.
+    #[test]
+    fn a_new_project_in_a_deleted_ones_folder_has_no_questions() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let projects = tempfile::tempdir().unwrap();
+        let create = || Workspace::create(projects.path(), "Notes", "Build an app", craft_anything_engine::workspace::TargetRef::None).unwrap();
+        let old = create();
+        questions::add(&old, AskedQuestion::new("where is it?".into(), "In app/src.".into(), true, "Claude".into(), None, 0)).unwrap();
+        app.load_asked(&old);
+        assert_eq!(app.asked[&old.root].len(), 1);
+
+        std::fs::remove_dir_all(&old.root).unwrap();
+        app.managed("project_delete", Ok(json!({"deleted": old.root})));
+        let new = create();
+        assert_eq!(new.root, old.root);
+        app.load_asked(&new);
+        assert_eq!(app.asked[&new.root], []);
+    }
 }
