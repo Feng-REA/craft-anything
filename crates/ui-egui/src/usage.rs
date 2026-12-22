@@ -35,6 +35,16 @@ impl ProjectClock {
         self.saved = read.known().unwrap_or_default();
     }
 
+    /// A question saved its cost or its agent's plan limits: read them, and leave a running build's
+    /// time as it is counted here. What the build saved since its clock started is in the record too.
+    pub(crate) fn question_saved(&mut self, root: &Path) {
+        let counted = self.working().then_some(self.saved.work_ms);
+        self.read(root);
+        if let Some(ms) = counted {
+            self.saved.work_ms = ms;
+        }
+    }
+
     /// The run saved its usage (an agent turn ended, or the run did): read it again.
     pub fn saved_again(&mut self, root: &Path, still_working: bool) {
         self.read(root);
@@ -50,10 +60,10 @@ impl ProjectClock {
         Duration::from_millis(self.saved.work_ms) + self.since.map_or(Duration::ZERO, |s| s.elapsed())
     }
 
-    /// Whether there's anything to show: time, use, or a record that couldn't be read or was
-    /// started again.
+    /// Whether there's anything to show: time, use (a question's too), or a record that couldn't be
+    /// read or was started again.
     pub fn shown(&self) -> bool {
-        self.unreadable || self.saved.restarted || self.working() || !self.elapsed().is_zero()
+        self.unreadable || self.saved.restarted || self.saved.priced || self.saved.plan.is_some() || self.working() || !self.elapsed().is_zero()
     }
 
     /// "12m 05s", or "Unknown" when the record couldn't be read. A record started again counts
