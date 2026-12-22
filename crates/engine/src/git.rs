@@ -567,7 +567,7 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc feed.json\0\
         assert!(ran.exists(), "a plain git status does run it, so the check above means something");
         // `-c` can't turn off a filter with `=` in its name, so nothing is read.
         run(&git, &work, &["config", "filter.a=b.clean", "cat"]);
-        assert_eq!(read(&work).unwrap_err().code, ErrorCode::Unsupported);
+        assert_eq!(read(&work).unwrap_err().code, ErrorCode::NotSupported);
     }
 
     #[test]
