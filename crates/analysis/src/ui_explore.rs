@@ -28,7 +28,8 @@ pub const EXPLORE_MEMORY_VERSION: u32 = 2;
 /// The most nodes of one UI tree looked at; `runtime_ui_read` returns at most what it was asked
 /// for, but the tree may come from anywhere.
 pub const MAX_NODES: usize = 50_000;
-/// The most windows and hazards one memory keeps, so a saved file stays a bounded size.
+/// The most windows (one for each build that reached it) and hazards one memory keeps, so a saved
+/// file stays a bounded size.
 pub const MAX_WINDOWS: usize = 10_000;
 pub const MAX_HAZARDS: usize = 10_000;
 /// The longest field kept from a node; a longer one is cut (identities stay stable for the same tree).
@@ -277,27 +278,29 @@ pub struct ExploreMemory {
     /// Ask everything again: explored windows and known hazards are ignored (both are kept).
     #[serde(default)]
     pub retry_known: bool,
+    /// How each window was first reached on each build that reached it, earliest build first.
     #[serde(default)]
-    pub windows: BTreeMap<WindowId, Reached>,
+    pub windows: BTreeMap<WindowId, Vec<Reached>>,
     #[serde(default)]
     pub hazards: Vec<Hazard>,
     /// Windows or hazards not kept because a limit was reached.
     #[serde(default)]
     pub dropped: u64,
-    /// What this run has asked again under `retry_known`. Run-local: never saved, and cleared by
-    /// [`ExploreMemory::begin_run`], so each retry run asks every window and hazard once.
+    /// What this run has found itself. Run-local: never saved, and cleared by
+    /// [`ExploreMemory::begin_run`], so each `retry_known` run asks every window and hazard once.
     #[serde(skip)]
-    pub rechecked: Rechecked,
+    pub this_run: ThisRun,
 }
 
-/// What a `retry_known` run has already asked again, so it asks each window and hazard once and
-/// then uses the answer it got for the rest of the run, as a run on a new build does.
+/// What the current run has found. A `retry_known` run trusts only this, so it asks each window and
+/// hazard once and then uses the answer it got. It holds in every run for what couldn't be saved
+/// because the memory is full: that isn't explored or pressed twice in one run either.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Rechecked {
-    /// Windows explored again in this run, with how this run first reached each.
+pub struct ThisRun {
+    /// Windows explored in this run, with how this run first reached each.
     pub windows: BTreeMap<WindowId, Reached>,
-    /// Controls that went wrong again in this run.
-    pub hazards: BTreeSet<ControlId>,
+    /// Controls that went wrong in this run, with how they last did.
+    pub hazards: BTreeMap<ControlId, Hazard>,
 }
 
 /// [`ExploreMemory`] as version 1 saved it, read only to move it forward.
@@ -324,7 +327,7 @@ impl Default for ExploreMemory {
             windows: BTreeMap::new(),
             hazards: Vec::new(),
             dropped: 0,
-            rechecked: Rechecked::default(),
+            this_run: ThisRun::default(),
         }
     }
 }
@@ -335,54 +338,79 @@ impl ExploreMemory {
     pub fn begin_run(&mut self, build: Build, retry_known: bool) {
         self.build = build;
         self.retry_known = retry_known;
-        self.rechecked = Rechecked::default();
+        self.this_run = ThisRun::default();
     }
 
     /// Records the windows of a tree read after pressing `via` (or at the start), and says for
     /// each whether it's new on this build.
     pub fn visit(&mut self, tree: &[UiNode], via: Option<&ControlId>) -> Vec<(Window, WindowVisit)> {
-        windows_of(tree)
-            .into_iter()
-            .map(|w| {
-                let visit = if self.retry_known {
-                    match self.rechecked.windows.get(&w.id) {
-                        Some(r) => WindowVisit::Seen(r.clone()),
-                        None => WindowVisit::New,
-                    }
-                } else {
-                    match self.windows.get(&w.id) {
-                        Some(r) if r.build == self.build => WindowVisit::Seen(r.clone()),
-                        _ => WindowVisit::New,
-                    }
-                };
-                if visit == WindowVisit::New {
+        // Counted once: a tree can hold thousands of windows.
+        let mut records: usize = self.windows.values().map(Vec::len).sum();
+        let mut out = Vec::new();
+        for w in windows_of(tree) {
+            let visit = match self.reached(&w.id) {
+                Some(r) => WindowVisit::Seen(r.clone()),
+                None => {
                     let fresh = Reached { title: w.title.clone(), via: via.cloned(), build: self.build.clone() };
-                    if self.retry_known {
-                        if self.rechecked.windows.len() < MAX_WINDOWS {
-                            self.rechecked.windows.insert(w.id.clone(), fresh.clone());
-                        } else {
-                            self.dropped = self.dropped.saturating_add(1);
-                        }
-                    }
-                    // A window re-explored on a retry keeps how it was first reached on this build.
-                    let keep = self.windows.get(&w.id).is_some_and(|r| r.build == self.build);
-                    if !keep {
-                        if self.windows.contains_key(&w.id) || self.windows.len() < MAX_WINDOWS {
-                            self.windows.insert(w.id.clone(), fresh);
-                        } else {
-                            self.dropped = self.dropped.saturating_add(1);
-                        }
-                    }
+                    self.keep_window(&w.id, fresh, &mut records);
+                    WindowVisit::New
                 }
-                (w, visit)
-            })
-            .collect()
+            };
+            out.push((w, visit));
+        }
+        out
+    }
+
+    /// How a window was first reached, if this run needn't explore it.
+    fn reached(&self, id: &WindowId) -> Option<&Reached> {
+        let this_run = self.this_run.windows.get(id).filter(|r| r.build == self.build);
+        if self.retry_known {
+            return this_run;
+        }
+        this_run.or_else(|| self.windows.get(id)?.iter().find(|r| r.build == self.build))
+    }
+
+    /// Keeps how a window was reached, for this run and to save. `kept` is how many records
+    /// `windows` holds.
+    fn keep_window(&mut self, id: &WindowId, fresh: Reached, kept: &mut usize) {
+        let full = *kept >= MAX_WINDOWS;
+        let mut lost = false;
+        match self.windows.get_mut(id) {
+            // A window re-explored on a retry keeps how it was first reached on this build.
+            Some(records) if records.iter().any(|r| r.build == fresh.build) => {}
+            Some(records) if !full => {
+                records.push(fresh.clone());
+                *kept = kept.saturating_add(1);
+            }
+            // No room for another: this build's answer matters more than the earliest one's.
+            Some(records) if !records.is_empty() => {
+                records.remove(0);
+                records.push(fresh.clone());
+                lost = true;
+            }
+            _ if !full => {
+                self.windows.insert(id.clone(), vec![fresh.clone()]);
+                *kept = kept.saturating_add(1);
+            }
+            _ => lost = true,
+        }
+        if self.this_run.windows.len() < MAX_WINDOWS {
+            self.this_run.windows.insert(id.clone(), fresh);
+        } else {
+            lost = true;
+        }
+        if lost {
+            self.dropped = self.dropped.saturating_add(1);
+        }
     }
 
     /// Whether to press `control` on this build.
     pub fn decide(&self, control: &ControlId) -> PressDecision {
+        if let Some(h) = self.this_run.hazards.get(control).filter(|h| h.build == self.build) {
+            return PressDecision::KnownHazard(h.clone());
+        }
         // A retry run trusts only what went wrong again in this run.
-        if self.retry_known && !self.rechecked.hazards.contains(control) {
+        if self.retry_known {
             return PressDecision::Press;
         }
         match self.hazards.iter().find(|h| &h.control == control && h.build == self.build) {
@@ -391,23 +419,45 @@ impl ExploreMemory {
         }
     }
 
-    /// Records that pressing `control` went wrong on this build.
+    /// Records that pressing `control` went wrong on this build. The rest of this run leaves it
+    /// alone even when there's no room to save it.
     pub fn record_hazard(&mut self, control: &ControlId, kind: HazardKind) {
-        let build = self.build.clone();
-        let kept = if let Some(h) = self.hazards.iter_mut().find(|h| &h.control == control && h.build == build && h.kind == kind) {
+        let mut hazard = Hazard { control: control.clone(), kind, build: self.build.clone(), times: 1 };
+        let mut lost = false;
+        if let Some(h) = self.hazards.iter_mut().find(|h| h.control == hazard.control && h.build == hazard.build && h.kind == kind) {
             h.times = h.times.saturating_add(1);
-            true
+            hazard.times = h.times;
         } else if self.hazards.len() < MAX_HAZARDS {
-            self.hazards.push(Hazard { control: control.clone(), kind, build, times: 1 });
-            true
+            self.hazards.push(hazard.clone());
         } else {
-            self.dropped = self.dropped.saturating_add(1);
-            false
-        };
-        // At most one entry per kept hazard, so this stays within MAX_HAZARDS.
-        if kept && self.retry_known {
-            self.rechecked.hazards.insert(control.clone());
+            lost = true;
         }
+        if self.this_run.hazards.contains_key(control) || self.this_run.hazards.len() < MAX_HAZARDS {
+            self.this_run.hazards.insert(control.clone(), hazard);
+        } else {
+            lost = true;
+        }
+        if lost {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+
+    /// Cuts what a file held down to the limits, counting what's left out in `dropped`: the file
+    /// may come from anywhere.
+    fn within_limits(mut self) -> ExploreMemory {
+        let mut room = MAX_WINDOWS;
+        let mut left_out = self.hazards.len().saturating_sub(MAX_HAZARDS);
+        self.hazards.truncate(MAX_HAZARDS);
+        self.windows.retain(|_, records| {
+            // The latest builds' records are last, and matter most.
+            let extra = records.len().saturating_sub(room);
+            records.drain(..extra);
+            left_out = left_out.saturating_add(extra);
+            room = room.saturating_sub(records.len());
+            !records.is_empty()
+        });
+        self.dropped = self.dropped.saturating_add(u64::try_from(left_out).unwrap_or(u64::MAX));
+        self
     }
 
     /// The memory as JSON to save.
@@ -416,7 +466,8 @@ impl ExploreMemory {
     }
 
     /// Reads saved memory, moving an older version forward. A newer version than this program
-    /// knows is refused rather than read as something it isn't.
+    /// knows is refused rather than read as something it isn't, and one holding more than the
+    /// limits is cut down to them.
     ///
     /// Version 1 worked out window and control ids differently, and without the trees they came
     /// from they can't be worked out again. Its records would never match and only take up room, so
@@ -432,7 +483,7 @@ impl ExploreMemory {
                 let dropped = old.dropped.saturating_add(u64::try_from(left_out).unwrap_or(u64::MAX));
                 Ok(ExploreMemory { build: old.build, retry_known: old.retry_known, dropped, ..ExploreMemory::default() })
             }
-            2 => serde_json::from_value(value).map_err(unreadable),
+            2 => serde_json::from_value(value).map(ExploreMemory::within_limits).map_err(unreadable),
             v => {
                 Err(ToolError::unsupported(format!("The explore memory is version {v}; this version of Craft Anything reads up to {EXPLORE_MEMORY_VERSION}."))
                     .with_remediation("Update Craft Anything, or start the exploration again with a new memory."))
@@ -636,6 +687,98 @@ mod tests {
         memory.begin_run(Some("build-b".into()), false);
         assert_eq!(memory.visit(&sales, None)[0].1, WindowVisit::New);
         assert!(matches!(memory.visit(&sales, None)[0].1, WindowVisit::Seen(_)));
+    }
+
+    #[test]
+    fn a_new_build_keeps_how_earlier_builds_reached_a_window() {
+        let sales = tree("Sales", false, None);
+        let mut memory = ExploreMemory::default();
+        memory.begin_run(Some("build-a".into()), false);
+        memory.visit(&sales, None);
+        memory.begin_run(Some("build-b".into()), false);
+        assert_eq!(memory.visit(&tree("Sales v2", false, None), None)[0].1, WindowVisit::New);
+
+        let mut later = ExploreMemory::from_json(&memory.to_json().unwrap()).unwrap();
+        let id = &windows_of(&sales)[0].id;
+        assert_eq!(later.windows[id].iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Sales", "Sales v2"]);
+        later.begin_run(Some("build-a".into()), false);
+        match &later.visit(&sales, None)[0].1 {
+            WindowVisit::Seen(r) => assert_eq!(r.title, "Sales", "the first build's own answer is used"),
+            other => panic!("going back to the first build explored it again: {other:?}"),
+        }
+    }
+
+    fn reached(build: &str) -> Reached {
+        Reached { title: String::new(), via: None, build: Some(build.into()) }
+    }
+
+    fn hazard(n: usize) -> Hazard {
+        Hazard { control: ControlId { window: WindowId("w".into()), path: format!("/{n}") }, kind: HazardKind::Froze, build: Some("build-a".into()), times: 1 }
+    }
+
+    #[test]
+    fn a_full_memory_still_explores_and_presses_once_per_run() {
+        let sales = tree("Sales", false, None);
+        let id = windows_of(&sales)[0].id.clone();
+        let control = export(&sales);
+        for retry_known in [false, true] {
+            let mut memory = ExploreMemory {
+                windows: (0..MAX_WINDOWS).map(|n| (WindowId(n.to_string()), vec![reached("build-a")])).collect(),
+                hazards: (0..MAX_HAZARDS).map(hazard).collect(),
+                ..ExploreMemory::default()
+            };
+            memory.begin_run(Some("build-a".into()), retry_known);
+            assert_eq!(memory.visit(&sales, None)[0].1, WindowVisit::New);
+            assert!(matches!(memory.visit(&sales, None)[0].1, WindowVisit::Seen(_)), "explored twice (retry_known {retry_known})");
+            assert_eq!(memory.decide(&control), PressDecision::Press);
+            memory.record_hazard(&control, HazardKind::Hung);
+            assert!(
+                matches!(memory.decide(&control), PressDecision::KnownHazard(Hazard { kind: HazardKind::Hung, .. })),
+                "pressed twice (retry_known {retry_known})"
+            );
+            assert_eq!((memory.windows.len(), memory.hazards.len(), memory.dropped), (MAX_WINDOWS, MAX_HAZARDS, 2));
+            assert!(!memory.windows.contains_key(&id));
+        }
+    }
+
+    #[test]
+    fn one_tree_with_more_windows_than_the_limit_stays_within_it() {
+        let nodes: Vec<UiNode> = (0..MAX_WINDOWS + 5).map(|n| UiNode { role: "Window".into(), identifier: n.to_string(), ..UiNode::default() }).collect();
+        let mut memory = ExploreMemory::default();
+        assert_eq!(memory.visit(&nodes, None).len(), MAX_WINDOWS + 5);
+        assert_eq!((memory.windows.len(), memory.dropped), (MAX_WINDOWS, 5));
+    }
+
+    #[test]
+    fn a_full_memory_gives_a_windows_earliest_record_up_for_this_builds() {
+        let sales = tree("Sales", false, None);
+        let id = windows_of(&sales)[0].id.clone();
+        let mut windows: BTreeMap<WindowId, Vec<Reached>> = (2..MAX_WINDOWS).map(|n| (WindowId(n.to_string()), vec![reached("build-a")])).collect();
+        windows.insert(id.clone(), vec![reached("build-a"), reached("build-b")]);
+        let mut memory = ExploreMemory { windows, ..ExploreMemory::default() };
+        memory.begin_run(Some("build-c".into()), false);
+        assert_eq!(memory.visit(&sales, None)[0].1, WindowVisit::New);
+        assert_eq!(memory.windows[&id].iter().filter_map(|r| r.build.as_deref()).collect::<Vec<_>>(), ["build-b", "build-c"]);
+        assert_eq!(memory.dropped, 1);
+    }
+
+    #[test]
+    fn a_saved_memory_over_the_limits_is_cut_down_as_it_loads() {
+        let mut windows: BTreeMap<WindowId, Vec<Reached>> = BTreeMap::new();
+        windows.insert(WindowId("a".into()), Vec::new());
+        windows.insert(WindowId("b".into()), (0..MAX_WINDOWS + 2).map(|n| reached(&n.to_string())).collect());
+        windows.insert(WindowId("c".into()), vec![reached("build-a")]);
+        let saved = ExploreMemory { windows, hazards: (0..MAX_HAZARDS + 4).map(hazard).collect(), dropped: 1, ..ExploreMemory::default() };
+
+        let memory = ExploreMemory::from_json(&saved.to_json().unwrap()).unwrap();
+        assert_eq!(memory.hazards.len(), MAX_HAZARDS);
+        assert_eq!(memory.windows.values().map(Vec::len).sum::<usize>(), MAX_WINDOWS);
+        assert_eq!(memory.windows.len(), 1, "windows with no record left take no room");
+        assert_eq!(memory.windows[&WindowId("b".into())][0].build.as_deref(), Some("2"), "the latest builds are kept");
+        assert_eq!(memory.dropped, 1 + 4 + 2 + 1);
+
+        // Exactly at the limits, nothing is lost.
+        assert_eq!(ExploreMemory::from_json(&memory.to_json().unwrap()).unwrap(), memory);
     }
 
     #[test]
