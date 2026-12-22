@@ -747,7 +747,9 @@ fn command_reaches(command: &str, from: &Path, root: &Path, project: &Path) -> b
     let mut names: Vec<String> = Vec::new();
     for spelling in spellings {
         if spelling.contains('{') {
-            names.extend(brace_words(&spelling).into_iter().filter(|word| *word != spelling));
+            // Braces the check can't expand within its bounds are refused.
+            let Some(words) = brace_words(&spelling) else { return true };
+            names.extend(words.into_iter().filter(|word| *word != spelling));
         }
         names.push(spelling);
     }
@@ -995,15 +997,49 @@ fn shell_pattern(pattern: &str, windows: bool) -> String {
 /// The most words one word's braces may expand to before the check reads each brace as `*`.
 const MAX_BRACE_WORDS: usize = 256;
 
+/// The longest word, the most `{`, and the deepest nesting the check expands braces in; a word
+/// past any of them is refused, so expanding stays small and its recursion shallow.
+const MAX_BRACE_TEXT: usize = 8192;
+const MAX_BRACE_GROUPS: usize = 128;
+const MAX_BRACE_DEPTH: usize = 32;
+
 /// The words bash makes of one word by brace expansion (`{li,x}nk` is `link xnk`, `l{h..j}nk` is
 /// `lhnk link ljnk`); dash leaves them as they are, and the word itself is checked too. When the
-/// expansion would make more than [`MAX_BRACE_WORDS`] words, each brace is read as `*` instead,
-/// which matches every name the expansion could (by name, and on disk).
-fn brace_words(word: &str) -> Vec<String> {
-    match expand_braces(word, MAX_BRACE_WORDS) {
-        Some(words) => words,
-        None => vec![braces_as_wildcards(word)],
+/// expansion would make more than [`MAX_BRACE_WORDS`] words, each brace is read as `*` instead
+/// ([`braces_as_wildcards`]). `None` when the check can't stand in for bash's expansion: the word
+/// is past the size bounds, or it is past the word limit and a `*` wouldn't cover it.
+fn brace_words(word: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = word.chars().collect();
+    if !braces_within_bounds(&chars) {
+        return None;
     }
+    match expand_braces(word, MAX_BRACE_WORDS) {
+        Some(words) => Some(words),
+        None => braces_as_wildcards(&chars).map(|word| vec![word]),
+    }
+}
+
+/// Whether a word is small enough to expand: [`MAX_BRACE_TEXT`], [`MAX_BRACE_GROUPS`] and
+/// [`MAX_BRACE_DEPTH`].
+fn braces_within_bounds(chars: &[char]) -> bool {
+    if chars.len() > MAX_BRACE_TEXT {
+        return false;
+    }
+    let (mut groups, mut depth) = (0usize, 0usize);
+    for c in chars {
+        match c {
+            '{' => {
+                groups += 1;
+                depth += 1;
+                if groups > MAX_BRACE_GROUPS || depth > MAX_BRACE_DEPTH {
+                    return false;
+                }
+            }
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
 }
 
 /// [`brace_words`] with a limit; `None` past it.
@@ -1088,48 +1124,92 @@ fn top_level_commas(inside: &str) -> Vec<String> {
     parts
 }
 
-/// A brace sequence (`a..e`, `1..10`, `1..10..2`): `Some(Some(words))`, `Some(None)` when the text
-/// isn't one, and `None` when it has more than `limit` words.
-fn brace_sequence(inside: &str, limit: usize) -> Option<Option<Vec<String>>> {
-    let ends: Vec<&str> = inside.split("..").collect();
-    let (Some(from), Some(to)) = (ends.first(), ends.get(1)) else { return Some(None) };
-    if ends.len() > 3 {
-        return Some(None);
+/// A brace sequence's first and last values, step, whether it counts numbers (rather than
+/// letters), and the width bash pads numbers to (`{01..03}` is `01 02 03`); `None` when the text
+/// isn't a sequence.
+struct BraceSequence {
+    from: i64,
+    to: i64,
+    step: u64,
+    numeric: bool,
+    width: usize,
+}
+
+impl BraceSequence {
+    fn read(inside: &str) -> Option<Self> {
+        let ends: Vec<&str> = inside.split("..").collect();
+        let (Some(from_text), Some(to_text)) = (ends.first(), ends.get(1)) else { return None };
+        if ends.len() > 3 {
+            return None;
+        }
+        let step = match ends.get(2) {
+            Some(step) => step.parse::<i64>().ok()?.unsigned_abs().max(1),
+            None => 1,
+        };
+        let numbers = (from_text.parse::<i64>(), to_text.parse::<i64>());
+        let mut from_chars = from_text.chars();
+        let mut to_chars = to_text.chars();
+        let single = (from_chars.next(), from_chars.next(), to_chars.next(), to_chars.next());
+        let (from, to, numeric) = match (numbers, single) {
+            ((Ok(a), Ok(b)), _) => (a, b, true),
+            (_, (Some(a), None, Some(b), None)) if a.is_ascii() && b.is_ascii() => (i64::from(u32::from(a)), i64::from(u32::from(b)), false),
+            _ => return None,
+        };
+        // bash pads every number to the wider end when either is written with a leading zero.
+        let padded = |text: &str| {
+            let digits = text.strip_prefix('-').unwrap_or(text);
+            digits.len() > 1 && digits.starts_with('0')
+        };
+        let width = if numeric && (padded(from_text) || padded(to_text)) { from_text.len().max(to_text.len()) } else { 0 };
+        Some(BraceSequence { from, to, step, numeric, width })
     }
-    let step = match ends.get(2) {
-        Some(step) => match step.parse::<i64>() {
-            Ok(step) => step.unsigned_abs().max(1),
-            Err(_) => return Some(None),
-        },
-        None => 1,
-    };
-    let numeric = from.parse::<i64>().is_ok() && to.parse::<i64>().is_ok();
-    let mut from_chars = from.chars();
-    let mut to_chars = to.chars();
-    let (from, to) = match (from.parse::<i64>(), to.parse::<i64>(), from_chars.next(), from_chars.next(), to_chars.next(), to_chars.next()) {
-        (Ok(a), Ok(b), ..) => (a, b),
-        (_, _, Some(a), None, Some(b), None) if a.is_ascii() && b.is_ascii() => (i64::from(u32::from(a)), i64::from(u32::from(b))),
-        _ => return Some(None),
-    };
-    let count = from.abs_diff(to) / step + 1;
-    if count > u64::try_from(limit).unwrap_or(u64::MAX) {
+}
+
+/// A brace sequence (`a..e`, `1..10`, `1..10..2`, `01..03`): `Some(Some(words))`, `Some(None)`
+/// when the text isn't one, and `None` when it has more than `limit` words.
+fn brace_sequence(inside: &str, limit: usize) -> Option<Option<Vec<String>>> {
+    let Some(BraceSequence { from, to, step, numeric, width }) = BraceSequence::read(inside) else { return Some(None) };
+    // Counted without adding one, which would overflow for the widest range.
+    let span = from.abs_diff(to) / step;
+    if span >= u64::try_from(limit).unwrap_or(u64::MAX) {
         return None;
     }
     let mut out = Vec::new();
     let mut at = from;
-    for _ in 0..count {
-        let word = if numeric { at.to_string() } else { u32::try_from(at).ok().and_then(char::from_u32).map(String::from).unwrap_or_default() };
+    for _ in 0..=span {
+        let word = if numeric { format!("{at:0width$}") } else { u32::try_from(at).ok().and_then(char::from_u32).map(String::from).unwrap_or_default() };
         out.push(word);
         at = if from <= to { at.saturating_add_unsigned(step) } else { at.saturating_sub_unsigned(step) };
     }
     Some(Some(out))
 }
 
-/// A word with every brace group read as `*`.
-fn braces_as_wildcards(word: &str) -> String {
+/// A word with every brace group read as `*`, for a word whose expansion is past the word limit.
+/// A `*` matches only within one path part, so `None` when it can't stand in: the braces don't
+/// balance, or a group holds a separator (`/`, `\`) or a `..` that isn't a plain sequence (which
+/// could make a path that climbs, `{x,..}`).
+fn braces_as_wildcards(chars: &[char]) -> Option<String> {
+    let mut depth = 0usize;
+    for (i, c) in chars.iter().enumerate() {
+        match c {
+            '{' => {
+                let close = matching_brace(chars, i)?;
+                let inside: String = chars.get(i + 1..close).unwrap_or_default().iter().collect();
+                if inside.contains(['/', '\\']) || (inside.contains("..") && BraceSequence::read(&inside).is_none()) {
+                    return None;
+                }
+                depth += 1;
+            }
+            '}' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
     let mut out = String::new();
     let mut depth = 0usize;
-    for c in word.chars() {
+    for c in chars {
         match c {
             '{' => {
                 if depth == 0 {
@@ -1137,12 +1217,12 @@ fn braces_as_wildcards(word: &str) -> String {
                 }
                 depth += 1;
             }
-            '}' if depth > 0 => depth -= 1,
-            c if depth == 0 => out.push(c),
+            '}' => depth = depth.saturating_sub(1),
+            c if depth == 0 => out.push(*c),
             _ => {}
         }
     }
-    out
+    Some(out)
 }
 
 /// A command word that moves the shell to another folder (bash, cmd and PowerShell spellings).
@@ -2826,6 +2906,8 @@ mod tests {
         // bash's braces and extended patterns, and dash's `.*`, which matches `..`.
         assert!(refused("cat {li,x}nk/../orig/file"));
         assert!(refused("cat l{h..j}nk/../orig/file"));
+        let back = vec![".."; app.strip_prefix(dir.path()).unwrap().components().count()].join("/");
+        assert!(refused(&format!("cat {{{back}/orig/file,{{1..300}}}}")), "past the word limit, a path in a group is refused");
         assert!(refused("shopt -s extglob; cat l@(i)nk/../orig/file"));
         assert!(refused("cat l+(i)nk/../orig/file"));
         assert!(refused("shopt -s nocaseglob; cat L*/../orig/file"));
@@ -2899,11 +2981,32 @@ mod tests {
         let windows = ShellPattern::read("l[i]nk", true, false).unwrap();
         assert_eq!((windows.matches("l[i]nk", &mut 100), windows.matches("LINK", &mut 100)), (Some(true), Some(true)));
         // Brace expansion as bash does it; too many words read each brace as `*`.
-        assert_eq!(brace_words("{li,x}nk"), ["link", "xnk"]);
-        assert_eq!(brace_words("l{h..j}nk/{a,b{c,d}}"), ["lhnk/a", "lhnk/bc", "lhnk/bd", "link/a", "link/bc", "link/bd", "ljnk/a", "ljnk/bc", "ljnk/bd"]);
-        assert_eq!(brace_words("x{1..9..4}"), ["x1", "x5", "x9"]);
-        assert_eq!(brace_words("${HOME}/{}"), ["${HOME}/{}"]);
-        assert_eq!(brace_words("f{1..100000}"), ["f*"]);
+        let words = |word: &str| brace_words(word).map(|words| words.join(" "));
+        assert_eq!(words("{li,x}nk").as_deref(), Some("link xnk"));
+        assert_eq!(words("l{h..j}nk/{a,b{c,d}}").as_deref(), Some("lhnk/a lhnk/bc lhnk/bd link/a link/bc link/bd ljnk/a ljnk/bc ljnk/bd"));
+        assert_eq!(words("x{1..9..4}").as_deref(), Some("x1 x5 x9"));
+        assert_eq!(words("${HOME}/{}").as_deref(), Some("${HOME}/{}"));
+        // bash keeps leading zeros, padding to the wider end.
+        for (word, expanded) in [("{01..03}", "01 02 03"), ("{-01..1}", "-01 000 001"), ("{9..011}", "009 010 011"), ("{001..10..4}", "001 005 009")] {
+            assert_eq!(words(word).as_deref(), Some(expanded), "{word}");
+        }
+        // Past the word limit a plain group is read as `*`; one a `*` can't stand in for is refused.
+        assert_eq!(words("f{1..100000}").as_deref(), Some("f*"));
+        for word in ["{../orig/file,{1..300}}", "{x,..}{1..300}", "{a\\b,c}{1..300}", "a{b{1..300}", "{1..300}}x}"] {
+            assert_eq!(brace_words(word), None, "{word}");
+        }
+        // The widest sequence is counted without overflowing.
+        assert_eq!(words("{-9223372036854775808..9223372036854775807}").as_deref(), Some("*"));
+        assert_eq!(words("{9223372036854775807..-9223372036854775808..1}").as_deref(), Some("*"));
+        // Words past the size bounds are refused before anything is expanded.
+        for word in [
+            "{a..a}".repeat(1000),
+            format!("{}a{}", "{".repeat(10_000), "}".repeat(10_000)),
+            "{".repeat(100_000),
+            format!("{}a,b{}", "{".repeat(40), "}".repeat(40)),
+        ] {
+            assert_eq!(brace_words(&word), None, "{} chars", word.len());
+        }
         // cmd matches `lnk.*` to a name with no extension; a POSIX shell doesn't.
         assert!(wildcard_matches(&shell_pattern("lnk.*", true), "lnk"));
         assert!(wildcard_matches(&shell_pattern("LNK.*", true), "lnk.txt"));
