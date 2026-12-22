@@ -563,9 +563,17 @@ Every round spends the person's money or quota. One that can't do anything shoul
       `--max-budget-usd` and a turn it ends there asks on the same card, and an agent with no cap
       of its own is said in the feed, the limits card, the project page and Settings to be checked
       between turns, one of which may go over
-- [ ] Hold a coding agent run over SSH to the limit: ask the agent on the other computer what it
-      is billed to (its sign-in check, run over ssh) and hold it as a local one. Until then the
-      project page, Settings and the feed say the limit doesn't hold it
+- [x] Hold a coding agent run over SSH to the limit: ask the agent on the other computer what it
+      is billed to (its sign-in check, run over ssh) and hold it as a local one. Claude Code and
+      Codex answer with the same status check as a local one: an API-key answer counts its reported
+      spending against the project's limit (Claude Code also gets what is left as
+      `--max-budget-usd`), a plan answer doesn't, and an unreadable answer leaves the build unheld
+      and says so in the feed; Codex's host config is read first, so another provider's build is
+      unknown rather than counted as a plan; a signed-out Claude Code stops before it starts, as
+      locally, while a signed-out Codex leaves its own error because it may use another provider's
+      key. The project page and Settings say which remote builders are checked, and the feed
+      distinguishes an agent that can't be asked from an answer it couldn't read — branch
+      bugfix/r5.3-ssh-spending-limit
 - [x] Send an output bound on OpenAI-compatible services, so an answer can't run past the size
       its spending hold priced: every request to a remote one (OpenAI, Gemini, OpenRouter and any
       other service) carries the request's bound as `max_tokens` (`max_completion_tokens` at
@@ -3465,10 +3473,13 @@ Owner: open · Status: in progress
       bounded and never panicking on hostile input (#175, first of three PRs)
       - claimed: ilijachrchev, branch feature/175-wasm-decode
       `disasm::wasm::decode_module`; not reachable from a tool yet (the third PR below).
-- [ ] Build WebAssembly basic blocks and a control-flow graph from the decoded bodies (block,
+- [x] Build WebAssembly basic blocks and a control-flow graph from the decoded bodies (block,
       loop, if/else, br, br_if, br_table, the br_on family, try_table and legacy try/catch), and
       a call graph from direct calls, with calls to imports kept as edges to the import (#175,
       second PR). Exception edges from `try_table` catches are not decoded as branches yet.
+      - claimed: AlexJoaquimPereira, branch feature/r3.11-wasm-cfg
+      `disasm::wasm::analyze_module`; handler targets are recorded on constructs, not CFG edges
+      yet. Not reachable from a tool yet (the third PR below).
 - [ ] List and show WebAssembly functions through the existing native function tools in Clean
       room, with honest coverage and no pseudo-C at first (#175, third PR); until then
       `image::mode_for` still maps WebAssembly to no mode.
