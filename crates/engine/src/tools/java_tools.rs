@@ -171,6 +171,9 @@ pub struct ReferencesParams {
 const MAX_JAR: u64 = 1 << 30;
 /// Biggest single member decompressed.
 const MAX_MEMBER: u64 = 256 << 20;
+/// Longest main section read of a manifest. It holds attributes of the whole archive, not one per
+/// file.
+const MAX_MAIN_SECTION: usize = 1 << 20;
 /// Most classes parsed for a whole-archive operation.
 const MAX_CLASSES: usize = 100_000;
 /// Total class bytes parsed for a whole-archive operation.
@@ -215,10 +218,10 @@ impl Source {
         zip::read_entry(self.bytes(), e, MAX_MEMBER).map_err(|e| e.to_string())
     }
 
-    fn member(&self, name: &str) -> Option<Vec<u8>> {
-        let z = self.zip.as_ref()?;
-        let e = z.entries.iter().find(|e| e.name == name)?;
-        self.read_entry(e).ok()
+    /// The manifest's main attributes, none if there is no manifest, or why they can't be read.
+    fn manifest(&self) -> Result<Vec<(String, String)>, String> {
+        let entry = self.zip.as_ref().and_then(|z| z.entries.iter().find(|e| e.name == "META-INF/MANIFEST.MF"));
+        entry.map_or(Ok(Vec::new()), |e| parse_manifest(&self.read_entry(e)?))
     }
 
     /// Parse every class (bounded), returning (entry-or-class name, parsed) and warnings.
@@ -328,15 +331,22 @@ fn ev(ctx: &Ctx<'_>, op: &str, src: &Source, params: Value) -> EvidenceBuilder {
 // ---------------------------------------------------------------------------------------------
 // java_archive_show
 
-/// The attributes of a manifest's main section, which ends at the first empty line, in order.
-pub(crate) fn parse_manifest(bytes: &[u8]) -> Vec<(String, String)> {
+/// The attributes of a manifest's main section, in order. An empty line ends it, the first one too.
+pub(crate) fn parse_manifest(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let first_is_empty = matches!(bytes.first(), Some(b'\r' | b'\n'));
     let end = bytes.windows(2).position(|two| matches!(two, b"\n\n" | b"\n\r" | b"\r\r")).unwrap_or(bytes.len());
-    let main = verify::parse_jar_sections(bytes.get(..end).unwrap_or_default());
-    main.into_iter().flat_map(|section| section.attrs).map(|(k, v)| (k, v.trim().to_string())).collect()
+    let main = bytes.get(..if first_is_empty { 0 } else { end }).unwrap_or_default();
+    if main.len() > MAX_MAIN_SECTION {
+        return Err(format!("its main section has more than {MAX_MAIN_SECTION} bytes"));
+    }
+    // A `Name` starts an entry's section only after an empty line.
+    let attrs =
+        verify::parse_jar_sections(main).into_iter().flat_map(|section| section.name.map(|name| ("Name".to_string(), name)).into_iter().chain(section.attrs));
+    Ok(attrs.map(|(k, v)| (k, v.trim().to_string())).collect())
 }
 
 /// An attribute of the manifest as Java finds it: a name counts in any case, and of two the last.
-fn attribute<'a>(manifest: &'a [(String, String)], name: &str) -> Option<&'a String> {
+pub(crate) fn attribute<'a>(manifest: &'a [(String, String)], name: &str) -> Option<&'a String> {
     manifest.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v)
 }
 
@@ -347,7 +357,15 @@ fn java_archive_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         return Err(ToolError::unsupported(format!("{} is a single .class, not a JAR/WAR", src.input.name))
             .with_remediation("Use java_class_show or java_method_show for a bare .class."));
     };
-    let manifest = src.member("META-INF/MANIFEST.MF").map(|b| parse_manifest(&b)).unwrap_or_default();
+    let mut coverage = Coverage::complete(z.entries.len() as u64);
+    let (manifest, manifest_unread) = match src.manifest() {
+        Ok(manifest) => (manifest, None),
+        Err(why) => {
+            coverage.status = CoverageStatus::Partial;
+            let said = format!("The manifest couldn't be read, so its attributes, the main class and the class path are missing: {why}");
+            (Vec::new(), Some(Limitation::new("manifest_unread", said)))
+        }
+    };
     // Classify entries.
     let mut packages: BTreeMap<String, usize> = BTreeMap::new();
     let mut class_count = 0usize;
@@ -385,7 +403,7 @@ fn java_archive_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         src.input.name,
         class_count,
         packages.len(),
-        main_class.as_deref().unwrap_or("(none declared)"),
+        main_class.as_deref().unwrap_or(if manifest_unread.is_some() { "(manifest not read)" } else { "(none declared)" }),
         nested_jars.len(),
         native_libs.len(),
         resources,
@@ -407,7 +425,8 @@ fn java_archive_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         }))
         .summary(summary)
         .confidence(Confidence::Observed)
-        .coverage(Coverage::complete(z.entries.len() as u64))
+        .coverage(coverage)
+        .limitations(manifest_unread)
         .limitation(Limitation::new(
             "dependencies_from_manifest",
             "Dependencies are taken from the manifest Class-Path and bundled jars/native libraries; dependencies resolved at run time (module path, classloaders, reflection) are not listed.",
@@ -792,12 +811,35 @@ mod tests {
         assert_eq!(r["manifest"]["Built-By"], "J\u{fc}rgen", "an entry's own attributes don't count");
     }
 
-    /// `java -jar` starts `App` with each of these.
+    /// `java -jar` starts `App` with the first three of these, and finds no main class in the last.
     #[test]
     fn the_main_class_is_the_one_java_starts() {
-        for lines in ["Main-Class: App\nName: x\n", "MAIN-CLASS: Old\nMain-Class: App\n\n", "Main-Class: Old\nMAIN-CLASS: App\n\nName: x\nMain-Class: Old\n"] {
-            let manifest = super::parse_manifest(format!("Manifest-Version: 1.0\n{lines}").as_bytes());
-            assert_eq!(super::attribute(&manifest, "Main-Class").map(String::as_str), Some("App"), "{lines}");
+        for (manifest, main_class) in [
+            ("Name: x\nMain-Class: App\n", Some("App")),
+            ("MAIN-CLASS: Old\nMain-Class: App\n\n", Some("App")),
+            ("Main-Class: Old\nMAIN-CLASS: App\n\nName: x\nMain-Class: Old\n", Some("App")),
+            ("\nMain-Class: App\n", None),
+        ] {
+            let attributes = super::parse_manifest(manifest.as_bytes()).unwrap();
+            assert_eq!(super::attribute(&attributes, "Main-Class").map(String::as_str), main_class, "{manifest}");
+            let named = super::attribute(&attributes, "Name").map(String::as_str);
+            assert_eq!(named, manifest.starts_with("Name").then_some("x"), "a name without an empty line before it is an attribute: {manifest}");
+        }
+    }
+
+    /// One whose main section is over the limit, and a damaged one.
+    #[test]
+    fn a_manifest_that_isnt_read_isnt_an_empty_one() {
+        let long = "a:\n".repeat(400_000);
+        let mut damaged = craft_anything_testkit::electron::zip_stored(&[("META-INF/MANIFEST.MF", b"Main-Class: App\n")]);
+        let at = damaged.windows(3).position(|w| w == b"App").unwrap();
+        damaged[at] = b'B';
+        for jar in [craft_anything_testkit::electron::zip_stored(&[("META-INF/MANIFEST.MF", long.as_bytes())]), damaged] {
+            let path = craft_anything_testkit::temp_file("unread.jar", &jar);
+            let v = call(&Engine::new(crate::testing::session()), "java_archive_show", json!({"path": path}));
+            assert_eq!((&v["result"]["manifest"], &v["coverage"]["status"]), (&json!({}), &json!("partial")));
+            assert!(v["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "manifest_unread"), "{}", v["limitations"]);
+            assert!(!v["summary"].as_str().unwrap().contains("none declared"), "{}", v["summary"]);
         }
     }
 
