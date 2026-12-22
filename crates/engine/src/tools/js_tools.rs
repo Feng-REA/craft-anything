@@ -280,7 +280,10 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
                             budget.bytes = others.saturating_add(b.len() as u64);
                             input.files.push(AppFile { path: e.path.clone(), bytes: b });
                         }
-                        Err(why) => unread.push((e.path.clone(), why)),
+                        Err(why) => {
+                            budget.bytes = others;
+                            unread.push((e.path.clone(), why));
+                        }
                     }
                     continue;
                 }
@@ -331,14 +334,16 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
             subject = Subject { kind: "script".into(), sha256: Some(sha256_hex(&bytes)), name: Some(label.clone()) };
             input.listing.push((label.clone(), bytes.len() as u64));
             // A sibling source map is worth reading.
-            let map = path.with_file_name(format!("{label}.map"));
+            let map_name = format!("{label}.map");
+            let map = path.with_file_name(&map_name);
             if let Ok(m) = std::fs::symlink_metadata(&map)
                 && m.is_file()
-                && m.len() <= p.max_file_bytes
-                && let Ok(mb) = std::fs::read(&map)
             {
-                input.listing.push((format!("{label}.map"), mb.len() as u64));
-                input.files.push(AppFile { path: format!("{label}.map"), bytes: mb });
+                input.listing.push((map_name.clone(), m.len()));
+                match read_capped(&map, p.max_file_bytes) {
+                    Ok(mb) => input.files.push(AppFile { path: map_name, bytes: mb }),
+                    Err(e) => unread.push((map_name, e.message)),
+                }
             }
             input.files.push(AppFile { path: label, bytes });
         }
@@ -799,12 +804,19 @@ mod tests {
         let asar = write("app.asar", &asar);
         assert!(said(&call(&e, "js_app_map", json!({"input_path": asar})).unwrap(), "native/bridge.js"));
         // Both are longer than the archive says.
-        for name in ["bridge", "next"] {
-            write(&format!("app.asar.unpacked/native/{name}.js"), &[b' '; 1500]);
+        for (name, long) in [("bridge", 1400), ("next", 1290)] {
+            write(&format!("app.asar.unpacked/native/{name}.js"), &vec![b' '; long]);
         }
-        assert!(said(&call(&e, "js_app_map", json!({"input_path": asar, "max_file_bytes": 1400})).unwrap(), "native/bridge.js"));
+        assert!(said(&call(&e, "js_app_map", json!({"input_path": asar, "max_file_bytes": 1350})).unwrap(), "native/bridge.js"));
         assert!(said(&call(&e, "js_app_map", json!({"input_path": asar, "max_total_bytes": 3500})).unwrap(), "native/next.js"));
+        // One that doesn't fit takes no room from the next.
+        let tight = call(&e, "js_app_map", json!({"input_path": asar, "max_total_bytes": 2300})).unwrap();
+        assert!(said(&tight, "native/bridge.js") && !said(&tight, "native/next.js"), "{tight}");
         assert_eq!(call(&e, "js_app_map", json!({"input_path": asar})).unwrap()["coverage"]["status"], "complete");
+        // The source map beside a script.
+        write("main.js.map", &[b' '; 60]);
+        assert!(said(&call(&e, "js_app_map", json!({"input_path": main, "max_file_bytes": 50})).unwrap(), "main.js.map"));
+        std::fs::remove_file(dir.path().join("main.js.map")).unwrap();
 
         let Some(closed) = close(&extra) else { return };
         let inside = call(&e, "js_app_map", json!({"input_path": main, "source_paths": [dir.path().join("extras")]}));
