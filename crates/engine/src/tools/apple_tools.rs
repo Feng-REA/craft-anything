@@ -257,7 +257,7 @@ pub struct DylibParams {
     /// Absolute path of an app bundle (or a Mach-O inside one); the active target when omitted.
     #[serde(default)]
     pub path: Option<String>,
-    /// Extra folders searched for absolute install names outside the bundle (like a system root).
+    /// Where to look for libraries outside the bundle: / for this computer, or the folder of a copy of another disk.
     #[serde(default)]
     pub roots: Vec<String>,
     /// Architecture slice to follow; each entry program's preferred slice when omitted.
@@ -1178,9 +1178,11 @@ impl Resolver<'_> {
             found.extend(self.roots.iter().map(|r| normalize(&r.join(stripped))));
         }
         let mut places: Vec<_> = found.into_iter().map(|c| (c.clone(), self.probe(&c))).collect();
-        // The system's own libraries are seldom files, so a root without one doesn't settle it.
+        // The system's own libraries are seldom files, so a root without one doesn't settle it. macOS
+        // opens no path of 1,024 bytes or more.
         if !in_bundle
             && (places.is_empty() || is_system(&path))
+            && path.as_os_str().len() < 1024
             && let Some(outcome) = outside(&path)
         {
             places.push((path, Probe::Outside(outcome)));
@@ -1255,8 +1257,6 @@ impl Resolver<'_> {
                                     candidates.push(json!({"rpath": rp, "path": self.rel(&c), "status": "escapes-bundle"}));
                                     t.findings.push(json!({"finding": "symlink-escapes-bundle", "image": self.rel(&img.path), "dependency": d.name, "target": to.display().to_string()}));
                                 }
-                                // macOS opens no path of more than 1,024 bytes.
-                                Probe::Outside(_) if rp.len() > 1024 => {}
                                 // Any other folder makes the rest uncertain. More of the same aren't
                                 // listed: a file can name thousands.
                                 Probe::Outside(o) if elsewhere.is_none() || (o == "undetermined" && elsewhere != Some(o)) => {
@@ -1361,7 +1361,10 @@ fn apple_dylibs_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     };
     let mut roots = Vec::new();
     for r in &p.roots {
-        roots.push(normalize(&super::artifact_tools::abs_path(r, "roots entry")?));
+        let root = super::artifact_tools::abs_path(r, "roots entry")?;
+        let plain = normalize(&root);
+        // `..` behind a link goes up from where the link leads.
+        roots.push(if plain == root { root } else { std::fs::canonicalize(&root).unwrap_or(plain) });
     }
     let mut res = Resolver { bundle: bundle.clone(), bundle_canon, roots, arch: p.architecture.map(DyldArch::name), max_images: p.max_images, bytes_read: 0 };
     // A framework's program is usually given through its links; the loader works from the real file.
@@ -1425,7 +1428,7 @@ fn apple_dylibs_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     if t.counts.contains_key("undetermined") {
         lims.push(Limitation::new(
             "outside_bundle",
-            "Undetermined libraries may be in a folder outside the bundle. Those folders aren't opened, so this can't say whether the libraries are there. If you have a copy of the folders, pass it in roots.",
+            "Undetermined libraries may be in a folder outside the bundle. Those folders aren't opened, so this can't say whether the libraries are there. To look on this computer, pass / in roots; to look in a copy of another disk, with the bundle in it, pass the folder of the copy.",
         ));
     }
     if walked.truncated {
@@ -1808,7 +1811,10 @@ mod tests {
         };
         let first = tool(&["/opt/kit/lib", "/usr/lib/swift", "@executable_path/../Frameworks", "/usr/lib"]);
         let last = tool(&["/usr/lib/swift", "@executable_path/../Frameworks", "/opt/kit/lib"]);
-        app_with(&app, &main, &[("Frameworks/Inside.dylib", 6, vec![]), ("Helpers/First", 2, first), ("Helpers/Last", 2, last)]);
+        // The run path itself could be opened, the library in it no longer.
+        let deep = format!("/opt/{}", "a/".repeat(505));
+        let long = vec![fx::lc_rpath(&deep), load("@rpath/libkit.dylib"), load(&format!("{deep}libkit.dylib"))];
+        app_with(&app, &main, &[("Frameworks/Inside.dylib", 6, vec![]), ("Helpers/First", 2, first), ("Helpers/Last", 2, last), ("Helpers/Long", 2, long)]);
         let library = fx::macho_min(fx::CPU_ARM64, 6, &[], &[]);
         let root = dir.path().join("root");
         for folder in [dir.path().join("Shared"), root.join("opt/kit/lib")] {
@@ -1829,12 +1835,23 @@ mod tests {
         for helper in helpers {
             assert_eq!(outcomes(&r, helper), ["undetermined"; 3], "{helper}");
         }
+        assert_eq!(outcomes(&r, "Contents/Helpers/Long"), ["unresolved"; 2]);
         assert_eq!(r["result"]["findings"], json!([]));
         assert!(r["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "outside_bundle"));
         // With a copy of the other folder at hand, what that lacks is left to the system folders.
-        let r = call(&e, "apple_dylibs_resolve", json!({"path": app, "roots": [root]}));
+        let with_root = |root: std::path::PathBuf| call(&e, "apple_dylibs_resolve", json!({"path": app, "roots": [root]}));
+        let r = with_root(root);
         for helper in helpers {
             assert_eq!(outcomes(&r, helper), ["resolved", "system", "system"], "{helper}");
+        }
+        // The folder outside itself may be looked at, too.
+        assert_eq!(outcomes(&with_root(dir.path().into()), "Contents/MacOS/Main")[5..], ["resolved", "unresolved"]);
+        #[cfg(unix)]
+        {
+            // `..` behind a link: this is `root` again.
+            std::fs::create_dir(dir.path().join("Links")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("Shared"), dir.path().join("Links/Shared")).unwrap();
+            assert_eq!(outcomes(&with_root(dir.path().join("Links/Shared/../root")), helpers[0])[0], "resolved");
         }
         // A link in the bundle that leads out of it isn't taken for a system library, whatever there is
         // at its end. It doesn't settle what another folder may have.
