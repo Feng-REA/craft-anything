@@ -1026,8 +1026,8 @@ impl<'a> D<'a> {
     }
 
     /// `Tu`, `TY` and `TQ`: the async function pointer, or the suspend or await resume function,
-    /// of the function before it. The operand is a function, a type or another global (a thunk of
-    /// a thunk is allowed); a bare name, a marker or a module is not.
+    /// of the function before it; `Tw` and a letter take the same operand. It is a function, a type
+    /// or another global (a thunk of a thunk is allowed); a bare name, a marker or a module is not.
     fn async_thunk(&mut self, prefix: String) -> R<()> {
         let inner = self.pop_type()?;
         self.push(N::Global { prefix, inner: Box::new(inner), suffix: String::new() })
@@ -2306,6 +2306,17 @@ impl<'a> D<'a> {
                     b'x' => "dynamically replaceable key for",
                     b'X' => "dynamically replaceable variable for",
                     b'I' => "dynamically replaceable thunk for",
+                    b'w' => {
+                        let phrase = match self.next()? {
+                            b'b' => "back deployment thunk for",
+                            b'B' => "back deployment fallback for",
+                            b'c' => "coro function pointer to",
+                            b'd' => "default override of",
+                            b'S' => "#_hasSymbol query for",
+                            _ => return Err("unsupported thunk or specialization".into()),
+                        };
+                        return self.async_thunk(phrase.into());
+                    }
                     _ => return Err("unsupported thunk or specialization".into()),
                 };
                 if k == b'S'

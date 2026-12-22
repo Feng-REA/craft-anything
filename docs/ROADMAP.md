@@ -4566,6 +4566,11 @@ Owner: open · Status: in progress
       reported all three as an unsupported thunk, so `_$s10XCTestCore5QueueC11synchronizeyyYaFTY0_`
       is `(1) suspend resume partial function for XCTestCore.Queue.synchronize() async -> ()`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-thunks
+- [x] The functions Swift adds for one marked `@backDeployed` decode: `Twb` is the thunk an app calls and
+      `TwB` its own copy for older systems, so `_$s7lending5ShelfV6isFullSbvgTwB` is `back deployment
+      fallback for lending.Shelf.isFull.getter : Swift.Bool`. All were reported as an unsupported
+      thunk, as were `TwS` (`#_hasSymbol`), `Twc` and `Twd`.
+      — claimed: haranishi, branch bugfix/r3.12-swift-back-deployed
 - [x] Swift subscript accessors print the accessor after `subscript` and the type after a colon,
       as `swift-demangle` does. The demangler put the accessor last, so
       `_$s10Foundation4DataV06InlineB0Vys5UInt8VSiciM` read
