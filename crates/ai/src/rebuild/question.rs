@@ -378,7 +378,7 @@ mod tests {
         let mut settings = hub.engine.session().settings.clone();
         settings.deep_mode = false;
         let ws = Workspace::create_repository(d.path(), "Repo", "Test", |_| {}, b"{}").unwrap();
-        let result = ask(&hub, &settings, None, &ws, "What is in this project?", &CancelToken::default());
+        let result = ask(&hub, &settings, None, &ws, "What is in this project?", None, &CancelToken::default());
         assert!(result.err().is_some_and(|e| e.message.contains("Deep mode")));
     }
 

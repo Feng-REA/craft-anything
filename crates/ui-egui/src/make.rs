@@ -417,9 +417,14 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
         tile("app-window", "An app", local == Some(false)),
         tile("puzzle", "A game", local == Some(true)),
         tile("sparkles", "Start fresh", scratch),
-        tile("folder", "Repository", d.repository.is_some()),
     ];
-    let pick = widgets::choice_tiles(ui, &tiles, 5, 60.0);
+    let repository = [tile("folder", "Repository", d.repository.is_some())];
+    // Five tiles can't fill rows evenly, so the import gets a full-width row under the four starts.
+    let mut pick = widgets::choice_tiles(ui, &tiles, 4, 60.0);
+    ui.add_space(widgets::TILE_GAP);
+    if widgets::choice_tiles(ui, &repository, 1, 60.0).is_some() {
+        pick = Some(4);
+    }
     let m = &mut app.state.make;
     if pick == Some(4) && m.repository.is_none() {
         m.repository = Some(crate::state::RepositoryDraft { stack: "Python".into(), ..Default::default() });
