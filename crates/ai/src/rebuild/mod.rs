@@ -771,10 +771,11 @@ const RATE_LIMIT_WAIT: u64 = 5 * 60;
 /// Whether a turn that ended with `done` was a retry stopped before it did any work (#2959): it
 /// was a retry of a failed turn, the agent sent an error instead of finishing it, and it reported
 /// no tokens and no cost. Such a try (killed by a time limit, say) isn't a turn of the run; one
-/// that reported usage is, whatever ended it.
+/// that reported usage is, whatever ended it, and so is one whose usage isn't known (an ACP agent
+/// reports no counts): it may have worked, so the run's usage is marked incomplete instead.
 fn stopped_before_a_turn(retry: bool, failed: bool, done: &AgentEvent) -> bool {
-    let AgentEvent::TurnDone { input_tokens, output_tokens, cost_usd, .. } = done else { return false };
-    retry && failed && *input_tokens == 0 && *output_tokens == 0 && cost_usd.is_none()
+    let AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, .. } = done else { return false };
+    retry && failed && !*tokens_unknown && *input_tokens == 0 && *output_tokens == 0 && cost_usd.is_none()
 }
 
 /// Record `e` in the feed, send it and wake the window, under one lock.

@@ -1032,6 +1032,21 @@ mod typed_retries {
         }
     }
 
+    /// A failed retry whose usage isn't known (an ACP agent's) may have worked: it stays a turn.
+    #[test]
+    fn a_retry_with_unknown_usage_is_not_a_stopped_retry() {
+        let done = |tokens_unknown| AgentEvent::TurnDone {
+            backend: "stand-in".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            tokens_unknown,
+            cost_usd: None,
+            cost_is_estimate: false,
+        };
+        assert!(stopped_before_a_turn(true, true, &done(false)));
+        assert!(!stopped_before_a_turn(true, true, &done(true)));
+    }
+
     /// A retryable CLI failure is retried without asking for a fresh external session.
     #[test]
     fn transient_failures_retry_without_requiring_an_external_session() {
