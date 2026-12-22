@@ -47,6 +47,12 @@ fn an_access_that_moves_its_base_says_so_after_the_access() {
         let text = lift(&[word, RET]);
         assert!(text.contains(&format!("{{\n{want}\nreturn")), "{want}\n{text}");
     }
+    // What a load leaves in a base that it also moves isn't defined, so no statement claims it:
+    // ldp x0, x1, [x0], #16; ldp x1, x0, [x0], #16; ldr x0, [x0], #8
+    for word in [0xa8c1_0400, 0xa8c1_0001, 0xf840_8400] {
+        let text = lift(&[word, RET]);
+        assert!(text.contains("{\n__asm(\"ld") && !text.contains("+="), "{text}");
+    }
     // stp x29, x30, [sp, #-16]!; str x19, [sp, #-16]!; ldr x19, [sp], #16; ldp x29, x30, [sp], #16
     let frame = lift(&[0xa9bf_7bfd, 0xf81f_0ff3, 0xf841_07f3, 0xa8c1_7bfd, RET]);
     assert!(!frame.contains("sp"), "{frame}");

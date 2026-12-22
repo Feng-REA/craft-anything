@@ -360,6 +360,15 @@ fn base_step(i: &Insn) -> Option<String> {
     }
 }
 
+/// Whether a load also fills the base it moves (`ldp x0, x1, [x0], #16`). The architecture doesn't
+/// define what the register holds then.
+fn loads_moved_base(i: &Insn) -> bool {
+    let at = i.ops.iter().position(|o| matches!(o, Op::Mem(_))).unwrap_or_default();
+    let (loaded, access) = i.ops.split_at(at);
+    let moved = if let [Op::Mem(MemOp { base: Some(base), .. }), Op::Imm(_)] = access { canonical_reg(base) } else { return false };
+    matches!(i.kind, Kind::Load | Kind::LoadPair) && loaded.iter().any(|o| matches!(o, Op::Reg(r) if canonical_reg(r) == moved))
+}
+
 /// The registers whose values the printed `text` uses, by full-width name; the one a statement sets
 /// is no use.
 fn used_by_name(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -1050,6 +1059,10 @@ impl Lifter<'_> {
                     self.asm_fallbacks += 1;
                     stmt = Some(format!("__asm(\"{}\");", escape(&i.text())));
                 }
+            }
+            if loads_moved_base(i) {
+                self.asm_fallbacks += 1;
+                (stmt, step) = (Some(format!("__asm(\"{}\");", escape(&i.text()))), None);
             }
             // A page is only shown when something uses it by its register.
             if !pages.is_empty() {
