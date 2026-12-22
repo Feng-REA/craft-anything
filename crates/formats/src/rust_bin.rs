@@ -379,7 +379,7 @@ fn rust_symbols(bin: &Binary) -> RustSymbols {
             out.rust_legacy += 1;
         }
         let short = format!("{d:#}");
-        let krate = v0_crate(name).or_else(|| first_crate(&short).map(str::to_string));
+        let krate = v0_crate(name).or_else(|| readable_crate(&short).map(str::to_string));
         // Only the standard library has methods on types that belong to no crate, such as `<u8>::pow`.
         let is_std = krate.as_deref().is_none_or(|k| STD_CRATES.contains(&k));
         if let Some(k) = krate {
@@ -424,10 +424,35 @@ fn v0_crate(name: &str) -> Option<String> {
     }
 }
 
+/// The crate a demangled name is from as far as it says: the first in it. A type of the standard
+/// library has another crate's trait from that crate only: `t` in `<alloc::string::String as t::Go>::go`.
+fn readable_crate(name: &str) -> Option<&str> {
+    let krate = first_crate(name)?;
+    let other = STD_CRATES.contains(&krate).then(|| impl_trait(name).and_then(first_crate)).flatten();
+    other.filter(|other| !STD_CRATES.contains(other)).or(Some(krate))
+}
+
 /// The first crate a demangled name mentions: `t` in `<u8 as t::Go>::go`.
 fn first_crate(name: &str) -> Option<&str> {
     let before = name.get(..name.find("::")?)?;
     before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().filter(|word| !word.is_empty())
+}
+
+/// A demangled name from the trait on: `t::Go>::go` in `<alloc::vec::Vec<T> as t::Go>::go`.
+fn impl_trait(name: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    for (at, c) in name.char_indices() {
+        let rest = name.get(at..)?;
+        match c {
+            '<' => depth += 1,
+            // Not the end of an arrow, which the older mangling has as `.>`.
+            '>' if !name.get(..at)?.ends_with(['-', '.']) => depth = depth.checked_sub(1)?,
+            ' ' if depth == 1 && rest.starts_with(" as ") => return rest.get(4..),
+            _ if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The cargo-auditable `.dep-v0` section: `Ok(None)` when absent.
@@ -539,7 +564,8 @@ mod tests {
         }
     }
 
-    /// Names from a program `t` of a few lines, whose trait `Go` is on `u8` and `[u16]`.
+    /// Names from a program `t` of a few lines, whose trait `Go` is on `u8`, `[u16]`, `String` and
+    /// `fn(String) -> u8`.
     #[test]
     fn a_symbol_counts_for_the_crate_it_is_from() {
         let own = [
@@ -550,20 +576,28 @@ mod tests {
             "_RNvYhNtCs9iLEuQrSxnw_1t2Go5twiceB5_",
             "_ZN28_$LT$u8$u20$as$u20$t..Go$GT$2go17he23b8d7588f2a3a0E",
             "_ZN39_$LT$$u5b$u16$u5d$$u20$as$u20$t..Go$GT$2go28_$u7b$$u7b$closure$u7d$$u7d$17hfaa6665d779b488aE",
+            "_RNvYNtNtCs6zY7rJBZy9D_5alloc6string6StringNtCs9iLEuQrSxnw_1t2Go5twiceBG_",
+            "_ZN47_$LT$alloc..string..String$u20$as$u20$t..Go$GT$2go17he11df6a787699cdaE",
+            "_ZN74_$LT$fn$LP$alloc..string..String$RP$$u20$.$GT$$u20$u8$u20$as$u20$t..Go$GT$2go17hf13381efa8ff1b2bE",
+            "_RNvYFNtNtCs6zY7rJBZy9D_5alloc6string6StringEhNtCs9iLEuQrSxnw_1t2Go5twiceBJ_",
         ];
         let cores = [
             "_RNvMNtNtCsjIpoRzUjyHQ_4core4char7methodsc8to_digitCs9iLEuQrSxnw_1t",
             "_RNvXs1g_NtCsjIpoRzUjyHQ_4core3fmtRNtCs9iLEuQrSxnw_1t3FooNtB6_5Debug3fmtBy_",
             "_ZN42_$LT$$RF$T$u20$as$u20$core..fmt..Debug$GT$3fmt17h5d9f629dc854ebf9E",
         ];
-        // `Go` on `Option<u8>`, in a program compiled as `café`.
-        let accented = "_RNvXs_Cs2HKaIbAj49h_u7caf_dmaINtNtCsjIpoRzUjyHQ_4core6option6OptionhENtB4_2Go2go";
+        let alloc = "_ZN70_$LT$alloc..vec..Vec$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17hbfa4911e0b51991cE";
+        // Made up: `<u8>::pow`, which names no crate.
+        let nowhere = "_ZN11_$LT$u8$GT$3pow17h0123456789abcdefE";
+        // `<u8 as core::cmp::PartialEq<Foo>>::eq`, in a program compiled as `café`.
+        let accented = "_RNvXCs2HKaIbAj49h_u7caf_dmahINtNtCsjIpoRzUjyHQ_4core3cmp9PartialEqNtB2_3FooE2eq";
         let mut bin = Binary::raw(crate::Arch::X86_64, 0, 0, 0);
-        bin.symbols = cores.iter().chain(&own).chain([&accented]).map(|name| sym(name)).collect();
+        bin.symbols = [&nowhere, &alloc].into_iter().chain(&cores).chain(&own).chain([&accented]).map(|name| sym(name)).collect();
         let symbols = inspect(&[], Some(&bin)).symbols;
         let crates: Vec<_> = symbols.crates.iter().map(|c| (c.value.as_str(), c.count)).collect();
-        assert_eq!(crates, [("t", own.len()), ("core", cores.len()), ("caf\u{e9}", 1)]);
-        assert!(symbols.samples.iter().map(|s| s.mangled.as_str()).eq(own.into_iter().chain([accented]).chain(cores)), "the program's own come first");
+        assert_eq!(crates, [("t", own.len()), ("core", cores.len()), ("alloc", 1), ("caf\u{e9}", 1)]);
+        let samples = own.into_iter().chain([accented, nowhere, alloc]).chain(cores);
+        assert!(symbols.samples.iter().map(|s| s.mangled.as_str()).eq(samples), "the program's own come first");
     }
 
     #[test]
