@@ -1603,6 +1603,11 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
             there += 1;
             continue;
         }
+        // A file that can't be read here never writes anything, so its size mustn't stop the call.
+        if let Err(err) = readable(e) {
+            refused.push(format!("{file}: {}", err.message));
+            continue;
+        }
         // A file too big for any call is refused; stop before one that would go past this call's budget.
         if e.uncompressed_size > MAX_ENTRY_BYTES {
             refused.push(format!("{file}: it says it is {} bytes; the limit for one file here is {MAX_ENTRY_BYTES}", e.uncompressed_size));
@@ -2554,6 +2559,24 @@ mod tests {
         let err = e.call("game_pak_extract", json!({"path": p, "file": "Game/Content/big.bin", "output": one}), CallOptions::new(Caller::Mcp));
         assert!(err.unwrap_err().message.contains("limit for one file"));
         assert!(!one.exists());
+    }
+
+    #[test]
+    fn an_unsupported_file_past_the_byte_limit_is_refused_not_stopped_at() {
+        let e = Engine::new(crate::testing::session());
+        let mut pak =
+            craft_anything_testkit::games::unreal_pak(&[("Game/Content/", "big.bin", &[b'z'; 100], true), ("Game/Content/", "small.bin", b"small", false)]);
+        // Name the pak's one compression method Oodle, which can't be read here.
+        let method = pak.windows(4).rposition(|w| w == b"Zlib").unwrap();
+        pak[method..method + 5].copy_from_slice(b"Oodle");
+        let p = craft_anything_testkit::temp_file("Oodle-Windows.pak", &pak);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("Original");
+        let v = extract_folder(&e, &p, &out, json!({"max_bytes": 50}));
+        let r = &v["result"];
+        assert_eq!((r["taken"].as_u64(), r["refused"].as_u64(), r["byte_limit_reached"].as_bool()), (Some(1), Some(1), Some(false)), "{v}");
+        assert!(r["refused_examples"][0].as_str().unwrap().contains("Oodle"), "{v}");
+        assert_eq!(std::fs::read(out.join("small.bin")).unwrap(), b"small");
     }
 
     #[test]
