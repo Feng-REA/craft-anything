@@ -1525,7 +1525,7 @@ fn game_pak_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     })?;
     let file = shown(&entry).to_string();
     ctx.report(None, format!("Taking {file} out of {}", pak.name));
-    let (size, sha256) = take_out(&mut pak, &entry, &out, MAX_ENTRY_BYTES, &ctx.cancel.clone())?;
+    let (size, sha256) = take_out(&mut pak, &entry, &out, MAX_ENTRY_BYTES, &ctx.cancel.clone(), &mut 0)?;
     let result = json!({"file": file, "output": out.display().to_string(), "size": size, "sha256": sha256, "compression": entry.compression});
     let b = builder(ctx, "game_pak_extract", Subject { kind: "archive".into(), sha256: None, name: Some(pak.name.clone()) }, params_json(&p))
         .result(result)
@@ -1541,12 +1541,13 @@ fn encrypted_index(pak: &Pak) -> ToolError {
 }
 
 /// Write `e`, at most `cap` bytes of it, into the new file `out`; returns its size and SHA-256. A
-/// failed copy, one cut off at `cap` included, leaves nothing behind.
-fn take_out(pak: &mut Pak, e: &Entry, out: &Path, cap: u64, cancel: &CancelToken) -> Result<(u64, String), ToolError> {
+/// failed copy, one cut off at `cap` included, leaves nothing behind but adds what it wrote to `failed_bytes`.
+fn take_out(pak: &mut Pak, e: &Entry, out: &Path, cap: u64, cancel: &CancelToken, failed_bytes: &mut u64) -> Result<(u64, String), ToolError> {
     let zlib = readable(e)?;
     let target = std::fs::OpenOptions::new().write(true).create_new(true).open(out).map_err(|err| ToolError::io(out.display(), err))?;
     let mut sink = Sink { file: target, hash: Default::default(), written: 0, cap };
     if let Err(err) = copy_entry(pak, e, zlib, &mut sink, out, cancel) {
+        *failed_bytes = failed_bytes.saturating_add(sink.written);
         drop(sink);
         let _ = std::fs::remove_file(out);
         return Err(err);
@@ -1586,6 +1587,7 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
     let max_bytes = p.max_bytes.clamp(1, MAX_FOLDER_BYTES);
     let cancel = ctx.cancel.clone();
     let (mut taken, mut there, mut bytes, mut looked) = (0usize, 0usize, 0u64, 0usize);
+    let mut failed_bytes = 0u64;
     let mut byte_limit_reached = false;
     let mut refused = Vec::new();
     for e in &under {
@@ -1613,7 +1615,7 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
             refused.push(format!("{file}: it says it is {} bytes; the limit for one file here is {MAX_ENTRY_BYTES}", e.uncompressed_size));
             continue;
         }
-        let room = max_bytes.saturating_sub(bytes);
+        let room = max_bytes.saturating_sub(bytes).saturating_sub(failed_bytes);
         if e.uncompressed_size > room {
             looked = looked.saturating_sub(1);
             byte_limit_reached = true;
@@ -1623,7 +1625,7 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
             ctx.report(Some(looked as f32 / under.len() as f32), format!("Taking {file} out of {}", pak.name));
         }
         let made = out.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(|err| ToolError::io(out.display(), err));
-        match made.and_then(|()| take_out(&mut pak, e, &out, room.min(MAX_ENTRY_BYTES), &cancel)) {
+        match made.and_then(|()| take_out(&mut pak, e, &out, room.min(MAX_ENTRY_BYTES), &cancel, &mut failed_bytes)) {
             Ok((size, _)) => {
                 taken += 1;
                 bytes = bytes.saturating_add(size);
@@ -1633,10 +1635,11 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
         }
     }
     let left = under.len().saturating_sub(looked);
+    let failed = if failed_bytes > 0 { format!(" {failed_bytes} bytes went to copies that failed, which are tried again each call.") } else { String::new() };
     let more = match (left, byte_limit_reached) {
         (0, _) => String::new(),
         (_, true) => format!(
-            " It stopped at the {max_bytes}-byte limit for one call; {left} more are left: call again to carry on, with a larger max_bytes if the next file is bigger than that."
+            " It stopped at the {max_bytes}-byte limit for one call; {left} more are left: call again to carry on, with a larger max_bytes if the next file is bigger than that or failed copies use it up."
         ),
         (_, false) => format!(" {left} more are left: call again with the same folder to carry on."),
     };
@@ -1646,18 +1649,19 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
         lims.push(Limitation::new(
             "byte_limit",
             format!(
-                "Stopped after {bytes} bytes: the next file would pass the {max_bytes}-byte limit for one call, so {left} file(s) weren't looked at or written."
+                "Stopped after {} bytes: the next file would pass the {max_bytes}-byte limit for one call, so {left} file(s) weren't looked at or written.",
+                bytes.saturating_add(failed_bytes)
             ),
         ));
     }
     let summary = format!(
-        "Took {taken} files ({bytes} bytes) under {prefix} out of {} into {}; {there} were already there and {} couldn't be taken out.{more}",
+        "Took {taken} files ({bytes} bytes) under {prefix} out of {} into {}; {there} were already there and {} couldn't be taken out.{failed}{more}",
         pak.name,
         root.display(),
         refused.len()
     );
     let result = json!({
-        "folder": prefix, "output": root.display().to_string(), "files": under.len(), "taken": taken, "bytes": bytes,
+        "folder": prefix, "output": root.display().to_string(), "files": under.len(), "taken": taken, "bytes": bytes, "failed_bytes": failed_bytes,
         "already_there": there, "refused": refused.len(), "refused_examples": refused.iter().take(20).collect::<Vec<_>>(), "left": left,
         "max_bytes": max_bytes, "byte_limit_reached": byte_limit_reached, "skipped_for_bytes": skipped_for_bytes,
     });
@@ -2577,6 +2581,32 @@ mod tests {
         assert_eq!((r["taken"].as_u64(), r["refused"].as_u64(), r["byte_limit_reached"].as_bool()), (Some(1), Some(1), Some(false)), "{v}");
         assert!(r["refused_examples"][0].as_str().unwrap().contains("Oodle"), "{v}");
         assert_eq!(std::fs::read(out.join("small.bin")).unwrap(), b"small");
+    }
+
+    #[test]
+    fn bytes_of_a_failed_copy_count_towards_the_byte_limit() {
+        let e = Engine::new(crate::testing::session());
+        let mut pak = craft_anything_testkit::games::unreal_pak(&[
+            ("Game/Content/", "broken.bin", &[b'b'; 100], true),
+            ("Game/Content/", "good.bin", &[b'g'; 100], true),
+        ]);
+        // The index says broken.bin (at offset 0) is 101 bytes, so its copy fails once all 100 are written.
+        let entry: Vec<u8> = [0u32, 100].iter().flat_map(|n| n.to_le_bytes()).collect();
+        let at = pak.windows(8).rposition(|w| w == entry.as_slice()).unwrap();
+        pak[at + 4] = 101;
+        let p = craft_anything_testkit::temp_file("Broken-Windows.pak", &pak);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("Original");
+        let v = extract_folder(&e, &p, &out, json!({"max_bytes": 150}));
+        let r = &v["result"];
+        assert!(r["refused_examples"][0].as_str().unwrap().contains("came out as 100 bytes"), "{v}");
+        assert_eq!((r["taken"].as_u64(), r["bytes"].as_u64(), r["failed_bytes"].as_u64()), (Some(0), Some(0), Some(100)), "{v}");
+        assert_eq!((r["byte_limit_reached"].as_bool(), r["skipped_for_bytes"].as_u64()), (Some(true), Some(1)), "{v}");
+        assert!(v["summary"].as_str().unwrap().contains("100 bytes went to copies that failed"), "{v}");
+        assert!(!out.join("broken.bin").exists() && !out.join("good.bin").exists());
+        // With room for both, the failed copy doesn't stop the next file.
+        let v = extract_folder(&e, &p, &out, json!({"max_bytes": 201}));
+        assert_eq!((v["result"]["taken"].as_u64(), v["result"]["bytes"].as_u64()), (Some(1), Some(100)), "{v}");
     }
 
     #[test]
