@@ -686,20 +686,30 @@ fn credential_param(name: &str) -> bool {
 }
 
 /// Replace the values of credential parameters in an `a=1&b=2` list, keeping names, order and
-/// separators. Segments without `=` are kept as they are.
+/// separators. Segments without `=` are kept as they are. A `?` starts a parameter name too, so the
+/// parameters of a hash route (`/cb?token=…`) and of an address inside a value (`next=/home?token=…`)
+/// are read as well; a credential's value is replaced up to the next `&`, whatever it holds.
 fn redact_params(list: &str) -> String {
     let mut out = String::with_capacity(list.len());
     for (i, seg) in list.split('&').enumerate() {
         if i > 0 {
             out.push('&');
         }
-        match seg.split_once('=') {
-            Some((name, value)) if !value.is_empty() && credential_param(name) => {
-                out.push_str(name);
-                out.push('=');
-                out.push_str(REDACTED);
+        let mut parts = seg.split('?').peekable();
+        while let Some(part) = parts.next() {
+            let more = parts.peek().is_some();
+            match part.split_once('=') {
+                Some((name, value)) if credential_param(name) && (more || !value.is_empty()) => {
+                    out.push_str(name);
+                    out.push('=');
+                    out.push_str(REDACTED);
+                    break;
+                }
+                _ => out.push_str(part),
             }
-            _ => out.push_str(seg),
+            if more {
+                out.push('?');
+            }
         }
     }
     out
@@ -736,16 +746,9 @@ pub fn sanitize_url(url: &str) -> String {
     }
     if let Some(f) = fragment {
         out.push('#');
-        // A hash route (`#/cb?token=…`) carries its parameters after its own `?`; an OAuth implicit
-        // flow (`#access_token=…&token_type=…`) puts them in the whole fragment.
-        match f.split_once('?') {
-            Some((route, params)) => {
-                out.push_str(route);
-                out.push('?');
-                out.push_str(&redact_params(params));
-            }
-            None => out.push_str(&redact_params(f)),
-        }
+        // An OAuth implicit flow (`#access_token=…&next=/home?tab=1`) puts its parameters in the whole
+        // fragment, a hash route (`#/cb?token=…`) after its own `?`: `redact_params` reads both.
+        out.push_str(&redact_params(f));
     }
     out
 }
@@ -1715,6 +1718,29 @@ mod tests {
         );
         // Plain anchors stay as they are.
         assert_eq!(sanitize_url("https://h/doc#section-2"), "https://h/doc#section-2");
+    }
+
+    #[test]
+    fn sanitize_url_redacts_credentials_around_a_nested_question_mark() {
+        for (url, want) in [
+            // A parameter fragment whose later value holds an address with its own query.
+            ("https://app.test/cb#access_token=SEKRIT12&next=/home?tab=1&lang=en", "https://app.test/cb#access_token=«redacted»&next=/home?tab=1&lang=en"),
+            // The credential after it, inside it, and holding a `?` itself.
+            ("https://h/#next=/home?tab=1&id_token=SEKRIT13", "https://h/#next=/home?tab=1&id_token=«redacted»"),
+            ("https://h/#next=/home?token=SEKRIT14&tab=1", "https://h/#next=/home?token=«redacted»&tab=1"),
+            ("https://h/#access_token=SEKRIT15?SEKRIT16=1&tab=1", "https://h/#access_token=«redacted»&tab=1"),
+            ("https://h/#token=?SEKRIT19token=", "https://h/#token=«redacted»"),
+            // The same shapes in the query, and a hash route with `=` in its path.
+            ("https://h/?next=/home?token=SEKRIT17&tab=1", "https://h/?next=/home?token=«redacted»&tab=1"),
+            ("https://h/#/a=b/cb?token=SEKRIT18&tab=1", "https://h/#/a=b/cb?token=«redacted»&tab=1"),
+        ] {
+            assert_eq!(sanitize_url(url), want, "{url}");
+        }
+        // Ordinary values with `?` in them survive.
+        for url in ["https://h/#next=/home?tab=1&lang=en", "https://h/?q=what?&next=/a?b=1?c=2", "https://h/#/faq?q=why?&page=2", "https://h/#/cb?token=&tab=1"]
+        {
+            assert_eq!(sanitize_url(url), url);
+        }
     }
 
     #[test]
