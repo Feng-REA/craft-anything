@@ -903,6 +903,11 @@ impl PlanUsage {
         }
         plan
     }
+
+    /// The window an agent calls `name`, as last reported.
+    pub fn window(&self, name: &str) -> Option<&LimitWindow> {
+        self.windows.iter().find(|w| w.window == name)
+    }
 }
 
 /// What one build run's agent turns (the builder's and any extractor's) used, for the line beside
