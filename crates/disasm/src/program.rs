@@ -1,7 +1,7 @@
 //! Whole-program analysis: function discovery, basic blocks and control flow, jump tables,
 //! cross-references, strings and their uses, import thunks, and the call graph.
 
-use crate::decode::{ArmConsts, Flow, Insn, Kind, Mode, Op};
+use crate::decode::{ArmConsts, Flow, Insn, Kind, Mode, Op, canonical_reg};
 use crate::image::Image;
 use crate::{Control, DisasmError};
 use craft_anything_formats::hex_addr;
@@ -270,6 +270,8 @@ struct Scan {
     unresolved: u32,
     thunk_of: Option<String>,
     returns: bool,
+    /// Addresses a computed jump counts from: not entries, though the code takes them.
+    jump_bases: BTreeSet<u64>,
 }
 
 struct Ctx<'a> {
@@ -279,6 +281,8 @@ struct Ctx<'a> {
     slots: &'a BTreeMap<u64, SlotInfo>,
     stubs: &'a BTreeMap<u64, String>,
     sym_noreturn: &'a BTreeSet<u64>,
+    /// See `address_fields`.
+    address_fields: Option<&'a BTreeSet<u64>>,
 }
 
 impl Program {
@@ -356,7 +360,14 @@ impl Program {
                 }
             }
         }
-        let ctx = Ctx { img, mode, limits, slots: &slots, stubs: &stubs, sym_noreturn: &sym_noreturn };
+        let fields = address_fields(bin);
+        let ctx = Ctx { img, mode, limits, slots: &slots, stubs: &stubs, sym_noreturn: &sym_noreturn, address_fields: fields.as_ref() };
+        // Where the file lists every function of a section, any other address there is not one.
+        let listed: BTreeSet<u64> = if bin.function_starts_complete { bin.function_starts.iter().map(|&f| clean(f)).collect() } else { BTreeSet::new() };
+        let may_start = |a: u64| {
+            let section = |s: &craft_anything_formats::Section| listed.range(s.addr..s.addr.saturating_add(s.size)).next().is_some();
+            listed.is_empty() || listed.contains(&a) || !bin.section_at(a).is_some_and(section)
+        };
         let mut known: BTreeSet<u64> = BTreeSet::new();
         let mut queue: VecDeque<(u64, &'static str)> = VecDeque::new();
         for (a, src) in seeds {
@@ -411,7 +422,7 @@ impl Program {
                 }
                 for &raw_p in &scan.code_ptrs {
                     let p = clean(raw_p);
-                    if !scan.insns.contains_key(&p) && p % mode.align() == 0 && known.insert(p) {
+                    if !scan.insns.contains_key(&p) && !scan.jump_bases.contains(&raw_p) && p % mode.align() == 0 && may_start(p) && known.insert(p) {
                         queue.push_back((p, "code_pointer"));
                     }
                 }
@@ -432,7 +443,7 @@ impl Program {
                 }
                 ctl.progress(0.9, "scanning for functions nothing calls");
                 for a in prologue_scan(img, mode, &covered) {
-                    if known.insert(a) {
+                    if may_start(a) && known.insert(a) {
                         queue.push_back((a, "prologue"));
                     }
                 }
@@ -860,6 +871,28 @@ fn scan_plt(img: &Image, mode: Mode, slots: &BTreeMap<u64, SlotInfo>, stubs: &mu
     }
 }
 
+/// Where the code of an image that can be moved holds addresses: the fields its relocations cover.
+/// Any other number in such code is only a number, even when the image has code at that address.
+/// `None` when numbers have to be taken for addresses.
+fn address_fields(bin: &craft_anything_formats::Binary) -> Option<BTreeSet<u64>> {
+    // PE relocations aren't in `relocations`, and 32-bit PE code does hold addresses as numbers.
+    let moved = matches!(bin.format, Format::Elf | Format::MachO) && (bin.kind != "executable" || bin.mitigations.pie == Some(true));
+    (moved && bin.relocations.len() == bin.relocation_count).then(|| bin.relocations.iter().map(|r| r.addr).collect())
+}
+
+/// `r` is only written in the instruction as a number, in an image whose code holds no address there.
+fn is_plain_number(ctx: &Ctx<'_>, ins: &Insn, r: u64) -> bool {
+    let Some(fields) = ctx.address_fields else { return false };
+    let end = ins.addr.saturating_add(u64::from(ins.len));
+    // The number stands last. A relocation before it is the memory operand's.
+    let memory = ins.ops.iter().any(|o| matches!(o, Op::Mem(_)));
+    let number = if memory { end.saturating_sub(4) } else { ins.addr };
+    ctx.mode.is_x86()
+        && ins.ops.iter().any(|o| matches!(o, Op::Imm(v) if *v as u64 == r))
+        && !ins.ops.iter().any(|o| matches!(o, Op::Mem(m) if m.addr == Some(r)))
+        && fields.range(number..end).next().is_none()
+}
+
 fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     let img = ctx.img;
     let mut sc = Scan {
@@ -874,6 +907,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
         unresolved: 0,
         thunk_of: None,
         returns: false,
+        jump_bases: BTreeSet::new(),
     };
     sc.leaders.insert(entry);
     let mut work = vec![entry];
@@ -906,7 +940,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
             }
             sc.insns.insert(a, (ins.len, ins.flow));
             for &r in &ins.refs {
-                if img.is_mapped(r) {
+                if img.is_mapped(r) && !is_plain_number(ctx, &ins, r) {
                     let kind = if ctx.slots.contains_key(&r) { XrefKind::Import } else { XrefKind::Data };
                     sc.xrefs.push(Xref { from: a, to: r, kind });
                     if matches!(ins.kind, Kind::Lea | Kind::Mov | Kind::Push | Kind::Adr | Kind::Add) && img.is_exec(r) && !ctx.slots.contains_key(&r) {
@@ -967,16 +1001,18 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     }
                 }
                 Flow::IndirectJump { slot } => {
+                    // A switch stays inside its own function: entries outside the known
+                    // function starts around the jump were read past the table's end.
+                    let lo = known.range(..=a).next_back().copied().unwrap_or(entry).min(entry);
+                    let hi = known.range(a.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
+                    let bases = jump_bases(ctx, &recent, &ins);
+                    sc.jump_bases.extend(bases.iter().map(|&(base, _)| base));
                     if let Some(si) = slot.and_then(|s| ctx.slots.get(&s)) {
                         if a == first {
                             sc.thunk_of = Some(si.name.clone());
                         }
                         sc.calls.push(CallSite { site: a, target: None, import: Some(si.name.clone()), indirect: true });
                     } else if let Some(mut jt) = jump_table(img, &recent, &ins) {
-                        // A switch stays inside its own function: entries outside the known
-                        // function starts around the jump were read past the table's end.
-                        let lo = known.range(..=a).next_back().copied().unwrap_or(entry).min(entry);
-                        let hi = known.range(a.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
                         jt.targets.retain(|&t| t >= lo && t < hi);
                         for &t in &jt.targets {
                             sc.xrefs.push(Xref { from: a, to: t, kind: XrefKind::Jump });
@@ -996,6 +1032,13 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                         }
                     } else {
                         sc.unresolved += 1;
+                        // The block the distances count from is one of the cases.
+                        for (base, read) in bases {
+                            if !read && base >= lo && base < hi && !sc.insns.contains_key(&base) {
+                                sc.leaders.insert(base);
+                                work.push(base);
+                            }
+                        }
                     }
                     break;
                 }
@@ -1024,6 +1067,64 @@ fn first_real(img: &Image, entry: u64) -> u64 {
         Some(i) if i.kind == Kind::Nop => i.end(),
         _ => entry,
     }
+}
+
+/// What a register holds that a computed jump's target comes from.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Base,
+    /// Which entry or case: a number, never an address.
+    Index,
+    /// An address the code reads from.
+    Table,
+}
+
+/// The addresses a computed jump's target is counted from, each with whether the code reads from it:
+/// a switch's table, or a block of the function. An address jumped to as it stands isn't one.
+fn jump_bases(ctx: &Ctx<'_>, recent: &VecDeque<Insn>, jmp: &Insn) -> Vec<(u64, bool)> {
+    let mut out = Vec::new();
+    let mut computed = false;
+    let mut from: BTreeMap<String, Part> = BTreeMap::new();
+    for i in std::iter::once(jmp).chain(recent.iter().rev()) {
+        let mut part = Part::Base;
+        if i.addr != jmp.addr {
+            let Some(written) = i.writes.iter().filter_map(|w| from.remove(w)).last() else { continue };
+            part = written;
+            let refs: Vec<u64> = i.refs.iter().copied().filter(|&r| !is_plain_number(ctx, i, r)).collect();
+            if !refs.is_empty() {
+                if computed && part != Part::Index && matches!(i.kind, Kind::Lea | Kind::Mov | Kind::Adr | Kind::Add) {
+                    out.extend(refs.into_iter().map(|r| (r, part == Part::Table)));
+                }
+                continue;
+            }
+        }
+        for r in &i.reads {
+            from.entry(r.clone()).and_modify(|p| *p = if *p == Part::Table { *p } else { part }).or_insert(part);
+        }
+        for (k, o) in i.ops.iter().enumerate() {
+            match o {
+                Op::Mem(m) => {
+                    // Unscaled, either of the two registers can hold the address.
+                    if let Some(index) = &m.index {
+                        computed = true;
+                        let scaled = m.scale > 1 || m.index_shift.is_some();
+                        let unscaled = if i.kind == Kind::Lea { part } else { Part::Table };
+                        from.insert(canonical_reg(index), if scaled { Part::Index } else { unscaled });
+                    }
+                    if let Some(base) = m.base.as_ref().filter(|_| i.kind != Kind::Lea) {
+                        from.insert(canonical_reg(base), Part::Table);
+                    }
+                }
+                Op::Shifted { reg, .. } if i.kind == Kind::Add => {
+                    computed = true;
+                    from.insert(canonical_reg(reg), Part::Index);
+                }
+                Op::Reg(_) if i.kind == Kind::Add && k + 1 == i.ops.len() => computed = true,
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// Recover a jump table for an indirect jump, from the instructions just before it.
@@ -1769,6 +1870,7 @@ mod tests {
             unresolved: 0,
             thunk_of: None,
             returns: true,
+            jump_bases: BTreeSet::new(),
         };
         let (_, empty, clipped0) = build_function(0x1000, "test", make_scan(4096), 0);
         assert!(clipped0);

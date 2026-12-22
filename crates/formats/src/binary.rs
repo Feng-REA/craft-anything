@@ -255,6 +255,9 @@ pub struct Binary {
     pub relocations: Vec<Relocation>,
     pub relocation_count: usize,
     pub import_slots: Vec<ImportSlot>,
+    /// `function_starts` is a list of every function in the code it covers, and was read to its end.
+    #[serde(skip)]
+    pub function_starts_complete: bool,
     /// Function entry points the container lists (Mach-O function starts, PE unwind table).
     #[serde(with = "hex_addr::vec")]
     pub function_starts: Vec<u64>,
@@ -308,6 +311,7 @@ impl Binary {
             relocations: Vec::new(),
             relocation_count: 0,
             import_slots: Vec::new(),
+            function_starts_complete: false,
             function_starts: Vec::new(),
             mitigations: Mitigations::default(),
             info: BTreeMap::new(),
