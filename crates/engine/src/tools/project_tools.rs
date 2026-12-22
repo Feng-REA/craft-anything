@@ -1056,6 +1056,21 @@ mod tests {
         assert!(err.message.contains("isn't a project folder"), "{err:?}");
     }
 
+    /// Reference docs are the person's own notes, not the original: they can be set and read in
+    /// Clean room, the mode most projects are built in.
+    #[test]
+    fn reference_docs_can_be_set_in_clean_room() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Flint", "A game", TargetRef::None).unwrap();
+        let mut s = crate::testing::session();
+        s.settings.deep_mode = false;
+        assert!(s.clean_room());
+        let e = Engine::new(s);
+        let params = json!({"project": ws.root, "docs": [{"path": "../CODE_MAP.md"}]});
+        e.call("project_reference_docs_set", params, CallOptions::new(Caller::Cli)).unwrap();
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.reference_docs.len(), 1);
+    }
+
     /// #2185: the person sets a project's reference docs; an agent can read them but not change
     /// them, and a list too long for every run's prompt is refused with nothing changed.
     #[test]
