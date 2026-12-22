@@ -2454,6 +2454,84 @@ fn hermes_acp_switch_saves_reloads_and_keeps_the_default() {
     assert_eq!(h.options()["Copilot"].acp, Some(false));
 }
 
+fn hermes_with(options: BackendOptions) -> BackendEntry {
+    let config = BackendConfig { name: "Hermes".into(), kind: BackendKind::AgentCli, model: "hermes".into(), base_url: None, ssh_host: None, enabled: true };
+    BackendEntry { config, options }
+}
+
+/// The ACP switch changes only `acp`: a program and the other options chosen for the agent stay,
+/// on and off.
+#[test]
+fn set_acp_keeps_a_custom_command() {
+    let (h, dir) = hub();
+    let chosen =
+        BackendOptions { command: Some("/opt/hermes/bin/hermes".into()), cli_model: Some("nous/picked".into()), timeout_secs: Some(123), ..Default::default() };
+    h.add_backend_with(hermes_with(chosen.clone()), None).unwrap();
+    for (on, acp) in [(true, Some(true)), (false, None)] {
+        assert!(h.set_acp("Hermes", on).unwrap());
+        let expected = BackendOptions { acp, ..chosen.clone() };
+        assert_eq!(h.options()["Hermes"], expected);
+        let saved = AiConfig::from_settings(&Settings::load_from(&dir.path().join("config.toml")));
+        assert_eq!(saved.get("Hermes").unwrap().options, expected, "and in config.toml");
+    }
+}
+
+/// Settings another program saved meanwhile (another AI, this one's program, the language) stay
+/// when the ACP switch is saved, and a config.toml that can't be read is refused, not replaced.
+#[test]
+fn set_acp_keeps_settings_saved_meanwhile() {
+    let (h, dir) = hub();
+    let path = dir.path().join("config.toml");
+    h.add_backend_with(hermes_with(BackendOptions::default()), None).unwrap();
+    let mut disk = Settings::load_from(&path);
+    disk.language = "zh-hans".into();
+    let mut cfg = AiConfig::from_settings(&disk);
+    cfg.upsert(hermes_with(BackendOptions { command: Some("/opt/new/hermes".into()), ..Default::default() }));
+    let mut other = hermes_with(BackendOptions::default());
+    other.config.name = "Other".into();
+    cfg.upsert(other.clone());
+    disk.ai = cfg.to_table().unwrap();
+    disk.save_to(&path).unwrap();
+
+    assert!(h.set_acp("Hermes", true).unwrap());
+    let saved = Settings::load_from(&path);
+    let cfg = AiConfig::from_settings(&saved);
+    assert_eq!(saved.language, "zh-hans");
+    assert_eq!(cfg.get("Other"), Some(&other));
+    let hermes = &cfg.get("Hermes").unwrap().options;
+    assert_eq!((hermes.command.as_deref(), hermes.acp), (Some("/opt/new/hermes"), Some(true)));
+    assert_eq!(h.engine.session().settings, saved, "the app shows what is saved");
+
+    std::fs::write(&path, "not valid = [").unwrap();
+    assert_eq!(h.set_acp("Hermes", false).unwrap_err().code, ErrorCode::BadSettings);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "not valid = [");
+}
+
+/// A change saved while the ACP save waits for the session isn't undone by it: it reads the
+/// settings once it has the session, not before.
+#[test]
+fn set_acp_reads_the_settings_after_waiting_for_the_session() {
+    let (h, dir) = hub();
+    let path = dir.path().join("config.toml");
+    h.add_backend_with(hermes_with(BackendOptions::default()), None).unwrap();
+    let h = Arc::new(h);
+    let mut session = h.engine.session();
+    let waiter = {
+        let h = h.clone();
+        std::thread::spawn(move || h.set_acp("Hermes", true))
+    };
+    // Long enough for the save to have begun and be waiting for the session.
+    std::thread::sleep(Duration::from_millis(200));
+    let mut cfg = AiConfig::from_settings(&session.settings);
+    cfg.upsert(hermes_with(BackendOptions { command: Some("/opt/new/hermes".into()), ..Default::default() }));
+    session.settings.ai = cfg.to_table().unwrap();
+    session.settings.save_to(&path).unwrap();
+    drop(session);
+    assert!(waiter.join().unwrap().unwrap());
+    let options = h.options()["Hermes"].clone();
+    assert_eq!((options.command.as_deref(), options.acp), (Some("/opt/new/hermes"), Some(true)));
+}
+
 /// ACP needs a process on this computer, so an agent over SSH is offered no switch, can't be
 /// turned on, and a saved `acp = true` (set by hand) reads as off, as its runs ignore it.
 #[test]

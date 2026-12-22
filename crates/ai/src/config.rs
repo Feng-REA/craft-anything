@@ -33,13 +33,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Read settings strictly before a model-selection save; only a missing file uses the current session.
+/// Read settings strictly before a save made under the session guard; only a missing file uses the current session.
 /// Malformed files and I/O errors are returned rather than replaced by default settings.
-fn settings_for_selection(path: &Path, current: &Settings) -> Result<Settings, ToolError> {
+fn settings_on_disk(path: &Path, current: &Settings) -> Result<Settings, ToolError> {
     match std::fs::read_to_string(path) {
         Ok(text) => craft_anything_engine::settings::read_settings(&text).map_err(|e| {
             ToolError::new(ErrorCode::BadSettings, format!("The settings couldn't be read: {e}"))
-                .with_remediation("Fix config.toml before changing the AI's model.")
+                .with_remediation("Fix config.toml before changing an AI's settings.")
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(current.clone()),
         Err(e) => Err(ToolError::io(path.display(), e)),
@@ -56,13 +56,32 @@ pub(crate) fn save_agent_selection(
 ) -> Result<bool, ToolError> {
     let current = AiConfig::from_table(&session.settings.ai)?;
     let name = &context.backend.config.name;
-    let mut next = settings_for_selection(path, &session.settings)?;
+    let mut next = settings_on_disk(path, &session.settings)?;
     let mut config = AiConfig::from_table(&next.ai)?;
     let Some(entry) = config.backends.iter_mut().find(|e| &e.config.name == name) else { return Ok(false) };
     if current.get(name) != Some(&context.backend) || *entry != context.backend || session.project.as_ref().map(|p| p.root.clone()) != context.directory {
         return Err(ToolError::invalid("The AI settings changed while its models were loading. Reload the models and try again."));
     }
     entry.options = options;
+    next.ai = config.to_table()?;
+    next.save_to(path)?;
+    session.settings = next;
+    Ok(true)
+}
+
+/// Change one backend and save it, all under the session guard the caller holds: the change is made
+/// to the settings as they are on disk now, so nothing saved meanwhile (here or by another program)
+/// is lost. Memory changes only after the save worked. Returns false when there is no such backend.
+pub(crate) fn change_backend(
+    session: &mut craft_anything_engine::Session,
+    path: &Path,
+    name: &str,
+    change: impl FnOnce(&mut BackendEntry) -> Result<(), ToolError>,
+) -> Result<bool, ToolError> {
+    let mut next = settings_on_disk(path, &session.settings)?;
+    let mut config = AiConfig::from_table(&next.ai)?;
+    let Some(entry) = config.backends.iter_mut().find(|e| e.config.name == name) else { return Ok(false) };
+    change(entry)?;
     next.ai = config.to_table()?;
     next.save_to(path)?;
     session.settings = next;

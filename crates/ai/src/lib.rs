@@ -1007,23 +1007,23 @@ impl AiHub {
     /// it. Turning it on where a run couldn't use it is refused. Returns false when there was no
     /// such backend.
     pub fn set_acp(&self, name: &str, on: bool) -> Result<bool, ToolError> {
-        let mut cfg = self.config_to_change()?;
-        let Some(b) = cfg.backends.iter_mut().find(|b| b.config.name == name) else { return Ok(false) };
-        if b.config.kind != BackendKind::AgentCli || cli_agents::acp::acp_args(&b.config.model).is_none() {
-            return Err(ToolError::invalid(format!("{name} has no ACP mode.")).with_remediation("ACP is for agent apps that speak it, such as Hermes."));
-        }
-        let usual = cli_agents::adapter_for(&b.config.model).requires_acp();
-        b.options.acp = (on != usual).then_some(on);
-        if on && !cli_agents::runs_on_this_computer(&b.config) {
-            return Err(ToolError::invalid(format!("{name} runs on another computer, where its ACP mode can't be used."))
-                .with_remediation("ACP works only with an agent on this computer: add one without an SSH host."));
-        }
-        if on && !acp_on(&b.config, Some(&b.options)) {
-            return Err(ToolError::invalid(format!("{name} can't use its ACP mode while a model or thinking depth is chosen for it."))
-                .with_remediation("Set its model and thinking back to the default in Settings → AI, then turn ACP on."));
-        }
-        self.save_config(&cfg)?;
-        Ok(true)
+        let mut session = self.engine.session();
+        config::change_backend(&mut session, &self.settings_path(), name, |b| {
+            if b.config.kind != BackendKind::AgentCli || cli_agents::acp::acp_args(&b.config.model).is_none() {
+                return Err(ToolError::invalid(format!("{name} has no ACP mode.")).with_remediation("ACP is for agent apps that speak it, such as Hermes."));
+            }
+            let usual = cli_agents::adapter_for(&b.config.model).requires_acp();
+            b.options.acp = (on != usual).then_some(on);
+            if on && !cli_agents::runs_on_this_computer(&b.config) {
+                return Err(ToolError::invalid(format!("{name} runs on another computer, where its ACP mode can't be used."))
+                    .with_remediation("ACP works only with an agent on this computer: add one without an SSH host."));
+            }
+            if on && !acp_on(&b.config, Some(&b.options)) {
+                return Err(ToolError::invalid(format!("{name} can't use its ACP mode while a model or thinking depth is chosen for it."))
+                    .with_remediation("Set its model and thinking back to the default in Settings → AI, then turn ACP on."));
+            }
+            Ok(())
+        })
     }
 
     /// Each backend's options (an agent app's program and model…), by name.
