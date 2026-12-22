@@ -137,6 +137,25 @@ pub(crate) fn host_of(url: &str) -> String {
 /// `status`, which is not an HTTP status.
 pub(crate) const HTTP_STATUS_KEY: &str = "http_status";
 
+/// `text` as a log line may hold it: every address in it is shown without its `user:password@`,
+/// query and fragment, and what looks like a credential is hidden. An error often repeats the
+/// address that was asked.
+pub(crate) fn loggable(text: &str) -> String {
+    let shown: Vec<String> = text
+        .split_inclusive(char::is_whitespace)
+        .map(|word| match word.find("://") {
+            Some(at) => {
+                let start = word[..at].rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))).map_or(0, |i| i + 1);
+                let body = &word[start..];
+                let end = body.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`')).unwrap_or(body.len());
+                format!("{}{}{}", &word[..start], crate::detect::shown_address(&body[..end]), &body[end..])
+            }
+            None => word.to_string(),
+        })
+        .collect();
+    crate::raw::scrub(&shown.concat())
+}
+
 /// Turn a non-2xx response into a plain error. Keys are never echoed.
 pub fn status_error(what: &str, status: u16, body: &str) -> ToolError {
     // Gemini's OpenAI-compatible endpoint wraps its error in a one-item array.
@@ -149,10 +168,11 @@ pub fn status_error(what: &str, status: u16, body: &str) -> ToolError {
     let lower = full.as_deref().unwrap_or(body).to_ascii_lowercase();
     let dropped_request = overflow.is_none() && lower.contains("no user query found in messages");
     let too_large = status == 413 || request_too_large(&lower);
+    let key_rejected = matches!(status, 401 | 403) || (status == 400 && invalid_key(parsed.as_ref(), &lower));
     let detail: String = full.unwrap_or_else(|| body.chars().take(300).collect()).chars().take(1000).collect();
     let (code, remediation) = match status {
         _ if dropped_request => (ErrorCode::BadSettings, ""),
-        401 | 403 => (ErrorCode::NoPermission, "The API key was rejected. Check it in Settings → AI."),
+        _ if key_rejected => (ErrorCode::NoPermission, "The API key was rejected. Check it in Settings → AI."),
         404 => (ErrorCode::BadSettings, "The model or address wasn't found. Check the model name and base URL."),
         408 | 504 => (ErrorCode::TimedOut, "The service took too long. Try again."),
         413 | 429 if too_large => (
@@ -186,6 +206,16 @@ pub fn status_error(what: &str, status: u16, body: &str) -> ToolError {
         "request_too_large": too_large,
         "affordable_tokens": if status == 402 { affordable_tokens(&lower) } else { None },
     }))
+}
+
+/// Whether a 400's body says the API key itself is invalid. Google's Gemini API answers a bad key
+/// with 400, `"reason": "API_KEY_INVALID"` in `error.details` and the message "API key not valid.
+/// Please pass a valid API key.", where other services answer 401 (#872). That shape is taken from
+/// Google's documented error format; it has not been checked live here.
+fn invalid_key(parsed: Option<&Value>, lower_message: &str) -> bool {
+    let details = parsed.and_then(|v| v.pointer("/error/details")).and_then(Value::as_array);
+    let reason = details.is_some_and(|d| d.iter().any(|item| item.get("reason").and_then(Value::as_str) == Some("API_KEY_INVALID")));
+    reason || lower_message.contains("api key not valid")
 }
 
 /// Whether a service says one request is larger than its per-minute token limit. OpenAI answers that
@@ -891,6 +921,27 @@ mod tests {
         assert_eq!(status_error("x", 429, "slow down").code, ErrorCode::OverLimit);
     }
 
+    /// #872: Gemini answers a bad key with 400, not 401. Its body (from Google's documented error
+    /// format, not seen live here) says so, and the person is told to check the key, as for a 401.
+    /// Another 400 still says the request was rejected.
+    #[test]
+    fn a_400_that_says_the_key_is_invalid_is_a_rejected_key() {
+        let gemini = r#"[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com","metadata":{"service":"generativelanguage.googleapis.com"}}]}}]"#;
+        let by_reason = r#"{"error":{"code":400,"message":"Bad key","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#;
+        let key_rejected = status_error("Anthropic", 401, "{}");
+        for body in [gemini, by_reason] {
+            let e = status_error("Gemini", 400, body);
+            assert_eq!(e.code, ErrorCode::NoPermission, "{body}");
+            assert_eq!(e.remediation, key_rejected.remediation);
+            assert_eq!(crate::failure::TurnFailure::from_api(&e).kind, crate::failure::FailureKind::Authentication);
+        }
+        let other =
+            status_error("Gemini", 400, r#"[{"error":{"code":400,"message":"Function call is missing a thought_signature","status":"INVALID_ARGUMENT"}}]"#);
+        assert_eq!(other.code, ErrorCode::BadInput);
+        assert_ne!(other.remediation, key_rejected.remediation);
+        assert_eq!(crate::failure::TurnFailure::from_api(&other).kind, crate::failure::FailureKind::Configuration);
+    }
+
     #[test]
     fn each_try_of_an_interrupted_read_is_counted_as_its_own_request() {
         let _alone = crate::tests::requests::one_at_a_time();
@@ -1001,7 +1052,7 @@ mod tests {
 
         // Production agent must still strictly reject an untrusted self-signed certificate.
         let untrusted = quick_agent(Duration::from_secs(5));
-        let err = get_json(&untrusted, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5)).unwrap_err();
+        let err = get_json(&untrusted, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5), None).unwrap_err();
         assert_eq!(err.code, ErrorCode::EngineMissing, "{err:?}");
 
         // A client configured with the self-signed root CA succeeds against the same server.
@@ -1010,7 +1061,7 @@ mod tests {
             .build();
         let trusted =
             ureq::Agent::config_builder().http_status_as_error(false).tls_config(trusted_tls).timeout_connect(Some(Duration::from_secs(5))).build().new_agent();
-        let ok = get_json(&trusted, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5)).unwrap();
+        let ok = get_json(&trusted, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5), None).unwrap();
         assert_eq!(ok["data"][0]["id"], "local-model");
         server.join().unwrap();
     }
@@ -1023,7 +1074,7 @@ mod tests {
 
         if let Ok(url) = std::env::var("CRAFT_ANYTHING_TEST_TLS_URL") {
             let agent = quick_agent(Duration::from_secs(5));
-            let ok = get_json(&agent, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5)).unwrap();
+            let ok = get_json(&agent, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5), None).unwrap();
             assert_eq!(ok["data"][0]["id"], "local-model");
             return;
         }

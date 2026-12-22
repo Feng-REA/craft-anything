@@ -563,9 +563,17 @@ Every round spends the person's money or quota. One that can't do anything shoul
       `--max-budget-usd` and a turn it ends there asks on the same card, and an agent with no cap
       of its own is said in the feed, the limits card, the project page and Settings to be checked
       between turns, one of which may go over
-- [ ] Hold a coding agent run over SSH to the limit: ask the agent on the other computer what it
-      is billed to (its sign-in check, run over ssh) and hold it as a local one. Until then the
-      project page, Settings and the feed say the limit doesn't hold it
+- [x] Hold a coding agent run over SSH to the limit: ask the agent on the other computer what it
+      is billed to (its sign-in check, run over ssh) and hold it as a local one. Claude Code and
+      Codex answer with the same status check as a local one: an API-key answer counts its reported
+      spending against the project's limit (Claude Code also gets what is left as
+      `--max-budget-usd`), a plan answer doesn't, and an unreadable answer leaves the build unheld
+      and says so in the feed; Codex's host config is read first, so another provider's build is
+      unknown rather than counted as a plan; a signed-out Claude Code stops before it starts, as
+      locally, while a signed-out Codex leaves its own error because it may use another provider's
+      key. The project page and Settings say which remote builders are checked, and the feed
+      distinguishes an agent that can't be asked from an answer it couldn't read — branch
+      bugfix/r5.3-ssh-spending-limit
 - [x] Send an output bound on OpenAI-compatible services, so an answer can't run past the size
       its spending hold priced: every request to a remote one (OpenAI, Gemini, OpenRouter and any
       other service) carries the request's bound as `max_tokens` (`max_completion_tokens` at
@@ -578,6 +586,21 @@ Every round spends the person's money or quota. One that can't do anything shoul
       as the room left is under the bound. Each change is learned once per run. Still not held:
       a service that refuses both fields runs unbounded (a warning is logged), and one that
       silently ignores `max_tokens` can't be told apart from one that honours it
+- [x] Show the plan's usage limits beside a project's time, tokens and cost (#941, first half).
+      Claude Code's `rate_limit_event` (shape read from Claude Code 2.1.332's own message schema:
+      `status`, `rateLimitType`, `utilization`, `resetsAt`, `unifiedWindows`) is read into typed
+      `LimitWindow`s and saved with the builder's turn in `usage.json` as `plan`, so `project_show`
+      gives it to the CLI and MCP; no extra network calls. Agents that report none are said to.
+      Unit tests of the parser, the record and the screen's words, a stand-in Claude Code turn
+      through the worker, a UI smoke test. Not seen live: the stand-in prints the event's shape
+      - claimed: ilijachrchev, branch feature/941-agent-usage
+- [ ] #941, second half: an optional limit the person sets (pause when a window passes N%, at the
+      next turn boundary, with the existing Pause), read from the `plan` the builder last
+      reported. The issue's comments ask a maintainer whether it should wait for a decision
+- [ ] Plan limits from other agents and from questions: only Claude Code's stream is read, and
+      only the builder's turns are saved (a question's turn reports limits too but isn't)
+- [ ] Check live that a real Claude Code subscription build shows its 5-hour and weekly rows
+      left
 - [ ] Check live that the stop fires on a real API-backend build and the message reads well. It
       fired on a local Ollama build (the same built-in loop) after two turns that changed nothing
       in `app/` ("The build stopped after two builder turns changed no files in app/…"); an
@@ -705,6 +728,19 @@ Every round spends the person's money or quota. One that can't do anything shoul
       reaches the commands it runs through Craft Anything, as Codex builds do since #2864, and not
       its own shell commands; it said the limit reached none of them (#2973) — claimed:
       justinjohn0306, branch bugfix/r5.3-codex-limit-note
+
+- [x] #2186: a later build run with no saved session to carry on gets only the stage of the
+      method the project records (`build_stage` in craft.json, version 8: investigate, map, code,
+      compile, test), with the rules; the first build, resumed sessions and a project with no stage
+      get the whole method - claimed: ilijachrchev, branch feature/2186-loop-stages
+- [ ] **decision** (#2186): how the stage moves on. The app's own signals (files changed, build
+      passed, check passed), a typed field in the builder's handoff (#2185's next step), or only the
+      person; and whether a run that ends in the same stage with nothing changed counts as stalled
+- [ ] #2186: let the person see and set a project's stage (a tool, the project screen and the
+      activity log), and give each plan step its own stage once plan steps are typed
+- [ ] #2186: offer each stage its own tools (no study tools in a Code or Compile run), measured
+      with the real registry
+- [ ] #2186: run a live build in a single stage and compare its context use with a whole-method run
 
 ### R5.4 Local models can build
 Owner: open · Status: todo
@@ -862,6 +898,9 @@ been run live.
 - [x] A per-backend request rate in `[[ai.backends]]`, for services that limit requests per
       second or minute (#668): `requests_per_minute`, shared by every conversation on the backend.
       Not run against a live provider — claimed: justinjohn0306, branch `feature/r5.4-requests-per-minute`
+- [x] Respect Stop before a provider turn or an OpenAI-compatible retry sends a request,
+      including turns leaving a request-rate wait; release known-unsent spending holds while
+      retaining reservations for earlier attempts whose cost is unknown
 - [x] Offer `requests_per_minute` in Settings → AI and `ai request-rate` (#668)
       — PR #1841; claimed: rudycelekli, branch feature/r5.4-request-rate-setting
 - [x] Say in the feed when a build is waiting for its turn (#668)
@@ -885,7 +924,9 @@ been run live.
       load or download one the person isn't using (#1434). Prefer the loaded model: `/api/ps`
       (Ollama, FastFlowLM) or LM Studio's `/api/v0/models` (`state: "loaded"`)
       — claimed: jgt87, branch bugfix/r5.4-detect-loaded-model — PR #1437
-- [ ] See why Bionic or LM Studio can't be picked (#140)
+- [x] See why Bionic or LM Studio can't be picked (#140): with LM Studio installed and its server off,
+      Detect says so and what to do (Settings → AI and `ai detect`), and the providers' tab says a
+      model server is found only while it runs — claimed: tanish2k09, branch bugfix/r5.4-lm-studio-server-off
 - [x] Do not select an embedding, ranking or transcription model as a chat backend when a local server has no chat models — claimed: Afloat16, branch bugfix/r5.4-nonchat-model-detection-20261103
 - [x] Recognize specialised model file paths and numeric task-name versions during local chat setup
       — claimed: Afloat16, branch bugfix/r5.4-model-task-identifiers-20261103
@@ -1055,6 +1096,10 @@ Owner: open · Status: todo
 - [ ] A live API-key build (needs a key on the test machine)
 - [x] A Google AI Studio (Gemini API) key is its own choice in Settings → AI and first run (#646):
       the `gemini` backend kind uses Gemini's OpenAI-compatible endpoint and `GEMINI_API_KEY`
+- [x] A key Google rejects says to check the key (#872): Gemini answers a bad key with 400
+      (`API_KEY_INVALID`, "API key not valid"), which `http::status_error` now treats like a 401,
+      and the failure counts as authentication. Body shape from Google's documentation, not checked
+      live — claimed: tanish2k09, branch bugfix/r5.5-gemini-rejected-key
 - [ ] Check a Gemini build live with a real Google AI Studio key (tool calls through the
       OpenAI-compatible endpoint)
 - [x] Failure logs for API-backend stops, like the ones agent CLIs write to `logs/` in the config
@@ -1429,6 +1474,9 @@ Owner: maintainers · Status: in progress
       Files (through the Visual Studio Installer's `ProgramData` instance state or developer
       environment variables, #669, [PR #726](https://github.com/storytold/craft-anything/pull/726))
       — claimed: riyaz, branch `bugfix/r1.6-windows-vs-cpp-tools`
+- [x] Find Unreal Engine and the Epic Games Launcher when a newer launcher installed them (#2980):
+      read its per-install records and the rebuilt launcher's list, not only `LauncherInstalled.dat`
+      — claimed: justinjohn0306, branch `bugfix/2980-new-epic-launcher`
 - [x] Turn off web and capture tools by default in restricted MCP mode (#856, #855).
 - [x] Find a Unity Editor that was added to Unity Hub with "Locate" (#1077): read the Hub's own
       list of editors (`editors-v2.json`, `editors.json`), on macOS and Linux too. Unit-tested with
@@ -2497,8 +2545,13 @@ Gaps found while using the app for real projects.
       run against real process groups, but not on a Mac with Brave
       — claimed: justinjohn0306, branch bugfix/r2.9-browser-ends-with-app (stopping private browsers)
 - [ ] Investigate the Brave Helper crash on launch (#810); needs macOS reproduction
-- [ ] Check whether a private browser outlives an abrupt exit on Windows (its Job Object may not
-      be killed when closed); add a watcher there if it does
+- [x] Check whether a private browser outlives an abrupt exit on Windows (its Job Object may not
+      be killed when closed); add a watcher there if it does. It did: a killed `web-site-open` run
+      left all 12 of Chromium's processes and the profile. The watcher now runs on Windows too: it
+      stops the child's process tree and every process running on the profile (which also finds a
+      browser the first process handed off to), then deletes the profile. Windows unit tests and
+      the same killed run, live
+      — claimed: DanielDiazTortolero, branch bugfix/r2.9-windows-browser-ends-with-app
 - [ ] Claude Code's Ultracode switch (a setting, not an effort level; the effort environment
       variable we use can't turn it on)
 - [x] A model the list doesn't offer (`opusplan`, `[1m]` variants, one another harness serves) can
@@ -3056,8 +3109,19 @@ per PR.
 An open lane: anyone may take these at any time.
 
 ### R3.3 Frida sessions for real
-Owner: open · Status: todo
-- [ ] Replace the in-memory session bookkeeping with real attach, resume and detach
+Owner: open · Status: in progress
+- [x] Replace the in-memory session bookkeeping with real attach, resume and detach: a session is
+      one live `frida` console (stdin a pipe we own; its last 20 000 lines, at most 16 MiB, kept) that attaches or spawns paused
+      (`--pause --kill-on-exit`); scripts load from one file it reloads (auto-reload off), each step
+      ends at a marker the console echoes, `frida_session_continue` sends `%resume`,
+      `frida_session_show` returns what hooks printed since the last look, and ending it exits the
+      console (a spawned program ends, an attached one is detached). Verified live with Frida 17.30.1
+      on Linux x64 (spawn of /bin/sleep; attach refused with Frida's reason) — branch
+      feature/r3.3-frida-sessions
+- [ ] Try a live session on a phone over USB and on a remote frida-server, and attach to a running
+      process where ptrace is allowed (the Linux container used had no ptrace permission)
+- [ ] Unload one script without running the session's other scripts again (Frida's console loads
+      them as one; a runner of our own on Frida's API would keep them apart)
 - [x] The Frida and adb output parsers cut a 64 KiB line at a byte index, so a multibyte character
       at the boundary keeps the whole line; cut at a character boundary and test both (#1095
       follow-up) — a shared `capped_line` helper walks back to a character boundary; regression
@@ -3389,10 +3453,13 @@ Owner: open · Status: in progress
       bounded and never panicking on hostile input (#175, first of three PRs)
       - claimed: ilijachrchev, branch feature/175-wasm-decode
       `disasm::wasm::decode_module`; not reachable from a tool yet (the third PR below).
-- [ ] Build WebAssembly basic blocks and a control-flow graph from the decoded bodies (block,
+- [x] Build WebAssembly basic blocks and a control-flow graph from the decoded bodies (block,
       loop, if/else, br, br_if, br_table, the br_on family, try_table and legacy try/catch), and
       a call graph from direct calls, with calls to imports kept as edges to the import (#175,
       second PR). Exception edges from `try_table` catches are not decoded as branches yet.
+      - claimed: AlexJoaquimPereira, branch feature/r3.11-wasm-cfg
+      `disasm::wasm::analyze_module`; handler targets are recorded on constructs, not CFG edges
+      yet. Not reachable from a tool yet (the third PR below).
 - [ ] List and show WebAssembly functions through the existing native function tools in Clean
       room, with honest coverage and no pseudo-C at first (#175, third PR); until then
       `image::mode_for` still maps WebAssembly to no mode.
@@ -3405,6 +3472,9 @@ Owner: open · Status: in progress
 - [x] Keep quoted Flutter marker strings as weak hints without identifying an unrelated native
       program as Flutter or directing the reader to its supposed Dart code (#2738).
       — claimed: Afloat16, branch bugfix/r3.12-flutter-marker-triage
+- [x] Look up demangled names once per native function search instead of rescanning the symbol
+      inventory for every function, preserving the first alias, user names and returned evidence (#2743).
+      — claimed: Afloat16, branch bugfix/r3.12-native-search-symbol-lookup
 - [x] Read Python 3.14 marshal TYPE_SLICE (`:`) as a non-sequence value (`Value::Other`) instead of a 3-element sequence, so slice constants are no longer mistaken for tuples.
       — claimed: Chr0mium24, branch bugfix/r3.12-python-3-14-slices-type-slice-are-exposed-as
 - [ ] Read released Python 3.15 bytecode and its marshal frozen-dictionary constants,
@@ -4705,6 +4775,10 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-directory-nodes-marked-unpacked-true-every-as
 - [x] A SquashFS image with extended attributes (mksquashfs keeps SELinux labels by default) lists its complete tree and file contents, with one note, taken from the superblock's xattr table, that the xattrs on any entry aren't read. It is no longer marked incomplete with a warning per extended file inode. It is not a restore that keeps the xattrs.
       — claimed: Agapenordev, branch bugfix/r3.12-squashfs-xattrs-complete
+- [x] XZ diagnostics name a SHA-256 check declared in the stream header or a recognized BCJ or delta filter declared in the first block header when the decoder rejects that feature.
+      — claimed: Agapenordev, branch bugfix/r3.12-xz-unsupported-features
+- [x] A `.bz2` written as concatenated streams (pbzip2, one per chunk) decompresses whole, as `bzip2 -d` does: the decoder stopped after the first stream, and firmware extraction unpacked each stream on its own, so a tar spanning them lost the files across stream boundaries without a word
+      — #2728
 ### R3.13 Web inspection correctness
 Owner: open · Status: in progress
 - [x] Decode character references in HTML page titles before returning their displayed text.

@@ -1213,6 +1213,22 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     if shown == 0 && !detected.is_empty() && !app.detecting {
         ui.label(RichText::new(tr("Nothing of this kind was found.")).color(t.text_faint));
     }
+    // Where a model server would be listed: why LM Studio is missing (#140), and, when no server is
+    // listed, that one is found only while it runs. With nothing found at all, the line above says so.
+    if tab == crate::detect_tabs::DetectTab::Providers && !app.detecting {
+        if app.detect_hints.contains(&craft_anything_ai::detect::DetectHint::LmStudioServerOff) {
+            // It appears when the scan ends, away from keyboard focus.
+            let hint = tr("LM Studio is installed, but its local server isn't running. Start the server in LM Studio, load a model, then press Detect.");
+            let shown = ui.add(egui::Label::new(RichText::new(hint).color(t.text_dim)).wrap());
+            shown.ctx.accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        }
+        if !detected.is_empty() && !detected.iter().any(|d| craft_anything_ai::detect::is_local_server(&d.suggestion)) {
+            let line = tr(
+                "Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are found only while they run. One on another port or computer can be added on the Custom endpoint tab.",
+            );
+            ui.add(egui::Label::new(RichText::new(line).color(t.text_faint)).wrap());
+        }
+    }
     for d in detected.into_iter().filter(|d| crate::detect_tabs::tab_of(d) == tab) {
         let configured = app.backends.iter().any(|b| b.name == d.suggestion.name);
         let ssh = d.suggestion.ssh_host.as_deref().map(str::trim).filter(|h| !h.is_empty());
@@ -1596,10 +1612,13 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
             changed |= number(ui, &mut b.command_limit_minutes, craft_anything_engine::settings::COMMAND_LIMIT_MINUTES, "", &minutes);
         },
     );
-    row(
+    row_with_subtitle(
         ui,
         "Spending limit for new projects",
-        "A build stops and asks once API keys were billed this much for it. Only builds billed to an API key count. A coding agent on an API key is checked between its turns, so one turn may go over; one run over SSH isn't checked. Each project keeps its own once created.",
+        // Looked up here so the translation coverage check sees this description.
+        &tr(
+            "A build stops and asks once API keys were billed this much for it. Only builds billed to an API key count. A coding agent on an API key is checked between its turns, so one turn may go over. When a build starts, Craft Anything asks an agent over SSH what it is billed to: if it uses an API key, its reported spending counts against this limit (an agent that takes a budget cap also stops itself at what is left); where Craft Anything can't ask whether it uses an API key or can't read the answer, this limit doesn't hold its builds. Each project keeps its own once created.",
+        ),
         |ui| {
             let mut on = b.spending_limit_usd.is_some();
             if widgets::toggle(ui, &mut on, "Stop at a limit").changed() {
@@ -2089,7 +2108,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::create_dir(&path).unwrap(); // Something in config.toml's place that can't be read.
-        let standing_in = craft_anything_engine::Settings::load_from(&path);
+        let mut standing_in = craft_anything_engine::Settings::load_from(&path);
         let e = standing_in.save_to(&path).unwrap_err();
         let fix = e.remediation.clone().unwrap();
         let said = settings_not_saved(&e);
@@ -2404,6 +2423,28 @@ mod tests {
         assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&true), "the newer state stays");
         app.handle_done(Finished { job: 2, result: Ok(Done::BackendKeys { request: 2, keys: BTreeMap::from([("OpenAI".to_string(), false)]) }) });
         assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&false), "the current check applies");
+    }
+
+    /// #3102: an AI whose key was just saved can be asked at once, so which keys are missing is read
+    /// again after a save.
+    #[test]
+    fn saving_a_key_reads_again_which_keys_are_missing() {
+        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
+        let config =
+            BackendConfig { name: "Chat test".into(), kind: BackendKind::Gemini, model: "test-model".into(), base_url: None, ssh_host: None, enabled: true };
+        app.hub.add_backend(config, None).unwrap();
+        app.missing_key.insert("Chat test".into());
+        app.save_backend_key("Chat test".into(), "test-key".into());
+        for _ in 0..1000 {
+            app.take_finished_jobs();
+            if app.missing_key.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.missing_key.is_empty(), "still {:?}", app.missing_key);
+        assert!(app.backends.iter().any(|b| b.name == "Chat test"), "it is still set up");
+        assert!(app.hub.has_key("Chat test"));
     }
 
     /// A failed key save keeps what was typed; a success clears it only when it is still the same
