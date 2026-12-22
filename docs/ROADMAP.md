@@ -4022,6 +4022,10 @@ Owner: open · Status: in progress
       (`WOh`, `WOc`, `WOi0_`) as "unsupported witness kind", so `_$s10ACPToolLib11ResetSchemaVWOh`
       should read "outlined destroy of ACPToolLib.ResetSchema", as `swift-demangle` prints it.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-outlined-ops
+- [x] The same operations decode in generic code, where the signature of the type's parameters comes
+      between the type and `WO` (`_$s5piles4PileVyxGlWOh` is `outlined destroy of piles.Pile<A>`),
+      and for the letters `H`, `C`, `B`, `D` and `F`.
+      — claimed: haranishi, branch bugfix/r3.12-swift-outlined-signatures
 - [x] Swift symbols name the right type after an optional, an associated type or an extension.
       The demangler's substitution list left out `Sg` optionals and `Qz`/`Qy` associated types
       and added extensions, so a later `A…` reference named the wrong node

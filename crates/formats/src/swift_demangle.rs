@@ -1424,16 +1424,19 @@ impl<'a> D<'a> {
 
     /// `WO` and a letter: an outlined value operation, a copy, move or destroy the compiler
     /// spelled out inline for one type, such as `outlined destroy of main.S`. The operand is the
-    /// whole type before it. `i` and `j` take an index after the letter, which is not printed.
+    /// whole type before it, which the generic signature its parameters belong to may follow. `i`
+    /// and `j` take an index after the letter, which is not printed. A capital letter is the same
+    /// operation done without the type's value witness table.
     fn outlined_op(&mut self) -> R<()> {
-        let (phrase, indexed) = match self.next()? {
-            b'h' => ("destroy", false),
-            b'c' => ("init with copy", false),
+        let kind = self.next()?;
+        let (phrase, indexed) = match kind {
+            b'h' | b'H' => ("destroy", false),
+            b'c' | b'C' => ("init with copy", false),
             b'e' => ("consume", false),
             b'y' => ("copy", false),
-            b'b' => ("init with take", false),
-            b'd' => ("assign with take", false),
-            b'f' => ("assign with copy", false),
+            b'b' | b'B' => ("init with take", false),
+            b'd' | b'D' => ("assign with take", false),
+            b'f' | b'F' => ("assign with copy", false),
             b'g' => ("enum get tag", false),
             b's' => ("release", false),
             b'r' => ("retain", false),
@@ -1444,8 +1447,11 @@ impl<'a> D<'a> {
         if indexed {
             self.index()?;
         }
+        let sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
         let ty = self.witness_type()?;
-        self.push(N::Global { prefix: format!("outlined {phrase} of"), inner: Box::new(ty), suffix: String::new() })
+        // `swift-demangle` prints the signature for a consume and a copy only.
+        let suffix = sig.filter(|_| matches!(kind, b'e' | b'y')).map_or_else(String::new, |sig| render(&sig, 0));
+        self.push(N::Global { prefix: format!("outlined {phrase} of"), inner: Box::new(ty), suffix })
     }
 
     fn note_param(&mut self, idx: u64) {

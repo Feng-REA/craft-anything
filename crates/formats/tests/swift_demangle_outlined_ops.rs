@@ -55,11 +55,34 @@ fn every_outlined_letter_has_its_phrase() {
         ("r", "retain"),
         ("i_", "enum tag store"),
         ("i0_", "enum tag store"),
+        ("H", "destroy"),
+        ("C", "init with copy"),
+        ("B", "init with take"),
+        ("D", "assign with take"),
+        ("F", "assign with copy"),
         ("j_", "enum project data for load"),
         ("j3_", "enum project data for load"),
     ];
     for (code, phrase) in codes {
         assert_eq!(dm(&format!("$s4main1SVWO{code}")), format!("outlined {phrase} of main.S"), "{code}");
+    }
+}
+
+/// In generic code the signature of the type's parameters stands between the type and `WO`. The
+/// symbols in `piles` are from a small library of our own built with Swift 6.4, the others were
+/// constructed.
+#[test]
+fn an_outlined_operation_in_generic_code_decodes() {
+    assert_eq!(dm("_$s5piles4PileVyxGlWOh"), "outlined destroy of piles.Pile<A>");
+    assert_eq!(dm("_$s5piles4WallVyxGAA5ShelfRzlWOc"), "outlined init with copy of piles.Wall<A>");
+    assert_eq!(dm("_$s4BookQzSg5piles5ShelfRzlWOf"), "outlined assign with copy of A.Book?");
+    assert_eq!(dm("_$sxSglWOb"), "outlined init with take of A?");
+    // Only a copy and a consume print the signature.
+    assert_eq!(dm("$s4main3FooVyxGAA1PRzlWOy"), "outlined copy of main.Foo<A><A where A: main.P>");
+    assert_eq!(dm("$s4main3FooVyxGAA1PRzrlWOe"), "outlined consume of main.Foo<A>< where A: main.P>");
+
+    for symbol in ["$slWOh", "$s4mainlWOh", "$s4main1SVMalWOh", "$s4main3FooVyxGAA1PRzWOh", "$s4main3FooVyxGllWOh"] {
+        assert_eq!(demangle(symbol).status, Status::Invalid, "{symbol}");
     }
 }
 
