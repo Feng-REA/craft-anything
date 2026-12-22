@@ -428,9 +428,10 @@ fn v0_crate(name: &str) -> Option<String> {
 /// library has another crate's trait from that crate only: `t` in `<alloc::string::String as t::Go>::go`.
 /// The crates the standard library is built with, such as hashbrown, can also be the program's own.
 fn readable_crate(name: &str) -> Option<&str> {
+    let of_std = |krate: &str| matches!(krate, "core" | "alloc" | "std");
     let krate = first_crate(name)?;
-    let other = matches!(krate, "core" | "alloc" | "std").then(|| impl_trait(name).and_then(first_crate)).flatten();
-    other.filter(|other| !STD_CRATES.contains(other)).or(Some(krate))
+    let other = of_std(krate).then(|| impl_trait(name).and_then(first_crate)).flatten();
+    other.filter(|other| !of_std(other)).or(Some(krate))
 }
 
 /// The first crate a demangled name mentions: `t` in `<u8 as t::Go>::go`.
@@ -593,18 +594,22 @@ mod tests {
             "_ZN42_$LT$$RF$T$u20$as$u20$core..fmt..Debug$GT$3fmt17h5d9f629dc854ebf9E",
         ];
         let alloc = "_ZN70_$LT$alloc..vec..Vec$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17hbfa4911e0b51991cE";
-        // A crate the standard library is built with too, but this one has `Go` on a type of its own.
-        let hashbrown = "_ZN40_$LT$hashbrown..Map$u20$as$u20$t..Go$GT$2go17h0fc9715f8978fa08E";
+        // A crate the standard library is built with too, but this one has `Go` on a type of its own,
+        // and a `Go` of its own.
+        let hashbrown = [
+            "_ZN40_$LT$hashbrown..Map$u20$as$u20$t..Go$GT$2go17h0fc9715f8978fa08E",
+            "_ZN55_$LT$alloc..string..String$u20$as$u20$hashbrown..Go$GT$2go17h3c1d5e7f9a0b2c4dE",
+        ];
         // Made up: `<u8>::pow`, which names no crate.
         let nowhere = "_ZN11_$LT$u8$GT$3pow17h0123456789abcdefE";
         // `<u8 as core::cmp::PartialEq<Foo>>::eq`, in a program compiled as `café`.
         let accented = "_RNvXCs2HKaIbAj49h_u7caf_dmahINtNtCsjIpoRzUjyHQ_4core3cmp9PartialEqNtB2_3FooE2eq";
         let mut bin = Binary::raw(crate::Arch::X86_64, 0, 0, 0);
-        bin.symbols = [&nowhere, &alloc].into_iter().chain(&cores).chain([&hashbrown]).chain(&own).chain([&accented]).map(|name| sym(name)).collect();
+        bin.symbols = [&nowhere, &alloc].into_iter().chain(&cores).chain(&hashbrown).chain(&own).chain([&accented]).map(|name| sym(name)).collect();
         let symbols = inspect(&[], Some(&bin)).symbols;
         let crates: Vec<_> = symbols.crates.iter().map(|c| (c.value.as_str(), c.count)).collect();
-        assert_eq!(crates, [("t", own.len()), ("core", cores.len()), ("alloc", 1), ("caf\u{e9}", 1), ("hashbrown", 1)]);
-        let samples = own.into_iter().chain([accented, nowhere, alloc]).chain(cores).chain([hashbrown]);
+        assert_eq!(crates, [("t", own.len()), ("core", cores.len()), ("hashbrown", 2), ("alloc", 1), ("caf\u{e9}", 1)]);
+        let samples = own.into_iter().chain([accented, nowhere, alloc]).chain(cores).chain(hashbrown);
         assert!(symbols.samples.iter().map(|s| s.mangled.as_str()).eq(samples), "the program's own come first");
     }
 
