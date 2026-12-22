@@ -949,8 +949,7 @@ impl<'s> FactVisitor<'s> {
 
         // ---- server-style routes ----
         if matches!(last, "get" | "post" | "put" | "delete" | "patch" | "all" | "use" | "route")
-            && let Some(recv) = r.segs.len().checked_sub(2).and_then(|i| r.segs.get(i))
-            && matches!(recv.as_str(), "app" | "router" | "server" | "fastify" | "api" | "routes")
+            && is_server(&r, call)
             && let Some(p) = self.arg_str(args, 0)
             && (p.starts_with('/') || p == "*")
         {
@@ -1419,6 +1418,20 @@ pub(crate) fn require_spec(call: &CallExpression<'_>) -> Option<String> {
         return None;
     }
     static_str(call.arguments.first()?.as_expression()?).map(str::to_string)
+}
+
+/// Whether a method is called on a web server or one of its routers. `r` is what the callee stands
+/// for: `express().get` for the `app.get` of `const app = express()`, so what is written counts too.
+fn is_server(r: &Ref, call: &CallExpression<'_>) -> bool {
+    let on = r.segs.iter().rev().nth(1).map_or("", String::as_str);
+    let object = call.callee.get_inner_expression().as_member_expression().map(|m| m.object());
+    let written = object.and_then(|o| o.get_identifier_reference()).map_or("", |id| id.name.as_str());
+    let made = on.ends_with(')') && matches!(r.module.as_deref(), Some("express" | "fastify" | "koa-router" | "@koa/router" | "polka" | "restify"));
+    // A path alone asks for something: a setting of Express, or a client that is called `server`.
+    let handled = call.arguments.len() > 1 || r.segs.last().is_some_and(|last| last == "route");
+    // What a call returned as `api` is as often a client, so that name counts only for the value itself.
+    matches!(on, "app" | "router" | "server" | "fastify" | "api" | "routes")
+        || handled && (made || matches!(written, "app" | "router" | "server" | "fastify" | "routes"))
 }
 
 fn is_effect(name: &str, module: Option<&str>) -> bool {
