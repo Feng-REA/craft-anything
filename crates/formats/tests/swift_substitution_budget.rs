@@ -17,6 +17,14 @@ fn optional_substitution_copies_use_the_budget() {
     rejects_expansion(&format!("$s1M1AV{}Ma", "Sg".repeat(300)));
 }
 
+/// A few bytes can declare 128 named parameters, so a copy of the type that has them costs as much.
+#[test]
+fn a_type_with_very_many_generic_parameters_uses_the_budget() {
+    rejects_expansion(&format!("$s4main3FooVyxxcr{}luGMa", "126_".repeat(900)));
+    // A depth without parameters names none, but each of the thousands of copies holds it.
+    rejects_expansion(&format!("$sxxcr{}luSg_{}tSg_A64Bt", "z".repeat(3_900), "A64A".repeat(4)));
+}
+
 #[test]
 fn ordinary_nested_types_and_repeated_substitutions_still_decode() {
     for symbol in ["$s1M1AV1BVMa", "$s4main6WidgetC6sharedACvpZ", "_$sxSg8ShelfKit13ObserverValueABMc"] {

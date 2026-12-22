@@ -83,8 +83,8 @@ enum N {
         ty: Box<N>,
         /// Optional `where` clause from a constrained generic signature popped by `E`.
         constraints: Vec<String>,
-        /// Whether the generic parameters derived from the type are listed before `where`.
-        list_params: bool,
+        /// The parameters that signature declares, as in `Sig`.
+        params: Vec<u64>,
     },
     Bound {
         base: Box<N>,
@@ -153,12 +153,9 @@ enum N {
     Requirement(String),
     Sig {
         reqs: Vec<String>,
-        /// Whether the generic parameter names (`A`, `B`, ...) are printed before `where`.
-        list_params: bool,
-        /// The highest generic parameter index the signature declares itself, when the mangling
-        /// says: a plain `l` signature declares one parameter (index 0). `None` takes the count
-        /// from the entity the signature belongs to.
-        declared_max_param: Option<u64>,
+        /// How many generic parameters the signature declares at each depth, named before `where`:
+        /// one for a plain `l`, none for `rl`, and `r0__l` is two (`A`, `B`) and then one (`A1`).
+        params: Vec<u64>,
     },
     Generic {
         sig: Box<N>,
@@ -179,7 +176,7 @@ enum N {
         proto: Box<N>,
         module: Box<N>,
         constraints: Vec<String>,
-        list_params: bool,
+        params: Vec<u64>,
     },
     Global {
         prefix: String,
@@ -212,8 +209,6 @@ struct D<'a> {
     stack: Vec<N>,
     subs: Vec<N>,
     words: Vec<String>,
-    max_param: Option<u64>,
-    constrained_sig: bool,
     /// Nodes we may still copy into or out of substitutions (guards against expansion).
     budget: usize,
 }
@@ -226,7 +221,7 @@ fn is_lower(c: u8) -> bool {
 
 impl<'a> D<'a> {
     fn new(s: &'a [u8]) -> Self {
-        D { s, pos: 0, stack: Vec::new(), subs: Vec::new(), words: Vec::new(), max_param: None, constrained_sig: false, budget: 200_000 }
+        D { s, pos: 0, stack: Vec::new(), subs: Vec::new(), words: Vec::new(), budget: 200_000 }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -985,9 +980,9 @@ impl<'a> D<'a> {
 
     fn conformance(&mut self) -> R<N> {
         let sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
-        let (constraints, list_params) = match sig {
-            Some(N::Sig { reqs, list_params, .. }) => (reqs, list_params),
-            _ => (Vec::new(), false),
+        let (constraints, params) = match sig {
+            Some(N::Sig { reqs, params }) => (reqs, params),
+            _ => (Vec::new(), Vec::new()),
         };
         let module = self.pop_context()?;
         let proto = match self.pop()? {
@@ -999,7 +994,7 @@ impl<'a> D<'a> {
             _ => return Err("expected a protocol".into()),
         };
         let ty = self.pop_type()?;
-        Ok(N::Conformance { ty: Box::new(ty), proto: Box::new(proto), module: Box::new(module), constraints, list_params })
+        Ok(N::Conformance { ty: Box::new(ty), proto: Box::new(proto), module: Box::new(module), constraints, params })
     }
 
     fn global(&mut self, prefix: &str) -> R<()> {
@@ -1072,9 +1067,9 @@ impl<'a> D<'a> {
     /// `conformance`, a type, a member or a global is not accepted as the module.
     fn witness_conformance(&mut self) -> R<N> {
         let sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
-        let (constraints, list_params) = match sig {
-            Some(N::Sig { reqs, list_params, .. }) => (reqs, list_params),
-            _ => (Vec::new(), false),
+        let (constraints, params) = match sig {
+            Some(N::Sig { reqs, params }) => (reqs, params),
+            _ => (Vec::new(), Vec::new()),
         };
         let module = self.witness_module()?;
         let proto = match self.pop()? {
@@ -1090,7 +1085,7 @@ impl<'a> D<'a> {
             _ => return Err("expected a protocol".into()),
         };
         let ty = self.witness_type()?;
-        Ok(N::Conformance { ty: Box::new(ty), proto: Box::new(proto), module: Box::new(module), constraints, list_params })
+        Ok(N::Conformance { ty: Box::new(ty), proto: Box::new(proto), module: Box::new(module), constraints, params })
     }
 
     /// `Wl` and `WL`: a type and the conformance it is used with. `what` is the thing the symbol
@@ -1448,8 +1443,17 @@ impl<'a> D<'a> {
         self.push(N::Global { prefix: format!("outlined {phrase} of"), inner: Box::new(ty), suffix: String::new() })
     }
 
-    fn note_param(&mut self, idx: u64) {
-        self.max_param = Some(self.max_param.map_or(idx, |m| m.max(idx)));
+    /// The end of a generic signature: the requirements before it, and the parameters it declares.
+    fn generic_signature(&mut self, params: Vec<u64>) -> R<()> {
+        let mut reqs = Vec::new();
+        while let Some(N::Requirement(r)) = self.pop_if(|n| matches!(n, N::Requirement(_))) {
+            reqs.push(r);
+        }
+        reqs.reverse();
+        let sig = N::Sig { reqs, params };
+        // A few bytes can declare many parameters, each of which is named.
+        self.budget = self.budget.checked_sub(weight(&sig, 0)).ok_or("symbol expands too much")?;
+        self.push(sig)
     }
 
     /// Whether an associated type name is on top of the stack: an identifier, optionally with the
@@ -1599,14 +1603,14 @@ impl<'a> D<'a> {
             }
             b'E' => {
                 let sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
-                let (constraints, list_params) = match sig {
-                    Some(N::Sig { reqs, list_params, .. }) => (reqs, list_params),
-                    _ => (Vec::new(), true),
+                let (constraints, params) = match sig {
+                    Some(N::Sig { reqs, params }) => (reqs, params),
+                    _ => (Vec::new(), Vec::new()),
                 };
                 let module = self.pop_context()?;
                 let ty = self.pop_type()?;
                 // Extensions take no substitution slot.
-                self.push(N::Extension { module: Box::new(module), ty: Box::new(ty), constraints, list_params })
+                self.push(N::Extension { module: Box::new(module), ty: Box::new(ty), constraints, params })
             }
             b'F' => {
                 let ty = self.pop_entity_type(true)?;
@@ -1751,7 +1755,7 @@ impl<'a> D<'a> {
                             proto: Box::new(proto_node),
                             module: Box::new(module),
                             constraints: Vec::new(),
-                            list_params: false,
+                            params: Vec::new(),
                         };
                         self.push(conf)
                     }
@@ -1870,7 +1874,7 @@ impl<'a> D<'a> {
                 if p.starts_with("protocol conformance") || kind == b'A' {
                     let sig = self.pop_if(|n| matches!(n, N::Sig { .. }));
                     let conf = self.conformance()?;
-                    let prefix = if let Some(s) = sig.as_ref() { format!("{} {}", p, sig_text(s, self.max_param.unwrap_or(0))) } else { p.to_string() };
+                    let prefix = if let Some(s) = sig.as_ref() { format!("{} {}", p, render(s, 0)) } else { p.to_string() };
                     if kind == b'A'
                         && let N::Conformance { ty, module, .. } = &conf
                         && (!matches!(**module, N::Module(_))
@@ -1896,7 +1900,6 @@ impl<'a> D<'a> {
                         let n = self.pop_name()?;
                         (None, n)
                     };
-                    self.note_param(0);
                     let full_name = match qual {
                         Some(proto) => format!("{}.{}", path(&proto, 0), name),
                         None => name,
@@ -1910,7 +1913,6 @@ impl<'a> D<'a> {
                     // index` pair (a nested generic parameter), not just a simple index.
                     let (depth, i) = self.generic_param_index()?;
                     let name = self.pop_name()?;
-                    self.note_param(i);
                     let n = N::Member { base: Box::new(N::Param(depth, i)), name };
                     self.add_sub(&n)?;
                     self.push(n)
@@ -1958,7 +1960,6 @@ impl<'a> D<'a> {
                 b'Z' => {
                     // `QZ`: an associated type path (one or more names) rooted at the first
                     // generic parameter (`A`). Shortcut for `QYz`.
-                    self.note_param(0);
                     let mut parts = Vec::new();
                     let mut closed = false;
                     while !closed {
@@ -2000,11 +2001,9 @@ impl<'a> D<'a> {
                     // path at the constrained existential `Self` instead of parameter zero.
                     let root = if self.pos < self.s.len() && self.s[self.pos] == b's' {
                         self.pos += 1;
-                        self.note_param(0);
                         N::ConstrainedExistentialSelf
                     } else {
                         let (depth, i) = self.generic_param_index()?;
-                        self.note_param(i);
                         N::Param(depth, i)
                     };
                     let mut parts = Vec::new();
@@ -2186,8 +2185,6 @@ impl<'a> D<'a> {
                     }
                     _ => return Err("unsupported requirement kind".into()),
                 };
-                // Only a depth-0 parameter is one of the signature's own listed parameters.
-                self.note_param(if depth == 0 { idx } else { 0 });
                 let members = if same_type || member_conf {
                     let mut ms = Vec::new();
                     match kind {
@@ -2539,21 +2536,9 @@ impl<'a> D<'a> {
                 let accessor = self.accessor()?;
                 self.push(N::Entity { kind: EKind::Subscript, ctx: Box::new(ctx), name: None, labels, ty: Some(Box::new(ty)), accessor, is_static: false })
             }
-            b'l' => {
-                let mut reqs = Vec::new();
-                while let Some(N::Requirement(r)) = self.pop_if(|n| matches!(n, N::Requirement(_))) {
-                    reqs.push(r);
-                }
-                reqs.reverse();
-                let list_params = !self.constrained_sig;
-                // A plain `l` declares one generic parameter, `A`, and names it before `where`; a
-                // constrained signature (`rl`) declares none here. Other parameters the signature
-                // mentions (`B` in `merge`'s requirements) are not declared by it.
-                let declared_max_param = if list_params { Some(0) } else { None };
-                self.constrained_sig = false;
-                self.note_param(0);
-                self.push(N::Sig { reqs, list_params, declared_max_param })
-            }
+            // A plain `l` declares one generic parameter, `A`. Other parameters the signature
+            // mentions (`B` in `merge`'s requirements) are not declared by it.
+            b'l' => self.generic_signature(vec![1]),
             b'm' => {
                 let t = self.pop_type()?;
                 // `m` after `p` makes a protocol metatype, which swift-demangle spells `.Protocol`
@@ -2580,23 +2565,25 @@ impl<'a> D<'a> {
                     self.push(N::Param(depth, idx))
                 } else {
                     let i = self.index()?.checked_add(1).ok_or("overflow")?;
-                    self.note_param(i);
                     self.push(N::Param(0, i))
                 }
             }
             b'r' => {
-                if !matches!(self.stack.last(), Some(N::Requirement(_))) {
+                // `r`, the number of generic parameters at each depth, and `l`: `z` for none, or an
+                // index one below the number.
+                let mut params = Vec::new();
+                while !self.next_if(b'l') {
+                    let index = if self.next_if(b'z') { None } else { Some(self.index()?) };
+                    // The number itself has 31 bits, as in `swift-demangle`.
+                    if index.is_some_and(|i| i > 1 << 31) {
+                        return Err("too many generic parameters".into());
+                    }
+                    params.push(index.map_or(0, |i| i + 1));
+                }
+                if params.is_empty() && !matches!(self.stack.last(), Some(N::Requirement(_))) {
                     return Err("constrained extension without a requirement".into());
                 }
-                if self.constrained_sig {
-                    return Err("duplicate constrained signature operator".into());
-                }
-                // Only the `rl` form, with no parameter counts between, is supported.
-                if self.peek() != Some(b'l') {
-                    return Err("constrained signature without its terminator".into());
-                }
-                self.constrained_sig = true;
-                Ok(())
+                self.generic_signature(params)
             }
             b's' => self.push(N::Module("Swift".into())),
             b't' => {
@@ -2646,10 +2633,7 @@ impl<'a> D<'a> {
                 })
             }
             b'w' => self.value_witness(),
-            b'x' => {
-                self.note_param(0);
-                self.push(N::Param(0, 0))
-            }
+            b'x' => self.push(N::Param(0, 0)),
             b'y' => self.push(N::EmptyList),
             b'g' => {
                 let i = self.index()?;
@@ -2715,9 +2699,7 @@ fn weight(n: &N, depth: usize) -> usize {
     let d = depth + 1;
     let kids: usize = match n {
         N::Nominal { ctx, .. } => weight(ctx, d),
-        N::Extension { module, ty, constraints, .. } => {
-            constraints.iter().fold(weight(module, d).saturating_add(weight(ty, d)), |a, c| a.saturating_add(c.len()))
-        }
+        N::Extension { module, ty, constraints, params } => weight(module, d).saturating_add(weight(ty, d)).saturating_add(sig_weight(params, constraints)),
         N::Bound { base, args } => args.iter().fold(weight(base, d), |a, x| a.saturating_add(weight(x, d))),
         N::Tuple(t) => t.iter().fold(0usize, |a, (_, x)| a.saturating_add(weight(x, d))),
         N::Func { params, result, attrs } => {
@@ -2734,9 +2716,10 @@ fn weight(n: &N, depth: usize) -> usize {
         N::Member { base, name } => weight(base, d).saturating_add(name.len()),
         N::Existential(v) => v.iter().fold(0usize, |a, x| a.saturating_add(weight(x, d))),
         N::Generic { sig, ty } => weight(sig, d).saturating_add(weight(ty, d)),
+        N::Sig { reqs, params } => sig_weight(params, reqs),
         N::Entity { ctx, ty, .. } => weight(ctx, d).saturating_add(ty.as_ref().map_or(0, |t| weight(t, d))),
-        N::Conformance { ty, proto, module, constraints, list_params: _ } => {
-            weight(ty, d).saturating_add(weight(proto, d)).saturating_add(weight(module, d)).saturating_add(constraints.iter().map(|c| c.len()).sum::<usize>())
+        N::Conformance { ty, proto, module, constraints, params } => {
+            weight(ty, d).saturating_add(weight(proto, d)).saturating_add(weight(module, d)).saturating_add(sig_weight(params, constraints))
         }
         N::Global { inner, prefix, suffix } => weight(inner, d).saturating_add(prefix.len()).saturating_add(suffix.len()),
         N::Builtin(t) => t.len(),
@@ -2789,22 +2772,8 @@ fn path(n: &N, depth: usize) -> String {
         }
         // An extension is printed with its declaring module in parentheses before the extended
         // type, as in `(extension in Foundation):Swift.String.Encoding`.
-        N::Extension { module, ty, constraints, list_params } => {
-            let base = format!("(extension in {}):{}", path(module, depth + 1), path(ty, depth + 1));
-            if constraints.is_empty() {
-                base
-            } else if *list_params {
-                let mp = max_param(ty, depth + 1);
-                let params: Vec<String> = (0..=mp.min(1023)).map(|i| param_name(0, i)).collect();
-                // Compact rare empties (should not happen for normal extension constraints).
-                if params.is_empty() {
-                    format!("{base}< where {}>", constraints.join(", "))
-                } else {
-                    format!("{base}<{} where {}>", params.join(", "), constraints.join(", "))
-                }
-            } else {
-                format!("{base}< where {}>", constraints.join(", "))
-            }
+        N::Extension { module, ty, constraints, params } => {
+            format!("(extension in {}):{}{}", path(module, depth + 1), path(ty, depth + 1), sig_text(params, constraints))
         }
         other => render(other, depth + 1),
     }
@@ -2854,41 +2823,30 @@ fn params_text(p: &N, labels: &[Option<String>], depth: usize) -> String {
     format!("({})", items.join(", "))
 }
 
-fn sig_text(sig: &N, max_param: u64) -> String {
-    let N::Sig { reqs, list_params, declared_max_param } = sig else { return String::new() };
-    let max_param = declared_max_param.unwrap_or(max_param);
-    let params: Vec<String> = if *list_params { (0..=max_param.min(1023)).map(|i| param_name(0, i)).collect() } else { Vec::new() };
-    if reqs.is_empty() {
-        if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) }
-    } else if params.is_empty() {
-        format!("< where {}>", reqs.join(", "))
-    } else {
-        format!("<{} where {}>", params.join(", "), reqs.join(", "))
+/// `swift-demangle` names this many generic parameters of a depth and writes `...` for the others.
+const NAMED_PARAMS: u64 = 128;
+
+/// `<A, B><A1 where A: P>`: the parameters of each depth, then the requirements.
+fn sig_text(params: &[u64], reqs: &[String]) -> String {
+    if params.is_empty() && reqs.is_empty() {
+        return String::new();
     }
+    let depths: Vec<String> = (0u64..)
+        .zip(params)
+        .map(|(depth, count)| {
+            let names = (0..(*count).min(NAMED_PARAMS)).map(|i| param_name(depth, i));
+            names.chain((*count > NAMED_PARAMS).then(|| "...".to_string())).collect::<Vec<_>>().join(", ")
+        })
+        .collect();
+    let requirements = if reqs.is_empty() { String::new() } else { format!(" where {}", reqs.join(", ")) };
+    format!("<{}{requirements}>", depths.join("><"))
 }
 
-fn max_param(n: &N, depth: usize) -> u64 {
-    if depth > MAX_RENDER_DEPTH {
-        return 0;
-    }
-    match n {
-        N::Param(_, i) => *i,
-        N::Func { params, result, attrs } => attrs
-            .actor
-            .as_deref()
-            .into_iter()
-            .chain(typed_throws(&attrs.throws))
-            .map(|x| max_param(x, depth + 1))
-            .fold(max_param(params, depth + 1).max(max_param(result, depth + 1)), u64::max),
-        N::FnMarker(FnMarker::Actor(x) | FnMarker::Thrown(x)) => max_param(x, depth + 1),
-        N::Tuple(t) => t.iter().map(|(_, x)| max_param(x, depth + 1)).max().unwrap_or(0),
-        N::Bound { base, args } => args.iter().map(|x| max_param(x, depth + 1)).max().unwrap_or(0).max(max_param(base, depth + 1)),
-        N::Metatype(x) | N::ExistentialMetatype(x) | N::ReprMetatype(x) | N::Inout(x) | N::Variadic(x) => max_param(x, depth + 1),
-        N::Attributed { inner, .. } => max_param(inner, depth + 1),
-        N::ClassBound { class, protos } => protos.iter().map(|x| max_param(x, depth + 1)).max().unwrap_or(0).max(max_param(class, depth + 1)),
-        N::Member { base, .. } => max_param(base, depth + 1),
-        _ => 0,
-    }
+/// How much of the symbol's budget a signature takes: a few bytes can declare many parameters. A
+/// depth counts for itself too, as one without parameters takes a place in each copy.
+fn sig_weight(params: &[u64], reqs: &[String]) -> usize {
+    let names = params.iter().fold(params.len(), |a, n| a.saturating_add(usize::try_from((*n).min(NAMED_PARAMS)).unwrap_or(usize::MAX)));
+    reqs.iter().fold(names, |a, r| a.saturating_add(r.len()))
 }
 
 fn typed_throws(t: &Throws) -> Option<&N> {
@@ -2924,7 +2882,7 @@ fn func_text(ty: &N, labels: &[Option<String>], depth: usize) -> String {
             s.push_str(&render(result, depth + 1));
             s
         }
-        N::Generic { sig, ty } => format!("{}{}", sig_text(sig, max_param(ty, depth + 1)), func_text(ty, labels, depth + 1)),
+        N::Generic { sig, ty } => format!("{}{}", render(sig, depth + 1), func_text(ty, labels, depth + 1)),
         other => render(other, depth + 1),
     }
 }
@@ -3010,22 +2968,11 @@ fn render(n: &N, depth: usize) -> String {
         N::OpaqueRef { decl, index } => format!("<<opaque return type of {}>>.{index}", render(decl, d)),
         N::EmptyList | N::FirstMarker | N::HpRef | N::Throws | N::Async | N::FnMarker(_) => String::new(),
         N::Requirement(r) => r.clone(),
-        N::Sig { .. } => sig_text(n, 0),
-        N::Conformance { ty, proto, module, constraints, list_params } => {
+        N::Sig { reqs, params } => sig_text(params, reqs),
+        N::Conformance { ty, proto, module, constraints, params } => {
             let base = format!("{} : {} in {}", render(ty, d), path(proto, d), path(module, d));
-            if constraints.is_empty() {
-                base
-            } else if *list_params {
-                let mp = max_param(ty, d + 1);
-                let params: Vec<String> = (0..=mp.min(1023)).map(|i| param_name(0, i)).collect();
-                if params.is_empty() {
-                    format!("< where {}> {}", constraints.join(", "), base)
-                } else {
-                    format!("<{} where {}> {}", params.join(", "), constraints.join(", "), base)
-                }
-            } else {
-                format!("< where {}> {}", constraints.join(", "), base)
-            }
+            let sig = sig_text(params, constraints);
+            if sig.is_empty() { base } else { format!("{sig} {base}") }
         }
         N::Global { prefix, inner, suffix } => {
             let inner = render(inner, d);
@@ -3197,7 +3144,6 @@ pub fn demangle(sym: &str) -> Demangled {
         if text.is_empty() {
             return Err("nothing decoded".into());
         }
-        let _ = d.max_param;
         if !suffix.is_empty() {
             text.push_str(&format!(" with unmangled suffix \"{suffix}\""));
         }
