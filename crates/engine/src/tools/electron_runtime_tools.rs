@@ -520,7 +520,7 @@ fn js_runtime_watch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     client.close(&dl);
 
     // Deterministic output: dedup + sort scripts by url; exclude protocol ids and timestamps.
-    let mut scripts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut script_urls: Vec<&str> = Vec::new();
     let mut unresolved: Vec<Value> = Vec::new();
     let mut contexts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut parse_failures = 0u64;
@@ -534,7 +534,7 @@ fn js_runtime_watch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
                 if is_unresolvable_file_url(url) {
                     unresolved.push(json!({"kind": "unresolved", "reported_url": web_common::sanitize_url(url), "reason": "file-url-unchecked"}));
                 } else {
-                    scripts.insert(web_common::sanitize_url(url));
+                    script_urls.push(url);
                 }
             }
             "Debugger.scriptFailedToParse" => parse_failures += 1,
@@ -546,7 +546,7 @@ fn js_runtime_watch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
             _ => {}
         }
     }
-    let scripts: Vec<String> = scripts.into_iter().take(50_000).collect();
+    let scripts = script_labels(script_urls);
     unresolved.sort_by(|a, b| a["reported_url"].as_str().unwrap_or("").cmp(b["reported_url"].as_str().unwrap_or("")));
     let kind = kind_str(p.runtime_kind).to_string();
     let summary = format!(
@@ -585,7 +585,36 @@ fn js_runtime_watch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     Ok(ToolOutput::evidence(ev))
 }
 
+/// The labels of the distinct scripts among `urls`, sorted. Scripts are told apart by their full
+/// address, so two that differ only in a redacted value stay two rows with the same label.
+fn script_labels(urls: Vec<&str>) -> Vec<String> {
+    let distinct: std::collections::BTreeSet<&str> = urls.into_iter().collect();
+    let mut labels: Vec<String> = distinct.into_iter().take(50_000).map(web_common::sanitize_url).collect();
+    labels.sort();
+    labels
+}
+
 /// Node file URLs that cannot be mapped to a verifiable location (Windows paths, ambiguous).
 fn is_unresolvable_file_url(url: &str) -> bool {
     url.starts_with("file://") && (url.contains(":\\") || url.contains("%5C"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scripts_that_differ_only_in_a_redacted_value_stay_apart() {
+        let labels = script_labels(vec![
+            "https://app.test/a.js?token=SEKRIT1",
+            "https://app.test/a.js?token=SEKRIT2",
+            "https://app.test/a.js?token=SEKRIT1",
+            "https://app.test/a.js?v=2",
+            "https://app.test/a.js?v=1",
+        ]);
+        assert_eq!(
+            labels,
+            ["https://app.test/a.js?token=«redacted»", "https://app.test/a.js?token=«redacted»", "https://app.test/a.js?v=1", "https://app.test/a.js?v=2",]
+        );
+    }
 }
