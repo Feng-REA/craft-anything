@@ -134,6 +134,20 @@ fn a_function_whose_address_is_taken_is_found() {
 }
 
 #[test]
+fn an_address_passed_to_a_call_is_a_function_though_a_jump_uses_what_the_call_returns() {
+    // adr x0, 0x18; bl 0x1c; add x8, x0, x19, lsl #2; br x8. At 0x18 and 0x1c: ret.
+    let arm = |register: u32| words(&[0x1000_00c0 | register, 0x9400_0006, 0x8b13_0808 | register << 5, 0xd61f_0100, 0, 0, 0xd65f_03c0, 0xd65f_03c0]);
+    for (code, functions) in [
+        (arm(0), &[0u64, 0x18, 0x1c][..]),
+        // x9 still holds the address the jump counts from: no call returns anything in it.
+        (arm(9), &[0, 0x1c]),
+    ] {
+        let program = analyze(&image(Arch::Aarch64, Format::Elf, "shared-library", false, &code));
+        assert_eq!(found(&program), functions);
+    }
+}
+
+#[test]
 fn an_address_the_files_own_list_leaves_out_is_no_function() {
     // adr x0, 0x10; adr x1, 0x18; ret. At 0x10: paciasp; ret. At 0x18: ret. At 0x20: paciasp; ret.
     let code = words(&[0x1000_0080, 0x1000_00a1, 0xd65f_03c0, 0, 0xd503_233f, 0xd65f_03c0, 0xd65f_03c0, 0, 0xd503_233f, 0xd65f_03c0]);

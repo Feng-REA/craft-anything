@@ -63,7 +63,8 @@ fn complete_multibyte_deltas_and_the_terminator_are_preserved() {
 fn only_a_list_read_to_its_end_is_complete() {
     for (size, payload, base, complete) in [
         (2, &[4, 0][..], 0x1000, true),
-        (1, &[4], 0x1000, true),
+        // Without the 0 that ends a list, more may have followed.
+        (1, &[4], 0x1000, false),
         (2, &[4, 0x80], 0x1000, false),
         (3, &[4, 1, 0], u64::MAX - 4, false),
         // The file ends before the list does.

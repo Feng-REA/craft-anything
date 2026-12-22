@@ -228,26 +228,23 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
         let starts = Reader::new(data.get(start..end).unwrap_or(&[]));
         let mut o = 0;
         let mut addr = t.vmaddr;
-        let mut complete = starts.len() == size as usize;
         while o < starts.len() && b.function_starts.len() < 2_000_000 {
             let Some((delta, n)) = starts.uleb128(o) else {
                 b.warnings.push("function-start delta is cut short or invalid".into());
-                complete = false;
                 break;
             };
             if delta == 0 {
+                b.function_starts_complete = true;
                 break;
             }
             let Some(next) = addr.checked_add(delta) else {
                 b.warnings.push("function-start address overflows".into());
-                complete = false;
                 break;
             };
             addr = next;
             b.function_starts.push(addr);
             o += n;
         }
-        b.function_starts_complete = complete && b.function_starts.len() < 2_000_000;
     }
     // Stubs and pointer slots from the indirect symbol table.
     if let (Some((symoff, nsyms, stroff, strsize)), Some((indoff, nind))) = (symtab, indirect) {

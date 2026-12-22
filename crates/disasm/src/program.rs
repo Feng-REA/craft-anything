@@ -1087,6 +1087,16 @@ fn jump_bases(ctx: &Ctx<'_>, recent: &VecDeque<Insn>, jmp: &Insn) -> Vec<(u64, b
     let mut from: BTreeMap<String, Part> = BTreeMap::new();
     for i in std::iter::once(jmp).chain(recent.iter().rev()) {
         let mut part = Part::Base;
+        if matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) {
+            // These hold the call's result, not its arguments. Any other register that is used after a call
+            // was kept by the callee, as by the functions that compilers make of repeated code.
+            let results = match ctx.mode {
+                Mode::A64 => ["x0", "x1"],
+                Mode::A32 | Mode::T32 => ["r0", "r1"],
+                _ => ["rax", "rdx"],
+            };
+            from.retain(|r, _| !results.contains(&r.as_str()));
+        }
         if i.addr != jmp.addr {
             let Some(written) = i.writes.iter().filter_map(|w| from.remove(w)).last() else { continue };
             part = written;
