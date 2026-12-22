@@ -986,10 +986,11 @@ impl Worker {
         let named = requests.filter_map(|(text, at)| Some((at, self.kinds.named(text, &ws.manifest.target)?)));
         let Some((at, stack)) = named.max_by_key(|(at, _)| *at) else { return };
         let at_ms = at.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        if ws.manifest.asked_stack.as_ref().is_some_and(|a| a.stack == stack || a.at_ms > at_ms) {
-            return;
+        match &mut ws.manifest.asked_stack {
+            Some(asked) if asked.last_ms > at_ms => return,
+            Some(asked) if asked.stack == stack => asked.last_ms = at_ms,
+            asked => *asked = Some(AskedStack { stack: stack.to_string(), at_ms, last_ms: at_ms }),
         }
-        ws.manifest.asked_stack = Some(AskedStack { stack: stack.to_string(), at_ms });
         if let Err(e) = ws.save() {
             // Only the error's code: its message can name the project's folder.
             log::warn!("Saving the stack that was asked for failed: {:?}", e.code);
@@ -1005,7 +1006,7 @@ impl Worker {
         let earlier = ws.manifest.asked_stack.clone();
         self.ask_for_stack(ws, opts.message.iter().map(|m| (m.as_str(), opts.asked)));
         // A request that is new has nothing to show yet, whatever the times of the files say.
-        if let Some(asked) = earlier.filter(|e| ws.manifest.asked_stack.as_ref() == Some(e)) {
+        if let Some(asked) = earlier.filter(|e| ws.manifest.asked_stack.as_ref().is_some_and(|a| a.at_ms == e.at_ms)) {
             let before = stacks::language_files_before(&ws.app_dir(), asked.at_ms);
             record_move(ws, &before);
         }

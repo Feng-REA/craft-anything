@@ -131,15 +131,17 @@ fn a_move_outlives_the_turn_that_was_cut_off() {
 /// not once the person asks for another stack.
 #[test]
 fn a_cut_off_request_does_not_move_a_build_it_did_not_change() {
-    for (old, message, second) in [(true, Some("Go on"), NOTHING), (false, Some("Keep it in Rust"), MOVED)] {
+    let hour = Duration::from_secs(3600);
+    let old = [Some(SystemTime::now() - hour), Some(SystemTime::UNIX_EPOCH - hour)].map(|time| (time, Some("Go on"), NOTHING));
+    for (old, message, second) in old.into_iter().chain([(None, Some("Keep it in Rust"), MOVED)]) {
         let d = tempfile::tempdir().unwrap();
         let ws = rust_build(d.path());
-        if old {
-            write_at(&ws.app_dir().join("main.py"), SystemTime::now() - Duration::from_secs(3600));
+        if let Some(time) = old {
+            write_at(&ws.app_dir().join("main.py"), time);
         }
         run(&ws.root, Some("Rewrite it in Python"), &[(NOTHING, None)], true);
         let m = run(&ws.root, message, &[(second, None)], false).manifest;
-        assert_eq!(m.stack, "Rust (console)", "old file {old}, then {message:?}");
+        assert_eq!(m.stack, "Rust (console)", "file of {old:?}, then {message:?}");
     }
 }
 
@@ -168,12 +170,19 @@ fn a_stack_asked_for_in_a_note_moves_the_build() {
     }
 }
 
-/// A note left waiting by an earlier run doesn't undo what the person has asked for since.
+/// A note left waiting by an earlier run doesn't undo what the person has asked for since, also
+/// when they had asked for the same before that note.
 #[test]
 fn an_older_note_does_not_replace_a_newer_request() {
-    let d = tempfile::tempdir().unwrap();
-    let ws = rust_build(d.path());
-    let turns: &[Turn] = &[(MOVED, Some(("Rewrite it in Go", true, 3600)))];
-    let m = run(&ws.root, Some("Rewrite it in Python"), turns, false).manifest;
-    assert_eq!(m.stack, "Python");
+    for before_the_note in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = rust_build(d.path());
+        if before_the_note {
+            ws.manifest.asked_stack = Some(AskedStack { stack: "Python".into(), at_ms: 1, last_ms: 1 });
+            ws.save().unwrap();
+        }
+        let turns: &[Turn] = &[(MOVED, Some(("Rewrite it in Go", true, 3600)))];
+        let m = run(&ws.root, Some("Rewrite it in Python"), turns, false).manifest;
+        assert_eq!(m.stack, "Python", "asked for before the note: {before_the_note}");
+    }
 }

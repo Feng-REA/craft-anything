@@ -562,8 +562,10 @@ fn known_stage<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BuildSta
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AskedStack {
     pub stack: String,
-    /// When the person asked for it: files written since then can be the move to it.
+    /// When the person first asked for it: files written since then can be the move to it.
     pub at_ms: u64,
+    /// When they last did: an older request doesn't replace it.
+    pub last_ms: u64,
 }
 
 /// A workspace's manifest (`craft.json`): what the person asked for, the target, status and history.

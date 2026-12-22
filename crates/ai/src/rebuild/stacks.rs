@@ -240,10 +240,10 @@ pub fn language_files(app: &std::path::Path) -> LanguageFiles {
 /// The [`language_files`] nothing has written since `at_ms`: what was there before a request made
 /// then, when the turn that worked on it was cut off and what it had seen before is gone.
 pub fn language_files_before(app: &std::path::Path, at_ms: u64) -> LanguageFiles {
-    let older = |time: std::time::SystemTime| time.duration_since(std::time::UNIX_EPOCH).is_ok_and(|t| t.as_millis() < u128::from(at_ms));
+    let since = |time: std::time::SystemTime| time.duration_since(std::time::UNIX_EPOCH).is_ok_and(|t| t.as_millis() >= u128::from(at_ms));
     let mut all = language_files(app);
     for files in all.iter_mut().filter_map(|(_, files)| files.as_mut()) {
-        files.retain(|(_, _, time)| time.is_none_or(older));
+        files.retain(|(_, _, time)| !time.is_some_and(since));
     }
     all
 }

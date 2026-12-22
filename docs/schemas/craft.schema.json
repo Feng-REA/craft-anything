@@ -268,7 +268,13 @@
       "type": "object",
       "properties": {
         "at_ms": {
-          "description": "When the person asked for it: files written since then can be the move to it.",
+          "description": "When the person first asked for it: files written since then can be the move to it.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "last_ms": {
+          "description": "When they last did: an older request doesn't replace it.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -279,7 +285,8 @@
       },
       "required": [
         "stack",
-        "at_ms"
+        "at_ms",
+        "last_ms"
       ]
     },
     "BuildStage": {
