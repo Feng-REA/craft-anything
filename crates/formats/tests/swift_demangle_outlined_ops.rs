@@ -84,14 +84,29 @@ fn an_outlined_operation_in_generic_code_decodes() {
     for symbol in ["$slWOh", "$s4mainlWOh", "$s4main1SVMalWOh", "$s4main3FooVyxGAA1PRzWOh", "$s4main3FooVyxGllWOh"] {
         assert_eq!(demangle(symbol).status, Status::Invalid, "{symbol}");
     }
+    // A signature that isn't printed is still checked: `Int` is no protocol.
+    for symbol in ["$sxSiRzlWOh", "$sxSiRzlWOy"] {
+        assert_eq!(demangle(symbol).status, Status::Invalid, "{symbol}");
+    }
 }
 
 /// `swift-demangle` decodes none of these: a module or a global before `WO`, no letter, a letter
-/// it does not know, an `i` with no index or an unterminated one, or an outlined operation on
-/// another outlined operation.
+/// it does not know, an `i` with no index or an unterminated one, an outlined operation on
+/// another outlined operation, or the type of a variadic parameter (`d`).
 #[test]
 fn outlined_operation_without_a_known_letter_or_a_type_is_invalid() {
-    for symbol in ["$s4mainWOh", "$s4main1SVWO", "$s4main1SVWOz", "$s4main1SVWOi", "$s4main1SVWOi0", "$s4main1SVWOiTm", "$s4main1SVMaWOh", "$s4main1SVWOhWOh"] {
+    for symbol in [
+        "$s4mainWOh",
+        "$s4main1SVWO",
+        "$s4main1SVWOz",
+        "$s4main1SVWOi",
+        "$s4main1SVWOi0",
+        "$s4main1SVWOiTm",
+        "$s4main1SVMaWOh",
+        "$s4main1SVWOhWOh",
+        "$sSidWOh",
+        "$sxdlWOH",
+    ] {
         assert_eq!(demangle(symbol).status, Status::Invalid, "{symbol}");
     }
 }

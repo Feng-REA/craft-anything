@@ -348,7 +348,10 @@ impl<'a> D<'a> {
             let ctx = self.pop_context()?;
             return Ok(N::Nominal { kind: 'P', ctx: Box::new(ctx), name });
         }
-        self.pop_type()
+        match self.pop_type()? {
+            proto @ N::Nominal { kind: 'P', .. } => Ok(proto),
+            _ => Err("expected a protocol".into()),
+        }
     }
 
     /// Decode a Swift-modified Punycode encoded identifier.
@@ -1058,10 +1061,13 @@ impl<'a> D<'a> {
         self.push(N::Global { prefix: "enum case for".into(), inner: Box::new(inner), suffix: String::new() })
     }
 
-    /// A whole type as the operand of a witness accessor. A module, a name, a member or another
-    /// global (a metadata or witness symbol) before it is not one.
+    /// A whole type as the operand of a witness accessor. A module, a name, a member, another
+    /// global (a metadata or witness symbol) or a variadic parameter's type before it is not one.
     fn witness_type(&mut self) -> R<N> {
-        if matches!(self.stack.last(), Some(N::Global { .. } | N::Entity { .. } | N::Conformance { .. } | N::Extension { .. } | N::OpaqueDecl(_))) {
+        if matches!(
+            self.stack.last(),
+            Some(N::Global { .. } | N::Entity { .. } | N::Conformance { .. } | N::Extension { .. } | N::OpaqueDecl(_) | N::Variadic(_))
+        ) {
             return Err("witness operand is not a type".into());
         }
         self.pop_type()
