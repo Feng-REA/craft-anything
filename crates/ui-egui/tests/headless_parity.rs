@@ -214,7 +214,6 @@ const PLUMBING: &[(&str, &str)] = &[
     ("check_backend_keys", "a worker that fills the saved-key status rows"),
     ("stuck_banner", "draws what the lock watchdog found; `sync::problems` and its log are the headless side"),
     ("act", "runs a button's tool on a worker (play, preview, open folder)"),
-    ("waiting_question", "finds the question an answer is for"),
     ("acted", "shows a button tool's result (toast, open the preview)"),
     ("engines_found", "a job's result"), ("engine_got", "a job's result"), ("ghidra_got", "a job's result"),
     ("sign_in_saved", "a query; web_site_open with signed_in: true fails when none is saved"), ("ghidra_ready", "a query"), ("ghidra_found", "a query"), ("ghidra_missing", "a query"), ("ghidra_status_cached", "a query; the remembered status verdict the other ghidra queries read"),
