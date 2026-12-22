@@ -663,6 +663,7 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
                     (0..map.sources.len() as u32).map(move |at| (map, at, ignored.contains(&at)))
                 });
                 for (i, (map, at, ignored)) in sources.enumerate() {
+                    ctx.cancel.check()?;
                     let Some(content) = map.source_content(at).filter(|_| !ignored) else { continue };
                     let Some(src) = map.source_path(at).filter(|src| !src.contains("node_modules")) else { continue };
                     let target = format!("sources/{}/{}", stem.trim_end_matches(".js"), safe_module_path(&src, ""));
