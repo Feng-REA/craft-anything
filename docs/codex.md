@@ -86,7 +86,7 @@ If your file already uses a `[mcp_servers.craft-anything.tools]` table, add
 
   Your other entries and comments stay as they are, the old file is kept as
   `config.toml.craft-anything.backup`, and settings you added to our entry (`env`,
-  `enabled_tools`, approvals for other tools) are kept when setup updates it. Setting
+  `enabled_tools`, arguments after `mcp`, approvals for other tools) are kept when setup updates it. Setting
   `approval_mode` for `rebuild_start` yourself is overwritten by the next setup run.
   `craft-anything-cli doctor --client codex` reports an entry without the approval as "a different
   copy or shape of the command"; running setup again fixes it.
