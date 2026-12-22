@@ -30,12 +30,16 @@ pub fn build_with(name: &str, request: &str, target: &TargetRef) -> Result<&'sta
     if stack.name.eq_ignore_ascii_case(name.trim()) {
         return Ok(stack);
     }
+    // Unity, Unreal and Godot list no toolchain, so an empty list never matches.
+    let same_toolchain = |s: &stacks::Stack| !stack.toolchains.is_empty() && s.toolchains == stack.toolchains;
+    if let Some(named) = stacks::asked_for_among(&stacks::words(request), same_toolchain) {
+        return Ok(named);
+    }
     let Some((kind, chosen)) = KindRegistry::built_in().choose(request, target, false) else { return Ok(stack) };
     // The app kind is also the fallback for a request that names no kind, so it needs the word.
     let says_app = kind.id() == "app" && [" app ", " apps ", " application ", " desktop "].iter().any(|w| stacks::words(request).contains(w));
-    let asked = stacks::get(chosen).filter(|s| stacks::is_console(&s.name) || says_app || !s.asked_by.is_empty());
-    // Unity, Unreal and Godot list no toolchain, so an empty list never matches.
-    Ok(asked.filter(|s| !stack.toolchains.is_empty() && s.toolchains == stack.toolchains).unwrap_or(stack))
+    let asked = stacks::get(chosen).filter(|s| stacks::is_console(&s.name) || says_app);
+    Ok(asked.filter(|s| same_toolchain(s)).unwrap_or(stack))
 }
 
 /// The stack a project starts with. One edited in place keeps what its files are built with,

@@ -550,6 +550,7 @@ fn an_engine_default_still_follows_what_the_request_asks_for() {
     assert_eq!(stack("Make something", "rust"), "Rust + macroquad");
     assert_eq!(stack("A snake game", "rust"), "Rust + macroquad");
     assert_eq!(stack("A snake game with Phaser", "rust"), "Rust + macroquad", "not another language's library");
+    assert_eq!(stack("My snake game is made with Phaser. Rewrite it using Bevy", "rust"), "Bevy");
     assert_eq!(stack("A snake game", "unreal"), "Unreal Engine");
     assert_eq!(stack("A snake game", "godot"), "Godot");
     // A stack named in full is kept as it is.
