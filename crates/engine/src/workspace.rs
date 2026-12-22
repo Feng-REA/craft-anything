@@ -558,6 +558,14 @@ fn known_stage<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BuildSta
     Ok(v.and_then(|v| serde_json::from_value(v).ok()))
 }
 
+/// A stack asked for in a request on a build that has another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AskedStack {
+    pub stack: String,
+    /// When the person asked for it: files written since then can be the move to it.
+    pub at_ms: u64,
+}
+
 /// A workspace's manifest (`craft.json`): what the person asked for, the target, status and history.
 /// Its schema is published in `docs/schemas/craft.schema.json` (`cargo xtask schemas`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -586,6 +594,12 @@ pub struct Manifest {
     /// build.gradle.kts beside an old pom.xml), when the stack has more than one; none: not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolchain: Option<String>,
+    /// The stack the person last asked for by name, until the build moves to it or is ready, so a
+    /// turn cut off before that, or a "go on" after it, doesn't lose the request. An older build
+    /// drops it when it saves, which costs only that move, as before it was kept, so the format
+    /// version stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_stack: Option<AskedStack>,
     #[serde(default)]
     pub status: Status,
     /// One line on what's happening or what went wrong.
@@ -714,6 +728,7 @@ impl Manifest {
             agent_session: None,
             agent_session_by: None,
             toolchain: None,
+            asked_stack: None,
             agent_session_deep: None,
             capture_deep: None,
             allowed_actions: Vec::new(),

@@ -56,6 +56,17 @@
         ]
       }
     },
+    "asked_stack": {
+      "description": "The stack the person last asked for by name, until the build moves to it or is ready, so a\nturn cut off before that, or a \"go on\" after it, doesn't lose the request. An older build\ndrops it when it saves, which costs only that move, as before it was kept, so the format\nversion stays.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AskedStack"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "asset_budget_usd": {
       "description": "What generated pictures and 3D models may cost before the person is asked (US dollars).",
       "type": "number",
@@ -250,6 +261,25 @@
           "type": "string",
           "const": "refuse"
         }
+      ]
+    },
+    "AskedStack": {
+      "description": "A stack asked for in a request on a build that has another.",
+      "type": "object",
+      "properties": {
+        "at_ms": {
+          "description": "When the person asked for it: files written since then can be the move to it.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "stack": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "stack",
+        "at_ms"
       ]
     },
     "BuildStage": {

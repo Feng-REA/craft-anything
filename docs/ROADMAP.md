@@ -2884,10 +2884,12 @@ Gaps found while using the app for real projects.
       with that. Done as: a follow-up naming a stack in another language records it once that
       language's files are in app/, and the checks use the recorded stack's toolchain
       — claimed: justinjohn0306, branch bugfix/r2.9-check-the-stack-that-was-built
-- [ ] A move is recorded only when the turn that made it finishes: a turn cut off (a stop, a
+- [x] A move is recorded only when the turn that made it finishes: a turn cut off (a stop, a
       crash) and then retried with no message keeps the old stack, so the check can still use
       the old language's manifest (review of #2099). Keep the requested stack until a turn
-      ends, or read it from the files the build left
+      ends, or read it from the files the build left. Done as: the stack asked for, in a message
+      or a note, stays in craft.json until the build moves to it, is ready or another is asked for
+      — claimed: haranishi, branch bugfix/r2.9-keep-asked-stack
 - [x] A move to a language with no stack in stacks.toml (Go, .NET, Java) is still checked with
       the old manifest's toolchain while it's there: only a follow-up naming a stack moves the
       record. Go, C# (.NET) and Java (Maven or Gradle) now have stacks; the other toolchains

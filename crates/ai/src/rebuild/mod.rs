@@ -23,7 +23,7 @@ use craft_anything_engine::inbox::{Answer, Inbox, InboxDir, Request};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::questions::AskedQuestion;
 use craft_anything_engine::workspace::progress::{AppFingerprintCache, BuildProgress};
-use craft_anything_engine::workspace::{CheckResult, LimitWindow, PlanUsage, ProjectUsage, Status, TargetRef, Workspace};
+use craft_anything_engine::workspace::{AskedStack, CheckResult, LimitWindow, PlanUsage, ProjectUsage, Status, TargetRef, Workspace};
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Engine, ToolOutput};
 use craft_anything_engines::game;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -449,6 +449,7 @@ impl RebuildRun {
             self_check: None,
             reset_progress_after_notes: false,
             taken_in_turn: Vec::new(),
+            kinds: opts.kinds.clone(),
             keys: hub.keys.clone(),
             kept_checks: Mutex::default(),
             long_step: Default::default(),
@@ -691,6 +692,8 @@ struct Worker {
     /// Notes the builder's hook took during the turn under way. If that turn ends with its
     /// conversation lost or too long, they go to the new one (review of #2043).
     taken_in_turn: Vec<Note>,
+    /// The kinds this run can make, which read the stack a request names.
+    kinds: KindRegistry,
     /// The backends' stored keys, for an agent CLI that asks the host to authenticate (Devin).
     keys: crate::keys::KeyStore,
     /// The last check round in which everything worked, kept while nothing it looks at changes.
@@ -975,6 +978,39 @@ impl Worker {
         Ok(())
     }
 
+    /// Keep the stack the newest of `requests` to name one asks for, until the build moves to it.
+    /// Saved at once: the turn that gets the request may be cut off. A note that waited doesn't
+    /// replace what was asked for after it, and one already asked for keeps its first time, so what
+    /// was written since still counts.
+    fn ask_for_stack<'a>(&self, ws: &mut Workspace, requests: impl Iterator<Item = (&'a str, std::time::SystemTime)>) {
+        let named = requests.filter_map(|(text, at)| Some((at, self.kinds.named(text, &ws.manifest.target)?)));
+        let Some((at, stack)) = named.max_by_key(|(at, _)| *at) else { return };
+        let at_ms = at.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        if ws.manifest.asked_stack.as_ref().is_some_and(|a| a.stack == stack || a.at_ms > at_ms) {
+            return;
+        }
+        ws.manifest.asked_stack = Some(AskedStack { stack: stack.to_string(), at_ms });
+        if let Err(e) = ws.save() {
+            // Only the error's code: its message can name the project's folder.
+            log::warn!("Saving the stack that was asked for failed: {:?}", e.code);
+        }
+    }
+
+    /// The stack this run's `message` asks for, or the one an earlier run was asked for and didn't
+    /// see through (a stop, a crash): a move that run's files already show is recorded now. A
+    /// message that names no stack ("go on") keeps the request. Someone who changed their mind
+    /// without naming one is recorded as moved only if the builder writes that language's project
+    /// files anyway, which is then what's in the folder.
+    fn pick_up_asked_stack(&self, ws: &mut Workspace, opts: &RunOptions) {
+        let earlier = ws.manifest.asked_stack.clone();
+        self.ask_for_stack(ws, opts.message.iter().map(|m| (m.as_str(), opts.asked)));
+        // A request that is new has nothing to show yet, whatever the times of the files say.
+        if let Some(asked) = earlier.filter(|e| ws.manifest.asked_stack.as_ref() == Some(e)) {
+            let before = stacks::language_files_before(&ws.app_dir(), asked.at_ms);
+            record_move(ws, &before);
+        }
+    }
+
     /// The prompt for notes the person added while the agent worked, if there are any, and the
     /// Just-ask answers it carries so they're marked told once the turn finishes.
     fn added(&self, ws: &mut Workspace, deep: bool, sees_pictures: bool) -> Result<Option<(String, Vec<AskedQuestion>)>, ToolError> {
@@ -1000,6 +1036,7 @@ impl Worker {
         if notes.is_empty() {
             return Ok(None);
         }
+        self.ask_for_stack(ws, notes.iter().map(|n| (n.shown.as_str(), n.added)));
         resume_ghidra(ws, &notes);
         for n in &notes {
             self.emit(RunEvent::Note { shown: n.shown.clone(), pictures: n.pictures.clone() });
@@ -1171,6 +1208,7 @@ impl Worker {
             ws.manifest.stack = project::first_stack(&opts.kinds, ws, run_deep).ok_or_else(no_kind)?.to_string();
             ws.save()?;
         }
+        self.pick_up_asked_stack(ws, opts);
         let kind = opts.kinds.detect(&ws.manifest.request, &ws.manifest.target, &ws.manifest.stack).ok_or_else(no_kind)?;
         self.self_check = Some((kind.clone(), opts.good_enough));
         let kind = kind.as_ref();
@@ -1379,11 +1417,9 @@ impl Worker {
                 // editor is found for it), unless a follow-up asked for a stack in another language
                 // and the build moved to it (#1837), or it is the Rust default and the build wrote
                 // another Rust library instead (#1398).
-                let moved = opts.message.as_deref().and_then(|m| opts.kinds.named(m, &ws.manifest.target));
-                if let Some((s, tool)) = moved.and_then(|s| stacks::moved_to(&ws.manifest.stack, s, &ws.app_dir(), &language_files)) {
-                    ws.manifest.stack = s.to_string();
-                    ws.manifest.toolchain = Some(tool.to_string());
-                } else if let Some(s) = stacks::recorded_after_build(&ws.manifest.stack, &ws.app_dir()) {
+                if !record_move(ws, &language_files)
+                    && let Some(s) = stacks::recorded_after_build(&ws.manifest.stack, &ws.app_dir())
+                {
                     ws.manifest.stack = s.name.clone();
                     ws.manifest.toolchain = None;
                 }
@@ -1495,6 +1531,8 @@ impl Worker {
             1 => summary.push_str(" 1 question about the original is still open."),
             n => summary.push_str(&format!(" {n} questions about the original are still open.")),
         }
+        // The build is done: a move it didn't make isn't coming, and a later run's files aren't it.
+        ws.manifest.asked_stack = None;
         ws.set_status(Status::Ready, summary.clone())?;
         self.emit(RunEvent::Step { step: Step::Done, text: summary.clone() });
         if matches!(ws.manifest.target, TargetRef::Website { .. }) {
@@ -2305,6 +2343,7 @@ impl Worker {
                 return Err(error);
             }
         }
+        self.ask_for_stack(ws, read.iter().map(|n| (n.shown.as_str(), n.added)));
         resume_ghidra(ws, &read);
         self.taken_in_turn.extend(read.iter().cloned());
         for n in read {
@@ -2327,6 +2366,17 @@ impl Worker {
             }
         }
     }
+}
+
+/// Record the stack the person asked for once the build moved to it: its files were written since
+/// `before` ([`stacks::moved_to`]). True when it did.
+fn record_move(ws: &mut Workspace, before: &stacks::LanguageFiles) -> bool {
+    let asked = ws.manifest.asked_stack.as_ref().and_then(|a| stacks::get(&a.stack));
+    let Some((stack, tool)) = asked.and_then(|s| stacks::moved_to(&ws.manifest.stack, &s.name, &ws.app_dir(), before)) else { return false };
+    ws.manifest.stack = stack.to_string();
+    ws.manifest.toolchain = Some(tool.to_string());
+    ws.manifest.asked_stack = None;
+    true
 }
 
 /// What a new conversation is sent, after its start, for the notes the lost one took; nothing
