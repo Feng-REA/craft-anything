@@ -99,6 +99,10 @@ fn pointers_that_cannot_be_followed_are_said() {
         put(&mut data, PAYLOAD + at, &u32::to_le_bytes(value));
         assert!(incomplete(&analyze(data)), "{at}: {value:#x}");
     }
+    // The starts inside the header, whose fields then read as four segments without pointers.
+    let mut data = chained(6, &[word]);
+    put(&mut data, PAYLOAD + 4, &[8u32, 4, 0, 0, 0, 0].map(u32::to_le_bytes).concat());
+    assert!(incomplete(&analyze(data)));
     // A pointer that runs over the end of its page, into a second one.
     let mut data = chained(6, &[word]);
     data.resize(0x3000, 0);
