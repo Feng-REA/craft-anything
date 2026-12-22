@@ -3,11 +3,14 @@
 //! that runs a command after every tool call (Claude Code's PostToolUse hook, running
 //! `craft-anything-cli builder-notes <dir>`) claims what's there by renaming it to
 //! `<id>.read.json` and gives the text to the model; the run sees the rename and shows the note as
-//! read. The rename is the one moment a note changes hands, so "take back" works until then.
+//! read. The claim goes through `<id>.taking.json`: that first rename is the one moment a note
+//! changes hands, so the words the builder gets are the ones in the file it took, and "take back"
+//! and a correction ([`hold`]) work until then.
 //! Notes nobody claimed still go in after the turn, as before. A note's file also keeps the
 //! person's own words ([`Left`]), so a note still waiting when the app closes isn't lost: the
 //! next run takes it as its own waiting note ([`take_left`]).
 
+use craft_anything_evidence::ToolError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -22,6 +25,56 @@ fn pending(dir: &Path, id: u64) -> PathBuf {
 
 fn read(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id}.read.json"))
+}
+
+/// A note the builder's hook has taken and is still reading: no longer the person's to change, not
+/// yet shown as read.
+fn taking(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id}.taking.json"))
+}
+
+/// A note held while its corrected words are written, so the hook can't take the old ones.
+fn held(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id}.held.json"))
+}
+
+/// The id of a note the builder hasn't been given yet, from its file's name: waiting, or held or
+/// being taken when whoever did that stopped half-way.
+fn ungiven_id(name: &str) -> Option<u64> {
+    let stem = name.strip_suffix(".json")?;
+    stem.strip_suffix(".taking").or_else(|| stem.strip_suffix(".held")).unwrap_or(stem).parse().ok()
+}
+
+/// Who has a note's file, found by trying to take it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taken {
+    /// It was still waiting, and it's ours now.
+    Ours,
+    /// The builder's hook has it.
+    ByBuilder,
+    /// There's no file: handing it over failed, so the note waits only in the run.
+    NoFile,
+}
+
+/// Take a waiting note's file with `take`. An error means it couldn't be taken and is still where
+/// it was, so the builder may yet read it: never the same as "no file".
+fn take_with(dir: &Path, id: u64, take: impl Fn(&Path) -> std::io::Result<()>) -> Result<Taken, ToolError> {
+    let at = pending(dir, id);
+    // Twice: a hook that couldn't read the note puts it back, maybe between the two looks.
+    for _ in 0..2 {
+        match take(&at) {
+            Ok(()) => return Ok(Taken::Ours),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ToolError::io(at.display(), e)),
+        }
+        // In the order the hook moves it, so a note on its way from one to the other is seen.
+        for claimed in [taking(dir, id), read(dir, id)] {
+            if claimed.try_exists().map_err(|e| ToolError::io(claimed.display(), e))? {
+                return Ok(Taken::ByBuilder);
+            }
+        }
+    }
+    Ok(Taken::NoFile)
 }
 
 /// A note as the person sent it: what a later run sends if this one ends before handing it over.
@@ -67,17 +120,17 @@ impl From<&super::Note> for Carried {
 }
 
 /// Leave a note for the builder's next step: `text` is what the agent's hook hands over.
-pub fn hand_over(dir: &Path, id: u64, text: &str, left: Option<&Left>) -> Result<(), craft_anything_evidence::ToolError> {
-    std::fs::create_dir_all(dir).map_err(|e| craft_anything_evidence::ToolError::io(dir.display(), e))?;
-    let bytes = serde_json::to_vec(&serde_json::json!({"id": id, "text": text, "left": left}))
-        .map_err(|e| craft_anything_evidence::ToolError::internal(e.to_string()))?;
+pub fn hand_over(dir: &Path, id: u64, text: &str, left: Option<&Left>) -> Result<(), ToolError> {
+    std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
+    let bytes = serde_json::to_vec(&serde_json::json!({"id": id, "text": text, "left": left})).map_err(|e| ToolError::internal(e.to_string()))?;
     craft_anything_engine::project::write_atomic(&pending(dir, id), &bytes)
 }
 
 /// The notes an earlier run left waiting (the app closed before the builder took them, #1620),
 /// oldest first. A file without the person's words (from before they were kept) can't be sent
 /// safely and is left out, as is one that isn't a note; read notes were handed over already. A
-/// folder or file that can't be read is an error, not "no notes".
+/// folder or file that can't be read is an error, not "no notes". One that was being taken or
+/// corrected when everything stopped wasn't handed over, so it's here too.
 fn left(dir: &Path, carried: &[Carried]) -> std::io::Result<Vec<Left>> {
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -85,14 +138,17 @@ fn left(dir: &Path, carried: &[Carried]) -> std::io::Result<Vec<Left>> {
     };
     let mut ids = Vec::new();
     for entry in entries {
-        if let Some(id) = entry?.file_name().to_str().and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok()) {
+        if let Some(id) = entry?.file_name().to_str().and_then(ungiven_id) {
             ids.push(id);
         }
     }
     ids.sort_unstable();
+    ids.dedup();
     let mut notes = Vec::new();
     for id in ids {
-        let bytes = std::fs::read(pending(dir, id))?;
+        // Beside a held copy, the waiting file has the corrected words.
+        let at = [pending(dir, id), held(dir, id), taking(dir, id)].into_iter().find(|p| p.exists()).unwrap_or_else(|| pending(dir, id));
+        let bytes = std::fs::read(at)?;
         let note = serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|file| serde_json::from_value::<Left>(file.get("left")?.clone()).ok());
         notes.extend(note.filter(|l| !l.text.trim().is_empty() && !carried.iter().any(|c| c.id == id && c.note == *l)));
     }
@@ -130,9 +186,30 @@ fn take_left_with(dir: &Path, wanted: bool, carried: &[Carried]) -> Vec<Left> {
     }
 }
 
-/// Take a note back before the builder read it: true when it was still waiting.
-pub fn take_back(dir: &Path, id: u64) -> bool {
-    std::fs::remove_file(pending(dir, id)).is_ok()
+/// Take a note back before the builder read it.
+pub fn take_back(dir: &Path, id: u64) -> Result<Taken, ToolError> {
+    take_with(dir, id, |at| std::fs::remove_file(at))
+}
+
+/// Hold a waiting note while its corrected words are written, without deleting the old ones: end
+/// with [`replace_held`]. Meanwhile the builder's hook can't take it.
+pub fn hold(dir: &Path, id: u64) -> Result<Taken, ToolError> {
+    take_with(dir, id, |at| std::fs::rename(at, held(dir, id)))
+}
+
+/// Put the corrected words where a note [`hold`] took was waiting. When they can't be written, the
+/// note waits again as it was.
+pub fn replace_held(dir: &Path, id: u64, text: &str, left: &Left) -> Result<(), ToolError> {
+    if let Err(e) = hand_over(dir, id, text, Some(left)) {
+        if let Err(back) = std::fs::rename(held(dir, id), pending(dir, id)) {
+            log::warn!("A note waits for the builder's turn to end; it's kept in {} ({back})", held(dir, id).display());
+        }
+        return Err(e);
+    }
+    if let Err(e) = std::fs::remove_file(held(dir, id)) {
+        log::warn!("Couldn't remove a corrected note's earlier copy: {e}");
+    }
+    Ok(())
 }
 
 /// The builder has read the note (it was claimed).
@@ -142,8 +219,9 @@ pub fn was_read(dir: &Path, id: u64) -> bool {
 
 /// Done with a note: its files go.
 pub fn forget(dir: &Path, id: u64) {
-    let _ = std::fs::remove_file(pending(dir, id));
-    let _ = std::fs::remove_file(read(dir, id));
+    for file in [pending(dir, id), held(dir, id), taking(dir, id), read(dir, id)] {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 /// Start a run with no notes left over from an earlier one (ids restart with the process).
@@ -152,7 +230,8 @@ pub fn clear(dir: &Path) {
 }
 
 /// For the agent's hook: claim every waiting note, oldest first, and return their texts. A note
-/// another claimer (or "take back") got first is skipped.
+/// another claimer (or "take back") got first is skipped. It's read only once it's taken, so the
+/// words are never ones a correction has just replaced; one that can't be read goes back to wait.
 pub fn claim(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut ids: Vec<u64> =
@@ -160,9 +239,16 @@ pub fn claim(dir: &Path) -> Vec<String> {
     ids.sort_unstable();
     ids.into_iter()
         .filter_map(|id| {
-            let text = std::fs::read(pending(dir, id)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())?;
-            std::fs::rename(pending(dir, id), read(dir, id)).ok()?;
-            text.get("text").and_then(serde_json::Value::as_str).map(String::from)
+            let ours = taking(dir, id);
+            std::fs::rename(pending(dir, id), &ours).ok()?;
+            let file = std::fs::read(&ours).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+            let text = file.as_ref().and_then(|f| f.get("text")).and_then(serde_json::Value::as_str).map(String::from);
+            // Given only if it's also marked read: otherwise it would go again after the turn.
+            let given = text.filter(|_| std::fs::rename(&ours, read(dir, id)).is_ok());
+            if given.is_none() {
+                let _ = std::fs::rename(&ours, pending(dir, id));
+            }
+            given
         })
         .collect()
 }
@@ -209,10 +295,10 @@ mod tests {
         hand_over(&dir, 2, "make the header blue", None).unwrap();
         hand_over(&dir, 10, "add a contact form", None).unwrap();
         hand_over(&dir, 3, "never mind the footer", None).unwrap();
-        assert!(take_back(&dir, 3), "still waiting: it can be taken back");
+        assert_eq!(take_back(&dir, 3).unwrap(), Taken::Ours, "still waiting: it can be taken back");
         assert_eq!(claim(&dir), ["make the header blue", "add a contact form"], "oldest first, by number");
         assert!(was_read(&dir, 2) && was_read(&dir, 10) && !was_read(&dir, 3));
-        assert!(!take_back(&dir, 2), "read notes can't be taken back");
+        assert_eq!(take_back(&dir, 2).unwrap(), Taken::ByBuilder, "read notes can't be taken back");
         assert!(claim(&dir).is_empty(), "each note is handed over once");
         forget(&dir, 2);
         assert!(!was_read(&dir, 2));
@@ -236,6 +322,35 @@ mod tests {
         std::fs::rename(dir.join("3.json"), dir.join("3.read.json")).unwrap();
         assert_eq!(left(&dir, &[]).unwrap(), [note("make it blue"), note("add a form")], "oldest first, the person's words without the answers");
         assert_eq!(claim(&dir)[0], "make it blue", "the hook still reads the hand-over text");
+    }
+
+    /// A hook or a correction that stopped half-way leaves the note in its in-between file: it was
+    /// never handed over, so the next run gets it, once, with the corrected words if they were in.
+    #[test]
+    fn a_note_caught_half_way_is_left_for_the_next_run() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = notes_dir(d.path());
+        let note = |text: &str| Left { text: text.into(), shown: text.into(), ..Left::default() };
+        for (id, text) in [(1, "being taken"), (2, "being corrected"), (3, "old words")] {
+            hand_over(&dir, id, text, Some(&note(text))).unwrap();
+        }
+        std::fs::rename(pending(&dir, 1), taking(&dir, 1)).unwrap();
+        assert_eq!(hold(&dir, 1).unwrap(), Taken::ByBuilder, "the hook has it, though it isn't marked read yet");
+        assert_eq!(hold(&dir, 2).unwrap(), Taken::Ours);
+        assert_eq!(hold(&dir, 3).unwrap(), Taken::Ours);
+        assert!(claim(&dir).is_empty(), "a held note can't be taken");
+        hand_over(&dir, 3, "new words", Some(&note("new words"))).unwrap();
+        assert_eq!(left(&dir, &[]).unwrap(), [note("being taken"), note("being corrected"), note("new words")]);
+    }
+
+    #[test]
+    fn a_note_the_hook_cant_read_goes_back_to_wait() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = notes_dir(d.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(pending(&dir, 1), b"{not json").unwrap();
+        assert!(claim(&dir).is_empty());
+        assert!(pending(&dir, 1).is_file() && !was_read(&dir, 1), "it still goes in after the turn");
     }
 
     #[test]

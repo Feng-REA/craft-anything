@@ -153,7 +153,10 @@ impl RunSet {
     /// pictures without treating an equal message from an earlier run as the same request.
     pub fn queued_user(&self, root: &Path) -> Option<feed::UserItem> {
         let (_, opts) = self.queue.iter().find(|(ws, _)| ws.root == root)?;
-        opts.shown.as_ref().map(|shown| feed::UserItem::new(shown.clone(), opts.shown_pictures.clone()))
+        opts.shown.as_ref().map(|shown| match opts.shown_edit.clone() {
+            Some(edit) => feed::UserItem::edited(shown.clone(), opts.shown_pictures.clone(), edit),
+            None => feed::UserItem::new(shown.clone(), opts.shown_pictures.clone()),
+        })
     }
 
     /// How many are waiting.

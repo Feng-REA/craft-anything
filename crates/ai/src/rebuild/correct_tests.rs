@@ -241,3 +241,67 @@ fn an_unread_follow_up_corrected_again_reaches_the_after_turn_message_as_a_corre
     let follow_up = Some(Edit { original: "Use drak mode".into(), delivery: EditDelivery::FollowUp });
     assert_eq!(read_notes(&rx), [("Use dark mode".to_string(), follow_up)]);
 }
+
+/// Something in the way of the hand-over file: a folder with files in it can't be renamed over,
+/// opened as a note or removed as a file, on any system and for any user.
+fn block(path: &std::path::Path) {
+    std::fs::create_dir_all(path.join("in-the-way")).unwrap();
+}
+
+/// A file that can't be taken isn't a missing one: the builder may still read the original, so the
+/// correction is refused and the note stays as it was everywhere (#2969 review).
+#[test]
+fn a_waiting_note_whose_file_cannot_be_taken_is_not_corrected_behind_the_builders_back() {
+    let (_d, ws) = project();
+    let run = bare_run(&ws);
+    let id = run.add_note("Make it bleu".into(), "Make it bleu".into(), Vec::new());
+    let dir = notes::notes_dir(&ws.inbox_dir());
+    let held = dir.join(format!("{id}.held.json"));
+    block(&held);
+    run.correct(Some(id), None, "Make it blue".into(), "Make it blue".into(), Vec::new()).unwrap_err();
+    let waiting = run.waiting();
+    assert_eq!((waiting[0].text.as_str(), waiting[0].edit.clone()), ("Make it bleu", None), "it waits as it was");
+    // Once nothing is in the way, the same correction works.
+    std::fs::remove_dir_all(&held).unwrap();
+    assert_eq!(run.correct(Some(id), None, "Make it blue".into(), "Make it blue".into(), Vec::new()).unwrap(), Corrected::Replaced { id });
+    assert_eq!(notes::claim(&dir), ["Make it blue"]);
+
+    // Taking back is the same: refused while the builder could still read it.
+    let id = run.add_note("Add tags".into(), "Add tags".into(), Vec::new());
+    let file = dir.join(format!("{id}.json"));
+    std::fs::remove_file(&file).unwrap();
+    block(&file);
+    assert!(run.unsend(id).is_none() && run.waiting().iter().any(|n| n.id == id), "it's still waiting, not in two places");
+}
+
+/// The corrected words can't be written: the note isn't lost, on disk or in the run, and the hook
+/// and a later run both still get it (#2969 review).
+#[test]
+fn a_correction_that_cannot_be_written_leaves_the_note_waiting() {
+    let (_d, ws) = project();
+    let dir = notes::notes_dir(&ws.inbox_dir());
+    let left = |text: &str| notes::Left { text: text.into(), shown: text.into(), ..Default::default() };
+    notes::hand_over(&dir, 1, "Make it bleu", Some(&left("Make it bleu"))).unwrap();
+    assert_eq!(notes::hold(&dir, 1).unwrap(), notes::Taken::Ours);
+    let file = dir.join("1.json");
+    block(&file);
+    notes::replace_held(&dir, 1, "Make it blue", &left("Make it blue")).unwrap_err();
+    assert!(dir.join("1.held.json").is_file(), "even when it can't go back, its words are kept");
+    std::fs::remove_dir_all(&file).unwrap();
+    assert_eq!(notes::take_left(&dir, true), [left("Make it bleu")]);
+}
+
+/// The hook takes the file before it reads it, so a correction that lands while the hook is at work
+/// is either all of what the builder gets or comes after it (#2969 review).
+#[test]
+fn a_note_the_hook_is_still_reading_is_corrected_with_a_follow_up() {
+    let (_d, ws) = project();
+    let run = bare_run(&ws);
+    let id = run.add_note("Make it bleu".into(), "Make it bleu".into(), Vec::new());
+    let dir = notes::notes_dir(&ws.inbox_dir());
+    std::fs::rename(dir.join(format!("{id}.json")), dir.join(format!("{id}.taking.json"))).unwrap();
+    assert!(run.unsend(id).is_none(), "the builder is getting it");
+    let fixed = run.correct(Some(id), None, "Make it blue".into(), "Make it blue".into(), Vec::new()).unwrap();
+    assert!(matches!(fixed, Corrected::FollowUp { .. }), "{fixed:?}");
+    assert_eq!(run.waiting()[0].text, "Make it bleu", "what the builder read isn't rewritten");
+}

@@ -582,13 +582,15 @@ impl RebuildRun {
     ///
     /// A note the builder hasn't read is replaced where it waits, so the hook and the after-turn
     /// path both hand over only the corrected words; the feed shows them as edited, with the
-    /// original kept. Its file is taken back first, the same single hand-over moment "take back"
-    /// uses, so either the correction wins or the builder already has the original, never a mix.
+    /// original kept. Its file is held first, the same single hand-over moment "take back" uses,
+    /// so either the correction wins or the builder already has the original, never a mix. When
+    /// the file can't be held or the corrected words can't be written, it's an error and the note
+    /// waits as it was.
     /// A waiting follow-up note stays a follow-up: it is rebuilt from the newest words, still
     /// quoting the original the builder read. When the builder has read it (or it isn't a
-    /// waiting note), the correction goes as a short follow-up note that says what changed, and nothing it already acted on is rewritten. That
-    /// needs the original's words: from the read note itself, else `original`; with neither, it's
-    /// refused and nothing changes.
+    /// waiting note), the correction goes as a short follow-up note that says what changed, and
+    /// nothing it already acted on is rewritten. That needs the original's words: from the read
+    /// note itself, else `original`; with neither, it's refused and nothing changes.
     pub fn correct(&self, id: Option<u64>, original: Option<&str>, text: String, shown: String, pictures: Vec<PathBuf>) -> Result<Corrected, ToolError> {
         use craft_anything_engine::feed::{Edit, EditDelivery};
         let mut original = original.map(str::to_string);
@@ -596,38 +598,32 @@ impl RebuildRun {
             let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
             let dir = notes::notes_dir(self.inbox.dir());
             if let Some(note) = notes.iter_mut().find(|n| n.id == id) {
-                let had_file = notes::take_back(&dir, id);
-                // No file and not read: its hand-over failed, so it waits only here, for after
-                // the turn. Either way the builder hasn't seen it.
-                if had_file || !notes::was_read(&dir, id) {
+                // No file: its hand-over failed, so it waits only here, for after the turn. The
+                // builder hasn't seen it either way.
+                let taken = notes::hold(&dir, id)?;
+                if taken != notes::Taken::ByBuilder {
+                    let mut fixed = note.clone();
                     // The first words stay the original through any number of corrections. A
                     // waiting follow-up still corrects words the builder did read: it stays a
                     // follow-up, rebuilt from the newest words, so the builder is still told
                     // to undo what it did for the wording it read.
-                    note.edit = Some(match note.edit.take() {
+                    fixed.edit = Some(match fixed.edit.take() {
                         Some(e) if e.delivery == EditDelivery::FollowUp => {
-                            note.text = notes::correction(&e.original, &text);
+                            fixed.text = notes::correction(&e.original, &text);
                             e
                         }
                         prior => {
-                            note.text = text;
+                            fixed.text = text;
                             Edit { original: prior.map_or_else(|| note.shown.clone(), |e| e.original), delivery: EditDelivery::Replaced }
                         }
                     });
-                    note.shown = shown;
-                    note.pictures = pictures;
-                    if had_file {
-                        let left = notes::Left {
-                            text: note.text.clone(),
-                            shown: note.shown.clone(),
-                            pictures: note.pictures.clone(),
-                            added: Some(note.added),
-                            edit: note.edit.clone(),
-                        };
-                        if let Err(e) = notes::hand_over(&dir, id, &note.hand_over_text(), Some(&left)) {
-                            log::warn!("The corrected note waits for the builder's turn to end: {}", e.message);
-                        }
+                    fixed.shown = shown;
+                    fixed.pictures = pictures;
+                    if taken == notes::Taken::Ours {
+                        // Written before the note changes here: if it can't be, both stay as they were.
+                        notes::replace_held(&dir, id, &fixed.hand_over_text(), &notes::Carried::from(&fixed).note)?;
                     }
+                    *note = fixed;
                     return Ok(Corrected::Replaced { id });
                 }
                 // The builder read this note's words, which may differ from the caller's copy.
@@ -649,16 +645,21 @@ impl RebuildRun {
         self.notes.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Take back a note the agent hasn't read yet; `None` once it has.
+    /// Take back a note the agent hasn't read yet; `None` once it has, or when its file can't be
+    /// taken back (the agent may still read it, so it stays waiting).
     pub fn unsend(&self, id: u64) -> Option<Note> {
         let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
         let i = notes.iter().position(|n| n.id == id)?;
         let dir = notes::notes_dir(self.inbox.dir());
         // Taking its file back first means the agent can't claim it after this.
-        if !notes::take_back(&dir, id) && notes::was_read(&dir, id) {
-            return None;
+        match notes::take_back(&dir, id) {
+            Ok(notes::Taken::Ours | notes::Taken::NoFile) => Some(notes.remove(i)),
+            Ok(notes::Taken::ByBuilder) => None,
+            Err(e) => {
+                log::warn!("Couldn't take a note back: {}", e.message);
+                None
+            }
         }
-        Some(notes.remove(i))
     }
 
     /// How many notes are still waiting for the agent.

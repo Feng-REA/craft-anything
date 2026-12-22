@@ -45,7 +45,11 @@ impl StandIns {
             let clean_room = opts.clean_room.unwrap_or(false);
             let feed = Arc::new(Mutex::new(feed::FeedLog::open(&ws)));
             if let Some(shown) = opts.shown {
-                feed.lock().unwrap_or_else(PoisonError::into_inner).push(feed::FeedItem::User(feed::UserItem::new(shown, opts.shown_pictures)));
+                let user = match opts.shown_edit {
+                    Some(edit) => feed::UserItem::edited(shown, opts.shown_pictures, edit),
+                    None => feed::UserItem::new(shown, opts.shown_pictures),
+                };
+                feed.lock().unwrap_or_else(PoisonError::into_inner).push(feed::FeedItem::User(user));
             }
             all.lock().unwrap_or_else(PoisonError::into_inner).push(Handle {
                 root: ws.root.clone(),
