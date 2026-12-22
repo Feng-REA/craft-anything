@@ -47,10 +47,10 @@ pub fn console_agent(backend: Option<&str>) -> String {
     backend.unwrap_or("AI").to_string()
 }
 
-/// The raw stream's name for a project's build.
+/// The raw stream's name for a project's build. The whole root is part of the name so two
+/// projects with the same folder name keep separate records.
 pub fn build_agent(root: &Path) -> String {
-    let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
-    format!("Build: {name}")
+    format!("Build: {}", root.display())
 }
 
 /// The stream's name as shown in the picker: only a project build's fixed `Build:` prefix is
@@ -278,6 +278,27 @@ mod tests {
         };
         assert_eq!(texts(&a), vec![(RawKind::Sent, "make it faster".into()), (RawKind::Received, "Snake game.".into())]);
         assert_eq!(texts(&b), vec![(RawKind::Received, "Notes app.".into())]);
+    }
+
+    #[test]
+    fn builds_with_the_same_folder_name_in_different_roots_keep_their_own_streams() {
+        let mut raw = RawStreams::default();
+        let (a, b) = (PathBuf::from("/p/one/snake"), PathBuf::from("/p/two/snake"));
+        record_runs(
+            &mut raw,
+            &[
+                (a.clone(), RunEvent::Agent(AgentEvent::TextDelta { text: "first".into() })),
+                (b.clone(), RunEvent::Agent(AgentEvent::TextDelta { text: "second".into() })),
+            ],
+        );
+        assert_ne!(build_agent(&a), build_agent(&b));
+        assert_eq!(raw.streams().count(), 2);
+        let texts = |root: &Path| {
+            raw.get_as(&build_agent(root), RawStreamOrigin::Build).map(|l| l.entries().map(|e| e.text.clone()).collect::<Vec<_>>()).unwrap_or_default()
+        };
+        assert_eq!(texts(&a), vec!["first".to_string()]);
+        assert_eq!(texts(&b), vec!["second".to_string()]);
+        assert_eq!(agent_label(&build_agent(&a), RawStreamOrigin::Build), "Build: /p/one/snake");
     }
 
     #[test]
