@@ -1023,10 +1023,11 @@ fn named_class(name: &str) -> Option<fn(char) -> bool> {
 }
 
 /// The bracket expression that starts after a `[` at `chars[start]`, and the index after its `]`.
-/// `None` when it has no closing `]` (the shell then reads the `[` as itself). A part it can't
-/// read exactly (an equivalence class `[=e=]`, a collating symbol `[.a.]`, an unknown class name,
-/// a reversed range) makes the whole expression match any character, since what it matches
-/// decides what the check looks at.
+/// `None` when where it ends isn't certain: no closing `]`, a `[:`, `[=` or `[.` without its end
+/// (shells then read that `[` and `:` as members, so `l[[:i]nk` matches `link`), an unknown class
+/// name, or a range that ends in `[`. Where the end is certain but a part can't be read exactly (a
+/// complete equivalence class `[=e=]` or collating symbol `[.a.]`, a reversed range), the whole
+/// expression matches any one character, since what it matches decides what the check looks at.
 fn bracket_class(chars: &[char], start: usize) -> Option<(WildcardPiece, usize)> {
     let mut i = start;
     let negated = matches!(chars.get(i), Some('!' | '^'));
@@ -1057,6 +1058,8 @@ fn bracket_class(chars: &[char], start: usize) -> Option<(WildcardPiece, usize)>
             let name: String = chars.get(name_start..j).unwrap_or_default().iter().collect();
             match (kind, named_class(&name)) {
                 (':', Some(class_fn)) => class.named.push(class_fn),
+                // Shells differ on an unknown name: some end the expression elsewhere.
+                (':', None) => return None,
                 _ => unsure = true,
             }
             i = j + 2;
@@ -1065,8 +1068,8 @@ fn bracket_class(chars: &[char], start: usize) -> Option<(WildcardPiece, usize)>
         if chars.get(i + 1) == Some(&'-') && chars.get(i + 2).is_some_and(|end| *end != ']') {
             let end = chars.get(i + 2).copied().unwrap_or(c);
             if end == '[' {
-                // A range ending in a class or symbol isn't read here.
-                unsure = true;
+                // A range ending in a class or symbol may end the expression elsewhere.
+                return None;
             } else if c <= end {
                 class.ranges.push((c, end));
             } else {
@@ -1096,8 +1099,11 @@ fn wildcard_matches(pattern: &str, name: &str) -> bool {
                     pat.push(piece);
                     i = next;
                 }
-                // Unclosed: the shell reads `[` as itself; any one character covers it.
-                None => pat.push(WildcardPiece::AnyOne),
+                // Where it ends isn't certain: the rest of the part may match anything.
+                None => {
+                    pat.push(WildcardPiece::Run);
+                    break;
+                }
             },
             c => pat.push(WildcardPiece::Literal(c)),
         }
@@ -2477,7 +2483,9 @@ mod tests {
         assert!(refused("cd l* && cat ../orig/file"));
         assert!(refused("cd /nowhere-at-all || cd l?nk; cat ../orig/file"));
         // Bracket expressions are read whole: named classes, a leading `]`, negation.
-        for command in ["cd l[[:alpha:]]nk && cat ../orig/file", "cd l[]i]nk && cat ../orig/file", "cd l[!x]nk && cat ../orig/file"] {
+        for command in
+            ["cd l[[:alpha:]]nk && cat ../orig/file", "cd l[]i]nk && cat ../orig/file", "cd l[!x]nk && cat ../orig/file", "cd l[[:i]nk && cat ../orig/file"]
+        {
             assert!(refused(command), "{command}");
         }
         // A folder the wildcard can't list now may be listable when it runs.
@@ -2515,7 +2523,9 @@ mod tests {
             assert!(!wildcard_matches(pattern, name), "{pattern} {name}");
         }
         // What isn't read exactly matches, since the check must not look away.
-        for pattern in ["l[[=i=]]nk", "l[[.i.]]nk", "l[[:bogus:]]nk", "l[z-a]nk", "l[!z-a]nk"] {
+        // sh and bash read a `[:`, `[=` or `[.` with no end as members (`l[[:i]nk` matches `link`);
+        // a range ending in `[` or an unknown class may end the expression elsewhere.
+        for pattern in ["l[[=i=]]nk", "l[[.i.]]nk", "l[[:bogus:]]nk", "l[z-a]nk", "l[!z-a]nk", "l[[:i]nk", "l[[=i]nk", "l[[.i]nk", "l[a-[:alpha:]]nk"] {
             assert!(wildcard_matches(pattern, "link"), "{pattern}");
         }
         // cmd matches `lnk.*` to a name with no extension; a POSIX shell doesn't.
