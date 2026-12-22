@@ -64,6 +64,8 @@ fn context_descriptors_decode() {
     assert_eq!(dm("_$s5shelf5localypyFMXX"), "anonymous descriptor shelf.local() -> Any");
     assert_eq!(dm("_$s5shelf5localypyF5InnerL_VMXX"), "anonymous descriptor Inner #1 in shelf.local() -> Any");
     assert_eq!(dm("$s4main1SV4Side33_0123456789ABCDEF0123456789ABCDEFLLOMXX"), "anonymous descriptor main.S.(Side in _0123456789ABCDEF0123456789ABCDEF)");
+    assert_eq!(dm("$s4main1fQryFQOMXX"), "anonymous descriptor <<opaque return type of main.f() -> some>>");
+    assert_eq!(dm("$s4main1xQrvpQOMXE"), "extension descriptor <<opaque return type of main.x : some>>");
 
     invalid("$s4main1SVMXM"); // a type is not a module
     invalid("$s4main1SVMnMXE"); // nor a descriptor a place to declare something in

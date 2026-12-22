@@ -1112,8 +1112,12 @@ impl<'a> D<'a> {
         }
         let (prefix, context) = match self.next()? {
             b'M' => ("module descriptor", self.witness_module()?),
-            b'E' => ("extension descriptor", self.pop_context()?),
-            b'X' => ("anonymous descriptor", self.pop_context()?),
+            letter @ (b'E' | b'X') => {
+                let prefix = if letter == b'E' { "extension descriptor" } else { "anonymous descriptor" };
+                // The declaration of an opaque result type can be one too.
+                let opaque = self.pop_if(|n| matches!(n, N::OpaqueDecl(_)));
+                (prefix, if let Some(decl) = opaque { decl } else { self.pop_context()? })
+            }
             _ => return Err("unsupported context descriptor".into()),
         };
         if matches!(context, N::Bound { .. }) {
