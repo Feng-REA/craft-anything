@@ -30,6 +30,72 @@ pub fn fat_slices(data: &[u8]) -> Result<Vec<FatSlice>, FormatError> {
 #[path = "macho_legacy.rs"]
 mod legacy;
 
+/// What `LC_DYLD_CHAINED_FIXUPS` says about the pointers in the data of an image. They are packed
+/// words (a target or the number of an import, the way to the next pointer, flags) that only
+/// this format tells apart; the layouts are in Apple's `<mach-o/fixup-chains.h>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainedFixups {
+    /// `DYLD_CHAINED_PTR_*`; 0 when no segment has a pointer, `None` when the table can't be read.
+    pub pointer_format: Option<u16>,
+    /// The command's payload in the whole file.
+    pub offset: u64,
+    pub size: u32,
+}
+
+/// What a packed pointer stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackedPointer {
+    /// The number of an entry in the image's import table.
+    Import(u64),
+    Address(u64),
+}
+
+/// `None` for the formats of 32-bit images, kernel collections and shared caches.
+fn unpack(format: u16, image_base: u64, word: u64) -> Option<PackedPointer> {
+    let arm64e = match format {
+        2 | 6 => false,
+        1 | 7 | 9 | 10 | 12 => true,
+        _ => return None,
+    };
+    if (word >> if arm64e { 62 } else { 63 }) & 1 != 0 {
+        return Some(PackedPointer::Import(word & if matches!(format, 2 | 6 | 12) { 0xff_ffff } else { 0xffff }));
+    }
+    // The top bit of an arm64e word marks a signed pointer: 32 bits from the base.
+    let signed = word >> 63 != 0;
+    let target = word
+        & match (arm64e, signed) {
+            (false, _) => 0xf_ffff_ffff,
+            (true, false) => 0x7ff_ffff_ffff,
+            (true, true) => 0xffff_ffff,
+        };
+    let from_base = signed || matches!(format, 6 | 7 | 9 | 12);
+    Some(PackedPointer::Address(if from_base { image_base.wrapping_add(target) } else { target }))
+}
+
+fn chained_format(data: &[u8], start: u32, size: u32) -> Option<u16> {
+    let payload = Reader::new(data.get(start as usize..)?.get(..size as usize)?);
+    // The starts come after the 28 bytes of the header.
+    let starts = payload.u32_le(4).filter(|&at| at >= 28)? as usize;
+    let segments = payload.u32_le(starts)? as usize;
+    if segments > MAX_CMDS {
+        return None;
+    }
+    let mut format = 0;
+    for i in 0..segments {
+        let segment = payload.u32_le(starts.checked_add(4 + i * 4)?)? as usize;
+        if segment == 0 {
+            continue;
+        }
+        let named = payload.u16_le(starts.checked_add(segment)?.checked_add(6)?)?;
+        // The system doesn't load an image whose segments name different formats.
+        if named == 0 || (format != 0 && named != format) {
+            return None;
+        }
+        format = named;
+    }
+    Some(format)
+}
+
 #[derive(Debug, Clone)]
 struct MSection {
     sectname: String,
@@ -194,6 +260,12 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
             }
             0x8000_0034 => {
                 b.info.insert("fixups".into(), "chained fixups".into());
+                let (start, size) = (r.u32_le(pos + 8).unwrap_or(0), r.u32_le(pos + 12).unwrap_or(0));
+                let pointer_format = chained_format(data, start, size);
+                if pointer_format.is_none() {
+                    b.warnings.push("the description of the packed pointers (LC_DYLD_CHAINED_FIXUPS) can't be read".into());
+                }
+                b.chained_fixups = Some(ChainedFixups { pointer_format, offset: b.slice_offset.saturating_add(u64::from(start)), size });
             }
             0x22 | 0x8000_0022 => {
                 b.info.insert("fixups".into(), "dyld info (rebase/bind opcodes)".into());
@@ -301,6 +373,76 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
         "segments": segments.iter().map(|s| json!({"name": s.name, "vmaddr": format!("{:#x}", s.vmaddr), "fileoff": s.fileoff})).collect::<Vec<_>>(),
         "sections": sections.iter().map(|s| json!({"name": s.sectname, "type": s.flags & 0xff, "flags": format!("{:#x}", s.flags)})).collect::<Vec<_>>(),
     });
+}
+
+/// Gives `each` the address and the target of every packed pointer into this image. The chains
+/// are followed from their starts, because nothing else tells a pointer from a number beside it
+/// that would unpack to an address. Pointers to other libraries' symbols are left out.
+///
+/// False when some weren't read: a format of kernels and 32-bit images, damaged chains, or more
+/// than `max` pointers and pages.
+pub fn chained_pointers(data: &[u8], b: &Binary, fixups: ChainedFixups, max: usize, mut each: impl FnMut(u64, u64)) -> bool {
+    let Some(format) = fixups.pointer_format else { return false };
+    // The mask of the distance to the next pointer (from bit 51), and the unit it counts in.
+    let (distance, unit) = match format {
+        0 => return true,
+        2 | 6 => (0xfff, 4),
+        1 | 9 | 12 => (0x7ff, 8),
+        7 | 10 => (0x7ff, 4),
+        _ => return false,
+    };
+    let part = |offset: u64, size: u64| -> Option<Reader<'_>> {
+        let end = offset.checked_add(size)?;
+        data.get(usize::try_from(offset).ok()?..usize::try_from(end).ok()?).map(Reader::new)
+    };
+    let Some(payload) = part(fixups.offset, u64::from(fixups.size)) else { return false };
+    let Some(starts) = payload.u32_le(4).map(|v| v as usize) else { return false };
+    let Some(segments) = payload.u32_le(starts).map(|v| v as usize) else { return false };
+    let mut complete = true;
+    let mut left = max;
+    for i in 0..segments.min(MAX_CMDS) {
+        let Some(info) = payload.u32_le(starts.saturating_add(4 + i * 4)).map(|v| v as usize) else { return false };
+        if info == 0 {
+            continue;
+        }
+        let info = starts.saturating_add(info);
+        // The table's own size bounds its page starts.
+        let table = payload.u32_le(info).and_then(|size| payload.slice(info, size as usize)).map(Reader::new);
+        let Some(table) = table else { return false };
+        let (Some(page_size), Some(offset), Some(pages)) = (table.u16_le(4).map(usize::from), table.u64_le(8), table.u16_le(20)) else { return false };
+        let addr = b.image_base.wrapping_add(offset);
+        let Some(bytes) = b.segments.get(i).filter(|s| s.addr == addr).and_then(|s| part(s.file_offset, s.file_size)) else {
+            complete = false;
+            continue;
+        };
+        for page in 0..usize::from(pages) {
+            let Some(first) = table.u16_le(22 + page * 2) else {
+                complete = false;
+                break;
+            };
+            let Some(rest) = left.checked_sub(1) else { return false };
+            left = rest;
+            // A page without pointers has no start. One with several starts (the top bit) is for
+            // 32-bit images only, and is outside the page here.
+            let mut next = (first != 0xffff).then_some(usize::from(first));
+            while let Some(at) = next {
+                let Some(rest) = left.checked_sub(1) else { return false };
+                left = rest;
+                let slot = (page * page_size).saturating_add(at);
+                // A chain ends in the page it starts in.
+                let Some(raw) = bytes.u64_le(slot).filter(|_| at < 0x8000 && at + 8 <= page_size) else {
+                    complete = false;
+                    break;
+                };
+                if let Some(PackedPointer::Address(to)) = unpack(format, b.image_base, raw) {
+                    each(addr.wrapping_add(slot as u64), to);
+                }
+                let step = ((raw >> 51) & distance) as usize * unit;
+                next = (step != 0).then_some(at + step);
+            }
+        }
+    }
+    complete
 }
 
 // ---------------------------------------------------------------------------------------------

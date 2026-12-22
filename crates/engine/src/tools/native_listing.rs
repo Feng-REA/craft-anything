@@ -432,7 +432,9 @@ fn native_strings_browse(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     if let Some(a) = filter {
         b = b.location(Location::address(a));
     }
-    b = b.limitation(Limitation::new("data_sections_only", "strings are read from data sections; text built at run time or stored compressed isn't listed"));
+    b = b
+        .limitation(Limitation::new("data_sections_only", "strings are read from data sections; text built at run time or stored compressed isn't listed"))
+        .limitations(data_pointers_limitation(&st.prog.limitations));
     Ok(ToolOutput::evidence(b.build()?))
 }
 
@@ -569,6 +571,11 @@ fn xref_limit_limitation(limitations: &[(String, String)]) -> Option<Limitation>
     limitations.iter().find(|(code, _)| code == "xref_limit").map(|(code, message)| Limitation::new(code.clone(), message.clone()))
 }
 
+/// Says that references from tables in the program's data may be missing.
+pub(super) fn data_pointers_limitation(limitations: &[(String, String)]) -> Option<Limitation> {
+    limitations.iter().find(|(code, _)| code == "data_pointers_incomplete").map(|(code, message)| Limitation::new(code.clone(), message.clone()))
+}
+
 fn native_strings_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SearchParams = parse_params(params)?;
     select_document(ctx, &p.document)?;
@@ -599,7 +606,8 @@ fn native_strings_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         .result(json!({"matches": items, "total": rows.len()}))
         .summary(format!("{} strings match \"{}\".", rows.len(), p.pattern))
         .coverage(cov)
-        .limitation(Limitation::new("data_sections_only", "only strings stored in the file are searched (absence is not proof)"));
+        .limitation(Limitation::new("data_sections_only", "only strings stored in the file are searched (absence is not proof)"))
+        .limitations(data_pointers_limitation(&st.prog.limitations));
     let xref_limit = xref_limit_limitation(&st.prog.limitations);
     let analysis_capped = xref_limit.is_some();
     if let Some(l) = xref_limit {
@@ -680,6 +688,7 @@ fn native_xrefs_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         .coverage(cov)
         .location(Location::address(a))
         .limitation(Limitation::new("static_references", "references made through computed pointers at run time are not seen"))
+        .limitations(data_pointers_limitation(&st.prog.limitations))
         .build()?;
     Ok(ToolOutput::evidence(e))
 }
@@ -927,6 +936,31 @@ mod tests {
             second_page["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "xref_limit"),
             "the analysis limit reaches a page whose row isn't display-capped: {second_page}"
         );
+    }
+
+    /// Every answer that counts the uses of an address says when pointers in the data weren't read.
+    #[test]
+    fn unread_data_pointers_reach_every_list_of_references() {
+        // One more load command: packed pointers whose description has no bytes.
+        let mut image = tk::macho64();
+        let word = |o: usize| u32::from_le_bytes(image[o..o + 4].try_into().unwrap());
+        let (count, size) = (word(16), word(20));
+        image[16..20].copy_from_slice(&(count + 1).to_le_bytes());
+        image[20..24].copy_from_slice(&(size + 16).to_le_bytes());
+        let command = [0x8000_0034u32, 16, 0x1800, 0].map(u32::to_le_bytes).concat();
+        image[32 + size as usize..][..16].copy_from_slice(&command);
+        let (e, whole) = (engine_with("prog", &image), engine_with("prog", &tk::macho64()));
+        for (tool, params) in [
+            ("native_xrefs_list", json!({"address": format!("{:#x}", tk::MACHO_BASE + tk::MACHO_TEXT_OFF)})),
+            ("native_function_callers_list", json!({"function": "_helper"})),
+            ("native_function_references_list", json!({"function": "_helper", "direction": "incoming"})),
+            ("native_strings_browse", json!({})),
+            ("native_strings_find", json!({"pattern": tk::HELLO})),
+        ] {
+            let said = |e| call(e, tool, params.clone())["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "data_pointers_incomplete");
+            assert!(said(&e), "{tool}");
+            assert!(!said(&whole), "{tool}");
+        }
     }
 
     #[test]

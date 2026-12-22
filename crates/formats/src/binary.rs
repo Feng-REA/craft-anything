@@ -258,6 +258,9 @@ pub struct Binary {
     /// Function entry points the container lists (Mach-O function starts, PE unwind table).
     #[serde(with = "hex_addr::vec")]
     pub function_starts: Vec<u64>,
+    /// Mach-O: how the pointers in this image's data are packed, when they are.
+    #[serde(skip)]
+    pub chained_fixups: Option<crate::macho::ChainedFixups>,
     pub mitigations: Mitigations,
     /// Format facts as strings: interpreter, soname, build id, uuid, PDB path, subsystem…
     pub info: BTreeMap<String, String>,
@@ -309,6 +312,7 @@ impl Binary {
             relocation_count: 0,
             import_slots: Vec::new(),
             function_starts: Vec::new(),
+            chained_fixups: None,
             mitigations: Mitigations::default(),
             info: BTreeMap::new(),
             details: serde_json::Value::Null,
