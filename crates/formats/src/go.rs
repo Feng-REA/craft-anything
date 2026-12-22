@@ -275,12 +275,6 @@ pub fn inspect(data: &[u8], architecture: Option<&str>) -> Result<GoReport, Form
         text_va = b.sections.iter().find(|s| s.name == ".text" && s.alloc).map(|s| s.addr);
     }
     let mut pclntab = find_pclntab(&file, body, container, text_va, &mut warnings);
-    let mut per_pkg: BTreeMap<String, usize> = BTreeMap::new();
-    if let Some(p) = &pclntab {
-        for f in &p.functions {
-            *per_pkg.entry(package_of(&f.name)).or_default() += 1;
-        }
-    }
     if let Some(p) = pclntab.as_mut().filter(|_| ours.is_some()) {
         if p.text_start_source == "text-section" {
             p.text_start_source = "object-file";
@@ -288,6 +282,12 @@ pub fn inspect(data: &[u8], architecture: Option<&str>) -> Result<GoReport, Form
             p.functions.clear();
             p.truncated = true;
             warnings.push("the function table has no addresses before the file is linked, so its functions are left out".into());
+        }
+    }
+    let mut per_pkg: BTreeMap<String, usize> = BTreeMap::new();
+    if let Some(p) = &pclntab {
+        for f in &p.functions {
+            *per_pkg.entry(package_of(&f.name)).or_default() += 1;
         }
     }
     let mut packages: Vec<GoPackage> = per_pkg.into_iter().map(|(package, functions)| GoPackage { package, functions }).collect();
@@ -998,6 +998,15 @@ mod tests {
             assert!(table.warnings.is_empty());
             assert!(table.functions.iter().enumerate().all(|(i, f)| f.name == "main.shared" && f.entry == 0x1000 + i as u64));
         }
+    }
+
+    #[test]
+    fn an_object_file_has_no_packages_of_the_functions_it_leaves_out() {
+        let mut elf = fx::go_elf();
+        assert!(!inspect(&elf, None).unwrap().packages.is_empty());
+        elf[16] = 1; // the same as an object file, whose table can't have the final addresses
+        let r = inspect(&elf, None).unwrap();
+        assert!(r.pclntab.is_some_and(|p| p.functions.is_empty()) && r.packages.is_empty());
     }
 
     #[test]

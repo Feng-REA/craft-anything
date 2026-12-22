@@ -665,7 +665,9 @@ fn native_call_site_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
         (_, _, Some(Flow::IndirectCall { slot: Some(s) } | Flow::IndirectJump { slot: Some(s) })) => {
             ("resolved", vec![json!({"slot": hex(s), "name": name_of(t, &st.prog, s), "pointer_value": st.img.pointer_at(s).map(hex)})], vec![])
         }
-        (_, _, Some(Flow::IndirectCall { slot: None } | Flow::IndirectJump { slot: None })) if insn.as_ref().is_some_and(|i| i.is_unresolved_branch()) => {
+        (_, _, Some(Flow::IndirectCall { slot: None } | Flow::IndirectJump { slot: None }))
+            if insn.as_ref().is_some_and(|i| i.is_unresolved_branch() || st.img.is_unresolved(a, i.len as usize)) =>
+        {
             ("unresolved", vec![], vec![Limitation::new(RELOCATIONS_NOT_FOLLOWED.0, RELOCATIONS_NOT_FOLLOWED.1)])
         }
         (_, _, Some(Flow::IndirectCall { slot: None } | Flow::IndirectJump { slot: None })) => (
@@ -963,5 +965,12 @@ mod tests {
         let r_reg = call(&e_reg, "native_call_site_resolve", json!({"address": format!("{site:#x}")}));
         assert_eq!(r_reg["result"]["status"], "unresolved");
         assert_eq!(r_reg["result"]["targets"], json!([]));
+        assert_eq!(r_reg["limitations"][0]["code"], "indirect_target_unknown");
+
+        // The same instruction in an object file, with a relocation we don't know: no matter of running it.
+        let unknown = tk::object_file::Relocation { section: 0, at: 2, kind: 5, symbol: 0, addend: 0 };
+        let object = tk::object_file::elf(62, &[(".text", 6, &[0xff, 0x15, 0, 0, 0, 0, 0xc3])], &[("f", Some(0), 0)], &[unknown]);
+        let r = call(&engine_with("f.o", &object), "native_call_site_resolve", json!({"address": "0x0"}));
+        assert_eq!((&r["result"]["status"], &r["limitations"][1]["code"]), (&json!("unresolved"), &json!("relocations_not_followed")), "{r}");
     }
 }

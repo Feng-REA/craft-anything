@@ -150,15 +150,28 @@ impl Image {
     /// In an object file a number is an address only where a relocation says so, and what we can't
     /// fill in is no address either.
     fn check_addresses(&self, insn: &mut Insn) {
-        let (start, end) = (insn.addr, insn.end());
-        let fixups = self.bin.fixups_in(start, insn.len as usize);
+        let (start, end, len) = (insn.addr, insn.end(), insn.len as usize);
+        let fixups = self.bin.fixups_in(start, len);
         let unknown = |f: &Fixup| f.holds == Holds::Unknown || f.addr < start || f.end() > end;
         if fixups.iter().any(unknown) {
             // An immediate is the last field of its instruction.
             let last = fixups.iter().any(|f| unknown(f) && f.end() >= end);
-            hide_addresses(insn, last);
+            let number = insn.ops.iter().any(|op| matches!(op, Op::Imm(_)));
+            hide_addresses(insn, last, fixups.iter().any(|f| unknown(f) && (f.end() < end || !number)));
         }
         if self.mode.is_some_and(Mode::is_x86) {
+            let bytes = self.read_linked(start, len).unwrap_or_default();
+            // An operand that counts from the instruction has the distance in it.
+            let near = |a: u64| bytes.windows(4).any(|field| field == (a.wrapping_sub(end) as u32).to_le_bytes());
+            let given = |a: u64| fixups.iter().any(|f| f.holds == Holds::Address && f.value == a);
+            for op in &mut insn.ops {
+                if let Op::Mem(m) = op
+                    && m.addr.take_if(|a| !near(*a) && !given(*a)).is_some()
+                    && let Flow::IndirectCall { slot } | Flow::IndirectJump { slot } = &mut insn.flow
+                {
+                    *slot = None;
+                }
+            }
             let address = fixups.iter().find(|f| f.holds == Holds::Address && f.end() == end).map(|f| f.value);
             let of = |op: &Op| match op {
                 Op::Mem(m) => m.addr,
@@ -181,16 +194,22 @@ impl Image {
 }
 
 /// Say `UNRESOLVED` where the instruction has a placeholder for an address. `last`: also where that is
-/// an immediate.
-fn hide_addresses(insn: &mut Insn, last: bool) {
+/// an immediate. `offset`: also where a memory operand adds it to a register.
+fn hide_addresses(insn: &mut Insn, last: bool, offset: bool) {
     insn.refs.clear();
     let text = &mut insn.operands;
     for op in &mut insn.ops {
         match op {
-            Op::Mem(m) if m.addr.is_some() || m.base.is_none() => {
-                (m.addr, m.base, m.disp) = (None, Some(UNRESOLVED.into()), 0);
+            Op::Mem(m) if offset || m.addr.is_some() || m.base.is_none() => {
+                let registers = m.base.is_some() || m.index.is_some();
+                let base = m.base.take().map_or(UNRESOLVED.into(), |base| format!("{base} + {UNRESOLVED}"));
+                (m.addr, m.base, m.disp) = (None, Some(base), 0);
                 if let (Some(from), Some(to)) = (text.find('['), text.rfind(']')) {
-                    text.replace_range(from + 1..to.max(from + 1), UNRESOLVED);
+                    if registers {
+                        text.insert_str(to, &format!(" + {UNRESOLVED}"));
+                    } else {
+                        text.replace_range(from + 1..to.max(from + 1), UNRESOLVED);
+                    }
                 }
             }
             Op::Imm(_) if !last => {}

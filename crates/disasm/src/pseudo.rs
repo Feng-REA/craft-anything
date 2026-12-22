@@ -795,7 +795,8 @@ impl Lifter<'_> {
                     if self.calls.len() < 512 {
                         self.calls.insert(name.clone());
                     }
-                    let args = self.reg_args(&defs, &mut dead, 0);
+                    let arity = self.prog.import_slots.get(target).and_then(|s| crate::arity::import_arity(&s.name));
+                    let args = self.reg_args(&defs, &mut dead, arity.unwrap_or(0));
                     stmt = Some(format!("return {name}({}); /* tail call */", args.join(", ")));
                 }
                 (_, Flow::Jump { .. } | Flow::Cond { .. } | Flow::Stop) => {

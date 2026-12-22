@@ -226,6 +226,17 @@ fn an_address_we_cannot_tell_is_left_out() {
     assert!(start as usize > near.len());
     let (_, p) = analyze(with_beta(&beta, &[], &[ext, alpha, Relocation { section: 0, at: start + 15, ..ext }]));
     assert_eq!(callees(&p), [ext_callee, (Some("alpha".to_string()), false, false)]);
+
+    // A place behind the start of `ext` that is added to a register: mov eax, [rdi + rsi * 4 + …]; ldr w0, [x8, …]
+    let x64 = (62, vec![0x8b, 0x84, 0xb7, 0, 0, 0, 0, 0xc3], 3, 11);
+    let arm64 = (183, u32s(&[0xb940_0100, 0xd65f_03c0]), 0, 285);
+    for (machine, code, at, kind) in [x64, arm64] {
+        let symbols = [("beta", Some(0), 0), ("ext", None, 0)];
+        let (img, p) = analyze(object_file::elf(machine, &[(".text", 6, &code)], &symbols, &[to(0, at, kind, 2, 16)]));
+        let beta = p.function_by_name("beta").unwrap();
+        let (text, code) = (p.instructions(&img, beta, true)[0].text(), lift(&img, &p, beta, &|_| None).text);
+        assert!(text.ends_with(" + unresolved]") && code.contains(" + unresolved"), "{text}: {code}");
+    }
 }
 
 #[test]
@@ -242,6 +253,11 @@ fn a_jump_to_another_file_is_a_call() {
         // Pseudo-C shows no call where a conditional jump leaves the function, linked or not.
         assert!(code.contains("ext(") || name == "je", "{name}: {code}");
     }
+    // What a function of the C library takes is passed on.
+    let symbols = [("beta", Some(0), 0), ("puts", None, 0)];
+    let (img, p) = analyze(object_file::elf(62, &[(".text", 6, &[0xe9, 0, 0, 0, 0])], &symbols, &[Relocation { section: 0, symbol: 2, ..jump(1, 4, -4) }]));
+    let code = lift(&img, &p, p.function_by_name("beta").unwrap(), &|_| None).text;
+    assert!(code.contains("return puts(rdi);"), "{code}");
 }
 
 #[test]
@@ -277,6 +293,12 @@ fn a_number_is_an_address_only_where_a_relocation_says_so() {
     let beta = p.function_by_name("beta").unwrap();
     let refs: Vec<_> = p.instructions(&img, beta, false).into_iter().map(|i| i.refs).collect();
     assert_eq!(refs, [vec![data], vec![0], vec![]]);
+
+    // zero: ret. beta: mov eax, [0]; call [0]; lea rax, [rip + zero]; ret. Only the last counts from itself.
+    let code = [&[0xc3, 0x8b, 4, 0x25, 0, 0, 0, 0, 0xff, 0x14, 0x25, 0, 0, 0, 0, 0x48, 0x8d, 5][..], &u32s(&[22u32.wrapping_neg()]), &[0xc3]].concat();
+    let (_, p) = analyze(object_file::elf(62, &[(".text", 6, &code)], &[("zero", Some(0), 0), ("beta", Some(0), 1)], &[]));
+    let from: Vec<_> = p.xrefs_to[&0].iter().map(|x| x.from).collect();
+    assert_eq!((from, callees(&p)), (vec![15], vec![(None, false, true)]));
 
     // mov edi, (behind 2 GiB of zeros), as a number and as one that is widened by its sign; ret
     let code = [0xbf, 0, 0, 0, 0, 0xbf, 0, 0, 0, 0, 0xc3];

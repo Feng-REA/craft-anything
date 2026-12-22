@@ -1628,6 +1628,12 @@ mod tests {
             let v = call(&engine(), "app_builds_line_up", json!({"left": old, "right": build("new.o", calls)}));
             assert_eq!(pair(&v, "beta")["body"], body, "{v}");
         }
+        // What stands where the linker puts an address says nothing about the function.
+        let mut bytes = craft_anything_testkit::object_file::two_functions(["ext", "alpha"]);
+        let call_ext = bytes.windows(6).position(|w| w == [0xe8, 0, 0, 0, 0, 0xe8]).unwrap();
+        bytes[call_ext + 2] = 2;
+        let v = call(&engine(), "app_builds_line_up", json!({"left": old, "right": temp_file("new.o", &bytes)}));
+        assert_eq!(pair(&v, "beta")["body"], "same_apart_from_addresses", "{v}");
     }
 
     #[test]
