@@ -129,6 +129,13 @@ fn padding_and_data_behind_a_function_do_not_become_part_of_it() {
     // Padding that looks like `vldr s0, [pc]` loads nothing.
     let (_, prog) = analyze(Mode::A32, a32(&[call | 0x3e, 0xed9f_0a00, ret, ret, ret]), &[0, 8]);
     assert!(!prog.xrefs_from.contains_key(&(BASE + 4)));
+    // What the function loads itself stays data when such padding seems to load it, too: ldr r0, [pc, #12]; beq to
+    // the mov; beq to the padding; bx lr; mov r1, #1; what is loaded; bx lr; vldr s0, [pc, #-16]; the next function.
+    let (_, prog) = analyze(Mode::A32, a32(&[0xe59f_000c, 0x0a00_0001, 0x0a00_0003, ret, 0xe3a0_1001, 0xe3a0_1002, ret, 0xed1f_0a04, ret]), &[0, 32]);
+    assert_eq!(prog.functions[&BASE].size(), 20, "{:?}", prog.functions[&BASE].blocks);
+    // What only the padding seems to load isn't data: beq to the mov; bl; vldr s0, [pc, #4]; the next function; mov r1, #1; bx lr.
+    let (_, prog) = analyze(Mode::A32, a32(&[0x0a00_0002, call | 0x3e, 0xed9f_0a01, ret, 0xe3a0_1001, ret]), &[0, 12]);
+    assert_eq!(prog.functions[&BASE].size(), 16, "{:?}", prog.functions[&BASE].blocks);
     // A word next to those of A32's `udf` is none.
     assert_eq!(analyze(Mode::A32, a32(&[0xf7f0_00f0, ret]), &[0]).1.functions[&BASE].undecoded, 1);
     // What compilers put where a program must not go on ends the function, and is known.

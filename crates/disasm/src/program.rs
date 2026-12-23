@@ -927,8 +927,9 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     let first = first_real(img, entry);
     while let Some(start) = work.pop() {
         let mut a = start;
-        // Instructions the decoder doesn't know (true), and padding behind them.
-        let mut gap: Vec<(u64, bool)> = Vec::new();
+        // Instructions the decoder doesn't know (true), and padding behind them. The address is what only
+        // that one loads.
+        let mut gap: Vec<(u64, bool, Option<u64>)> = Vec::new();
         recent.clear();
         consts.reset();
         loop {
@@ -938,7 +939,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
             }
             if data.contains(&a) {
                 // Another way to it, which stops here.
-                gap.push((a, true));
+                gap.push((a, true, None));
                 break;
             }
             if a != start && literals.contains(&a) {
@@ -971,17 +972,22 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     break;
                 }
                 if !gap.is_empty() && may_be_padding(i) {
-                    gap.push((a, false));
+                    gap.push((a, false, None));
                 } else {
                     sc.undecoded.extend(gap.drain(..).filter(|g| g.1).map(|g| g.0));
                 }
             } else if gap.len() < MAX_UNDECODED_RUN && may_hold_code(img, ctx.mode, a) {
-                gap.push((a, true));
+                gap.push((a, true, None));
             } else {
                 break;
             }
             let Some(mut ins) = decoded else { break };
-            literals.extend(literal_read(ctx.mode, &ins));
+            if let Some(literal) = literal_read(ctx.mode, &ins)
+                && literals.insert(literal)
+                && let Some(last) = gap.last_mut()
+            {
+                last.2 = Some(literal);
+            }
             if ctx.mode == Mode::A64 {
                 consts.apply(&mut ins);
             }
@@ -1101,11 +1107,13 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
         while let (Some(x), Some(first), Some(last)) = (sc.xrefs.last(), gap.first(), gap.last())
             && (first.0..=last.0).contains(&x.from)
         {
-            literals.remove(&x.to);
             sc.xrefs.pop();
         }
-        for (a, unknown) in gap {
+        for (a, unknown, literal) in gap {
             sc.insns.remove(&a);
+            if let Some(literal) = literal {
+                literals.remove(&literal);
+            }
             if unknown {
                 data.insert(a);
             }
