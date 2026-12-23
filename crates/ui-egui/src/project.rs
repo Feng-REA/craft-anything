@@ -1006,9 +1006,10 @@ impl CraftApp {
         self.act("project_questions_set", serde_json::json!({"project": root, "mode": mode}), tr("Choose what the builder's questions get"));
     }
 
-    /// Start the finished game or app (project_play: its own window, no console behind it).
+    /// Start the finished game or app on this computer (project_play with `on: "computer"`).
     pub fn play(&mut self, ws: &Workspace) {
-        self.act("project_play", serde_json::json!({"project": ws.root}), tr("Start it"));
+        let job = self.act("project_play", serde_json::json!({"project": ws.root, "on": "computer"}), tr("Start it"));
+        self.android_play_job = Some(job);
     }
 
     /// Install and start the built Android debug APK on a device (`project_play` with `on: "android"`).
@@ -1023,7 +1024,8 @@ impl CraftApp {
         if let (Some(dev), Some(obj)) = (device, params.as_object_mut()) {
             obj.insert("device".into(), serde_json::json!(dev));
         }
-        self.act("project_play", params, tr("Run on Android"));
+        let job = self.act("project_play", params, tr("Run on Android"));
+        self.android_play_job = Some(job);
     }
 
     pub fn thumb_ready(&mut self, path: PathBuf, image: Option<egui::TextureHandle>) {
@@ -1856,12 +1858,21 @@ fn outcome_words(kinds: &KindRegistry, ws: &Workspace) -> KindWords {
     kinds.detect(&m.request, &m.target, &m.stack).map_or_else(|| AppKind.words(), |k| k.words())
 }
 
-/// The button that shows the result ("Play the game", "Run on Android"); starts only on this click.
+/// The button that shows the result ("Play the game", "Open", "Run on Android"); starts only on this click.
 fn outcome_button(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, size: theme::ControlSize, wide: bool) {
     let Some(o) = outcome(app) else { return };
     let (label, icon) = match o {
         Outcome::Android => ("Run on Android", "play"),
-        Outcome::Site | Outcome::Program => {
+        Outcome::Program => {
+            let w = outcome_words(&app.kinds, ws);
+            if w.button == "Run on Android" {
+                let desktop = AppKind.words();
+                (desktop.button, desktop.icon)
+            } else {
+                (w.button, w.icon)
+            }
+        }
+        Outcome::Site => {
             let w = outcome_words(&app.kinds, ws);
             (w.button, w.icon)
         }

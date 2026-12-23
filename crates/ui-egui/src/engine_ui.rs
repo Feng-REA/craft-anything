@@ -74,30 +74,42 @@ impl CraftApp {
     }
 
     /// Look for the Android SDK again (in the background, through `engines_android_sdk_check`;
-    /// skipped while a look is running). A failed look shows as "none found".
+    /// skipped while a look is running). A failed look reports an error instead of caching "none found".
     pub fn refresh_android_sdk(&mut self) {
         if self.android_sdk_checking {
             return;
         }
         self.android_sdk_checking = true;
+        self.android_sdk_error = None;
         let generation = self.android_sdk_generation;
         let engine = self.engine.clone();
-        self.jobs.spawn("Look for the Android SDK", false, move |j| {
+        let job = self.jobs.spawn("Look for the Android SDK", false, move |j| {
             let opts = CallOptions::new(Caller::Ui).with_cancel(j.cancel.clone());
-            let facts = match engine.call("engines_android_sdk_check", serde_json::json!({}), opts) {
-                Ok(out) => AndroidSdkFacts::from_result(out.to_json().get("result").unwrap_or(&serde_json::Value::Null)),
-                Err(_) => AndroidSdkFacts::default(),
+            let result = match engine.call("engines_android_sdk_check", serde_json::json!({}), opts) {
+                Ok(out) => Ok(AndroidSdkFacts::from_result(out.to_json().get("result").unwrap_or(&serde_json::Value::Null))),
+                Err(e) => Err(e.for_people()),
             };
-            Ok(Done::AndroidSdk { generation, facts })
+            Ok(Done::AndroidSdk { generation, result })
         });
+        self.android_sdk_job = Some(job);
     }
 
-    pub fn android_sdk_found(&mut self, generation: u64, facts: AndroidSdkFacts) {
+    pub fn android_sdk_found(&mut self, generation: u64, result: Result<AndroidSdkFacts, String>) {
         if generation != self.android_sdk_generation {
             return;
         }
-        self.android_sdk = Some(facts);
+        match result {
+            Ok(facts) => {
+                self.android_sdk = Some(facts);
+                self.android_sdk_error = None;
+            }
+            Err(err) => {
+                self.android_sdk = None;
+                self.android_sdk_error = Some(err);
+            }
+        }
         self.android_sdk_checking = false;
+        self.android_sdk_job = None;
     }
 
     /// Look up which engine made the game the person just picked.
@@ -1129,15 +1141,38 @@ pub fn settings_section(app: &mut CraftApp, ui: &mut Ui) {
 /// version and whether bundletool is here. Draws the last result; the look runs on a worker.
 pub fn android_sdk_status(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
-    if app.android_sdk.is_none() && !app.headless {
+    if app.android_sdk.is_none() && app.android_sdk_error.is_none() && !app.headless {
         app.refresh_android_sdk();
     }
-    ui.label(RichText::new(tr("Android SDK on this computer")).font(theme::semibold(theme::SMALL)));
+    let mut recheck = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(tr("Android SDK on this computer")).font(theme::semibold(theme::SMALL)));
+        if !app.android_sdk_checking && widgets::secondary(ui, None, "Recheck").clicked() {
+            recheck = true;
+        }
+    });
+    if recheck {
+        app.android_sdk_generation = app.android_sdk_generation.wrapping_add(1);
+        app.android_sdk = None;
+        app.android_sdk_error = None;
+        app.android_sdk_job = None;
+        app.refresh_android_sdk();
+        return;
+    }
+    if app.android_sdk_checking {
+        ui.label(RichText::new(tr("Looking on this computer…")).color(t.text_faint).size(theme::CAPTION));
+        return;
+    }
+    let faint = |text: String| egui::Label::new(RichText::new(text).color(t.text_faint).size(theme::CAPTION)).wrap();
+    if let Some(err) = &app.android_sdk_error {
+        widgets::pill(ui, "Check failed", t.warning, t.raised);
+        ui.add(faint(err.clone()));
+        return;
+    }
     let Some(f) = &app.android_sdk else {
         ui.label(RichText::new(tr("Looking on this computer…")).color(t.text_faint).size(theme::CAPTION));
         return;
     };
-    let faint = |text: String| egui::Label::new(RichText::new(text).color(t.text_faint).size(theme::CAPTION)).wrap();
     match &f.root {
         Some(root) => {
             widgets::pill(ui, "Found on this computer", t.success, t.raised);
@@ -1225,13 +1260,20 @@ mod tests {
         app.android_sdk_generation = 2;
         app.android_sdk_checking = true;
         let stale = AndroidSdkFacts { root: Some(PathBuf::from("/old/sdk")), build_tools: Some("34.0.0".into()), bundletool: false };
-        app.android_sdk_found(1, stale);
+        app.android_sdk_found(1, Ok(stale));
         assert!(app.android_sdk.is_none(), "stale check result must be discarded");
         assert!(app.android_sdk_checking, "stale completion must not clear in-flight flag for current generation");
 
+        // A failed lookup records `android_sdk_error` instead of caching an empty "Not installed" fact.
+        app.android_sdk_found(2, Err("sdk check failed".into()));
+        assert!(app.android_sdk.is_none());
+        assert_eq!(app.android_sdk_error.as_deref(), Some("sdk check failed"));
+        assert!(!app.android_sdk_checking);
+
         let fresh = AndroidSdkFacts { root: Some(PathBuf::from("/new/sdk")), build_tools: Some("35.0.0".into()), bundletool: true };
-        app.android_sdk_found(2, fresh.clone());
+        app.android_sdk_found(2, Ok(fresh.clone()));
         assert_eq!(app.android_sdk, Some(fresh));
+        assert!(app.android_sdk_error.is_none());
         assert!(!app.android_sdk_checking);
     }
 }

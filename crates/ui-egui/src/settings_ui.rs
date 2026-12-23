@@ -1919,7 +1919,7 @@ fn safety(app: &mut CraftApp, ui: &mut Ui) {
     row(
         ui,
         "Study apps by running them",
-        "Start an app or game once to picture its window, or put an Android app on a device or emulator and tap through it, to compare the rebuild with it. It runs that program.",
+        "Start an app or game once to picture its window, or install and run an Android app on a connected device or emulator and tap through it during study runs to compare the rebuild with it. Turning this on authorizes installing and running the target program.",
         |ui| {
             if widgets::toggle(ui, &mut app.settings.runtime_study, "Run to study").changed() {
                 app.settings_changed();
