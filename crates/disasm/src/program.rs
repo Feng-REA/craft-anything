@@ -1086,12 +1086,11 @@ fn image_base_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<
     let reg = |i: &Insn, n: usize| if let Some(Op::Reg(r)) = i.ops.get(n) { Some(canonical_reg(r)) } else { None };
     // Whether it's all of a register, not only `cl` or `cx`. `ecx` counts: writing it clears the rest.
     let full = |i: &Insn, n: usize| matches!(i.ops.get(n), Some(Op::Reg(r)) if r.starts_with('e') || r.starts_with('r') && !r.ends_with(['w', 'l']));
-    let writes = |i: &Insn, r: &str| i.writes.iter().any(|w| w == r);
-    // A call may change the registers and the flags, so only what comes behind the last one counts.
-    let call = recent.iter().rposition(|i| matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }));
-    let recent: Vec<&Insn> = recent.iter().skip(call.map_or(0, |n| n + 1)).collect();
+    // A function called may change the flags and the registers that it needn't keep.
+    let call = |i: &Insn| matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. });
+    let writes = |i: &Insn, r: &str| i.writes.iter().any(|w| w == r) || call(i) && matches!(r, "rax" | "rcx" | "rdx" | "r8" | "r9" | "r10" | "r11");
     // The last instruction before the `end`th that writes a register.
-    let writer = |r: &str, end: usize| (0..end).rev().find_map(|n| recent.get(n).filter(|i| writes(i, r)).map(|i| (n, *i)));
+    let writer = |r: &str, end: usize| (0..end).rev().find_map(|n| recent.get(n).filter(|i| writes(i, r)).map(|i| (n, i)));
     // How many values of a register reach the `end`th instruction, by the `cmp` and `ja` or the mask in front of it.
     let values = |mut r: String, end: usize| {
         let mut above = false;
@@ -1106,7 +1105,7 @@ fn image_base_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<
                 // away from the jump when it leads there itself.
                 _ => {
                     let here = matches!(i.flow, Flow::Cond { target } if target > i.addr && target <= jmp.addr);
-                    above = i.cond.as_ref().map_or(above && !i.sets_flags, |c| *c == crate::decode::Cond::Above && !here);
+                    above = i.cond.as_ref().map_or(above && !i.sets_flags && !call(i), |c| *c == crate::decode::Cond::Above && !here);
                 }
             }
         }
@@ -1118,7 +1117,8 @@ fn image_base_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<
         |r: &str, end: usize| writer(r, end).is_none_or(|(_, i)| matches!(i.ops.get(1), Some(Op::Mem(m)) if i.kind == Kind::Lea && m.addr == Some(base)));
 
     let to = reg(jmp, 0)?;
-    let (add, sum) = writer(&to, recent.len()).filter(|(_, i)| i.kind == Kind::Add)?;
+    // `adc` is an addition too, but of one more when the last comparison says so.
+    let (add, sum) = writer(&to, recent.len()).filter(|(_, i)| i.mnemonic == "add")?;
     let other = reg(sum, 1)?;
     // One of the two is the entry, the other holds the image base.
     let (load, entry) = [(&to, &other), (&other, &to)].into_iter().filter(|(_, b)| is_base(b, add)).find_map(|(r, _)| {
@@ -1756,15 +1756,29 @@ mod tests {
         // and ecx, 1; mov eax, [rdx + rcx*4 + 0x1100]; add rdx, rax; jmp rdx
         let mask = [0x8b, 0x84, 0x8a, 0x00, 0x11, 0, 0, 0x48, 0x01, 0xc2, 0xff, 0xe2];
         assert_eq!(switch(&[&[0x83, 0xe1, 1], &image_base(3), &mask]), cases(2));
+        // cmp ebx, 2; ja; call; movsxd rax, ebx: the function called keeps `rbx`.
+        assert_eq!(switch(&[&[0x83, 0xfb, 2], &JA, &[0xe8, 0xb2, 0, 0, 0], &[0x48, 0x63, 0xc3], &image_base(17), &JUMP]), cases(3));
+        // cmp ecx, 2; ja, and a call between the load and the addition. The function called keeps `rbx` and `rsi`:
+        // lea rbx, [image base]; mov esi, [rbx + rax*4 + 0x1100]; call; add rsi, rbx; jmp rsi. But not `rdx` and `rcx`.
+        let copy = [0x48, 0x63, 0xc1];
+        let call = [0xe8, 0xa1, 0, 0, 0];
+        let load = [0x48, 0x8d, 0x1d, 0xed, 0xef, 0xff, 0xff, 0x8b, 0xb4, 0x83, 0, 0x11, 0, 0];
+        assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &copy, &load, &call, &[0x48, 0x01, 0xde, 0xff, 0xe6]]), cases(3));
+        assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &copy, &image_base(12), &JUMP[..7], &call, &JUMP[7..]]), cases(0));
+        // adc rcx, rdx: one more than the entry says when a comparison left it so.
+        assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &copy, &image_base(12), &JUMP[..7], &[0x48, 0x11, 0xd1, 0xff, 0xe1]]), cases(0));
 
         // What doesn't limit the value: then every entry that leads somewhere counts.
-        let copy = [0x48, 0x63, 0xc1];
         let twice = [&look_up[..3], &[0x42], &look_up[4..]].concat();
-        let unknown: [(&str, Vec<u8>); 6] = [
+        let unknown: [(&str, Vec<u8>); 7] = [
             ("cmp ecx, 1; cmp edx, 7; ja: a check of another value", [&[0x83, 0xf9, 1, 0x83, 0xfa, 7], &JA[..], &copy, &image_base(15)].concat()),
             ("cmp cl, 2; ja: the rest of ecx can be anything", [&[0x80, 0xf9, 2], &JA[..], &copy, &image_base(12)].concat()),
             ("and cl, 1", [&[0x80, 0xe1, 1], &copy[..], &image_base(6)].concat()),
             ("cmp ecx, 2; ja; call: the function called may change it", [&[0x83, 0xf9, 2], &JA[..], &[0xe8, 0xb2, 0, 0, 0], &copy, &image_base(17)].concat()),
+            (
+                "cmp ebx, 2; call; ja: the flags are of the function called",
+                [&[0x83, 0xfb, 2, 0xe8, 0xb8, 0, 0, 0, 0x0f, 0x87, 0x81, 0, 0, 0][..], &[0x48, 0x63, 0xc3], &image_base(17)].concat(),
+            ),
             ("cmp ecx, 2; ja to the next instruction", [&[0x83, 0xf9, 2], &JA[..2], &[0; 4], &copy, &image_base(12)].concat()),
             ("cmp ecx, 1; ja; movzx eax, byte [rdx + rax*2 + 0x1180]", [&[0x83, 0xf9, 1], &JA[..], &copy, &image_base(12), &twice].concat()),
         ];
