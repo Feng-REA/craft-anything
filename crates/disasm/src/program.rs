@@ -882,6 +882,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     let first = first_real(img, entry);
     // Where each branch leads to and where it stands, for the arm64 switches.
     let mut branches: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut proofs = Vec::new();
     while let Some(start) = work.pop() {
         let mut a = start;
         recent.clear();
@@ -926,12 +927,11 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                 // Real cases are code of their own, so more references than instructions come from a made-up file.
                 if ins.flow == (Flow::IndirectJump { slot: None })
                     && sc.xrefs.len() < ctx.limits.max_insns_per_function
-                    && let Some((jt, base)) = crate::a64_switch::find(img, entry, &sc.insns, &branches, &ins)
+                    && let Some((jt, proof)) = crate::a64_switch::find(img, entry, &sc.insns, &branches, &ins)
                 {
-                    // The code reads from the one address and counts from the other: they are no functions.
-                    sc.code_ptrs.retain(|&p| p != jt.table && p != base);
                     branches.extend(jt.targets.iter().map(|&t| (t, a)));
                     a64 = Some((jt, true));
+                    proofs.push(proof);
                 }
             }
             match ins.flow {
@@ -1037,6 +1037,11 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
             a = next;
         }
     }
+    // The code reads from the one address and counts from the other: they are no functions.
+    let data: BTreeSet<u64> = proofs.iter().flat_map(|p| p.data).collect();
+    sc.code_ptrs.retain(|p| !data.contains(p));
+    let mut steps = sc.insns.len().saturating_mul(8);
+    sc.unresolved += proofs.iter().filter(|p| !p.holds(img, entry, &sc.insns, &branches, &mut steps)).count() as u32;
     sc
 }
 

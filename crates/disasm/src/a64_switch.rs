@@ -17,18 +17,28 @@ use std::collections::{BTreeMap, BTreeSet};
 /// How far back a switch is read. The address of its table is often taken before the loop it stands in.
 const MAX_PATH: usize = 96;
 
+/// What a function has at each address, and where each branch in it leads to and stands, as far as the scan has come.
+type Insns = BTreeMap<u64, (u32, Flow)>;
+type Branches = BTreeSet<(u64, u64)>;
+
+/// The instructions that lead to the one at `at`: branches from further up, the one in front of it, branches from
+/// further down.
+fn ways<'a>(insns: &'a Insns, branches: &'a Branches, at: u64) -> impl Iterator<Item = u64> + 'a {
+    let from = move |a: u64, b: u64| branches.range((at, a)..(at, b)).map(|branch| branch.1);
+    let falls = |a: &u64| insns.get(a).is_some_and(|(_, f)| !f.ends_block() || matches!(f, Flow::Cond { .. }));
+    from(0, at).chain(at.checked_sub(4).filter(falls)).chain(from(at, u64::MAX))
+}
+
 /// The code that ran before a computed jump, going back over the branches the scan has seen, and from which instruction
 /// on no other way leads into it. Empty when the jump can't be a switch.
-fn path_before(img: &Image, entry: u64, insns: &BTreeMap<u64, (u32, Flow)>, branches: &BTreeSet<(u64, u64)>, jmp: &Insn) -> (Vec<Insn>, usize) {
-    let falls = |a: &u64| insns.get(a).is_some_and(|(_, f)| !f.ends_block() || matches!(f, Flow::Cond { .. }));
+fn path_before(img: &Image, entry: u64, insns: &Insns, branches: &Branches, jmp: &Insn) -> (Vec<Insn>, usize) {
     let mut path = Vec::new();
     let mut alone = None;
     let mut at = jmp.addr;
     let mut target = jmp.reads.first();
     while path.len() < MAX_PATH && at != entry {
         // The first branch that skips code gives the shortest path, and one from further down goes round a loop.
-        let from = |a: u64, b: u64| branches.range((at, a)..(at, b)).map(|branch| branch.1);
-        let mut ways = from(0, at).chain(at.checked_sub(4).filter(falls)).chain(from(at, u64::MAX));
+        let mut ways = ways(insns, branches, at);
         let Some(before) = ways.next() else { break };
         if ways.next().is_some() {
             alone = alone.or(Some(path.len()));
@@ -108,15 +118,15 @@ fn lost_in_call(i: &Insn, reg: &str) -> bool {
 
 /// How many entries the table of a switch has, from the check that keeps the index in it. Every byte is
 /// a valid distance, so nothing else says where the table ends. `path` is the code that runs every time before the
-/// entry is read.
-fn table_len(img: &Image, path: &[Insn], read: &Insn, index: &str) -> Option<u64> {
+/// entry is read. Also says which instruction in it is the first that this takes.
+fn table_len(img: &Image, path: &[Insn], read: &Insn, index: &str) -> Option<(u64, usize)> {
     let mut index = Kept { place: reg(index), mask: u32::MAX };
     // Values that a check holds down, with the number of them it lets through.
     let mut checked: Vec<(Kept, u64)> = Vec::new();
     // The flags let only values below the compared number come here, or that number too (1).
     let mut up_to: Option<u64> = None;
     let mut next = read.addr;
-    for i in path.iter().rev() {
+    for (n, i) in path.iter().enumerate().rev() {
         let taken = std::mem::replace(&mut next, i.addr) != i.end();
         // `csel x16, x16, xzr, ls` makes 0 of an index that is too large.
         if let ("csel", [Op::Reg(to), Op::Reg(from), Op::Reg(zero), ..]) = (i.mnemonic.as_str(), i.ops.as_slice())
@@ -134,7 +144,7 @@ fn table_len(img: &Image, path: &[Insn], read: &Insn, index: &str) -> Option<u64
         }
         let moved = moved(i);
         index = before(index, i, moved.as_ref())?;
-        checked = checked.into_iter().filter_map(|(v, n)| Some((before(v, i, moved.as_ref())?, n))).collect();
+        checked = checked.into_iter().filter_map(|(v, count)| Some((before(v, i, moved.as_ref())?, count))).collect();
         // A signed comparison lets negative numbers through, so it's no check, and a call leaves flags of its own.
         match (&i.cond, taken) {
             (Some(Cond::Above), false) | (Some(Cond::BelowEq), true) => up_to = Some(1),
@@ -144,38 +154,91 @@ fn table_len(img: &Image, path: &[Insn], read: &Insn, index: &str) -> Option<u64
         }
         if i.sets_flags
             && let Some(more) = up_to.take()
-            && let (Kind::Cmp | Kind::Sub, [_, Op::Reg(r), Op::Imm(n)]) = (i.kind, i.ops.as_slice())
+            && let (Kind::Cmp | Kind::Sub, [_, Op::Reg(r), Op::Imm(last)]) = (i.kind, i.ops.as_slice())
         {
             let value = Kept { place: reg(r), mask: u32::MAX };
             // The check nearest to the read counts, and only a few other values are checked in between.
             if checked.len() < 8 && !checked.iter().any(|(v, _)| *v == value) {
-                checked.push((value, u64::try_from(*n).ok()?.saturating_add(more)));
+                checked.push((value, u64::try_from(*last).ok()?.saturating_add(more)));
             }
         }
         // Some of the bits of a checked value make no larger number, and none above all of them set.
-        if let Some((_, n)) = checked.iter().find(|(v, _)| v.place == index.place && index.mask & !v.mask == 0) {
-            return Some((*n).min(u64::from(index.mask) + 1));
+        if let Some((_, count)) = checked.iter().find(|(v, _)| v.place == index.place && index.mask & !v.mask == 0) {
+            return Some(((*count).min(u64::from(index.mask) + 1), n));
         }
     }
     None
 }
 
-/// The table of the switch that `jmp` jumps for, with the address its distances count from. `branches` has where
-/// each branch in the function at `entry` leads to and where it stands, as far as the scan has come.
-pub(crate) fn find(img: &Image, entry: u64, insns: &BTreeMap<u64, (u32, Flow)>, branches: &BTreeSet<(u64, u64)>, jmp: &Insn) -> Option<(JumpTable, u64)> {
+/// Why a table has all the cases of its switch. A branch that the scan of the function finds later can disprove it.
+pub(crate) struct Proof {
+    /// Where the table stands, and the address that its distances count from.
+    pub(crate) data: [u64; 2],
+    /// The code from the check of the index to the jump. When a copy of the index is checked, it begins with the copying.
+    checked: Vec<u64>,
+    /// The registers that the two addresses come from: where each is used, and the instruction that wrote it.
+    addresses: Vec<(String, u64, u64)>,
+}
+
+impl Proof {
+    /// Whether it holds now that every branch in the function at `entry` is known: no way leads around the check, and
+    /// none brings another address. Goes back over `steps` ways at most.
+    pub(crate) fn holds(&self, img: &Image, entry: u64, insns: &Insns, branches: &Branches, steps: &mut usize) -> bool {
+        self.checked.windows(2).all(|w| matches!(w, [before, at] if ways(insns, branches, *at).all(|a| a == *before)))
+            && self.addresses.iter().all(|(reg, used, written)| only_from(img, entry, insns, branches, (reg, *used, *written), steps))
+    }
+}
+
+/// Whether a register has, where it's used, what the instruction at `written` left in it, on every way there.
+fn only_from(img: &Image, entry: u64, insns: &Insns, branches: &Branches, (reg, used, written): (&String, u64, u64), steps: &mut usize) -> bool {
+    let mut seen = BTreeSet::from([used]);
+    let mut todo = vec![used];
+    while let Some(at) = todo.pop() {
+        let mut ways = ways(insns, branches, at).peekable();
+        if at == entry || ways.peek().is_none() {
+            return false;
+        }
+        for before in ways.filter(|a| *a != written) {
+            *steps = steps.saturating_sub(1);
+            if *steps == 0 {
+                return false;
+            }
+            if seen.insert(before) {
+                if !img.decode(before, false).is_some_and(|i| !i.writes.contains(reg) && !lost_in_call(&i, reg)) {
+                    return false;
+                }
+                todo.push(before);
+            }
+        }
+    }
+    true
+}
+
+/// The table of the switch that `jmp` jumps for. `branches` has where each branch in the function at `entry` leads to
+/// and where it stands, as far as the scan has come.
+pub(crate) fn find(img: &Image, entry: u64, insns: &Insns, branches: &Branches, jmp: &Insn) -> Option<(JumpTable, Proof)> {
     let (path, alone) = path_before(img, entry, insns, branches, jmp);
     let written = |before: usize, reg: &str| {
         let reg = canonical_reg(reg);
         let at = path.iter().take(before).rposition(|i| i.writes.contains(&reg) || lost_in_call(i, &reg))?;
         Some((at, path.get(at)?))
     };
-    let address = |before: usize, reg: &str| {
+    let mut addresses = Vec::new();
+    let mut address = |before: usize, reg: &str| {
         let (_, i) = written(before, reg)?;
-        match (i.kind, i.ops.get(1)) {
+        let value = match (i.kind, i.ops.get(1)) {
             (Kind::Adr | Kind::Adrp, Some(Op::Addr(a))) => Some(*a),
             (Kind::Add | Kind::Mov, _) => i.refs.last().copied(),
             _ => None,
+        };
+        // `adrp x9, …` can stand further up than `add x9, x9, #…`.
+        let mut from = Some((before, reg));
+        while let Some((before, reg)) = from {
+            let (at, i) = written(before, reg)?;
+            addresses.push((canonical_reg(reg), path.get(before)?.addr, i.addr));
+            from = if let (Kind::Add | Kind::Mov, Some(Op::Reg(r))) = (i.kind, i.ops.get(1)) { Some((at, r)) } else { None };
         }
+        value
     };
     let read = |before: usize, reg: &str| match written(before, reg)? {
         (at, i) if i.kind == Kind::Load && matches!(i.ops.get(1), Some(Op::Mem(m)) if m.index.is_some()) => Some((at, i)),
@@ -216,7 +279,7 @@ pub(crate) fn find(img: &Image, entry: u64, insns: &BTreeMap<u64, (u32, Flow)>, 
         return None;
     }
     let table = address(at, m.base.as_deref()?)?;
-    let len = table_len(img, path.get(alone..at)?, load, m.index.as_deref()?).filter(|n| (1..=1024).contains(n))?;
+    let (len, first) = table_len(img, path.get(alone..at)?, load, m.index.as_deref()?).filter(|(n, _)| (1..=1024).contains(n))?;
     let len = usize::try_from(len).ok()? * usize::from(size);
     let bytes = img.read(table, len).filter(|b| b.len() == len)?;
     let mut targets = Vec::new();
@@ -230,8 +293,9 @@ pub(crate) fn find(img: &Image, entry: u64, insns: &BTreeMap<u64, (u32, Flow)>, 
     targets.sort_unstable();
     targets.dedup();
     // The check gives the length, so an entry that leads nowhere means that this isn't the table.
+    let proof = Proof { data: [table, base], checked: path.iter().skip(alone + first).chain([jmp]).map(|i| i.addr).collect(), addresses };
     let table = JumpTable { site: jmp.addr, table, entry_size: size, targets };
-    table.targets.iter().all(|&t| t % 4 == 0 && img.is_exec(t)).then_some((table, base))
+    table.targets.iter().all(|&t| t % 4 == 0 && img.is_exec(t)).then_some((table, proof))
 }
 
 /// A register's value after an extension.

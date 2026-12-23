@@ -144,6 +144,42 @@ fn the_check_of_the_index_says_how_many_cases_there_are() {
     }
 }
 
+#[test]
+fn a_way_around_the_check_or_with_another_table_is_said() {
+    const NOP: u32 = 0xd503_201f;
+    // From 0x1018 on: b.hi 0x1028; ldrb w8, [x9, x11]; add x8, x10, x8, lsl #2; br x8; ret; b 0x1014
+    let switch = [0x5400_0088, 0x386b_6928, 0x8b08_0948, 0xd61f_0100, RET, 0x17ff_fffa];
+    // cmp w11, #3, at 0x1014
+    const CMP: u32 = 0x7100_0d7f;
+    // adr x9, 0x1080; adr x10, 0x1040
+    let usual = [0x1000_0409, 0x1000_01ea, NOP, NOP, NOP, CMP];
+    for (how, front, first_cases, unresolved) in [
+        // adr x0, 0x1080
+        ("a case that takes the address of the table", usual, [0x1000_0200, RET], 0),
+        // b 0x1014
+        ("a case that leads back to the check", usual, [0x17ff_fff5, RET], 0),
+        // b 0x101c
+        ("a case that leads back behind the check", usual, [0x17ff_fff7, RET], 1),
+        // mov w11, w12; cmp w12, #3
+        ("the same with a copy that isn't made again", [0x1000_0409, 0x1000_01ea, NOP, NOP, 0x2a0c_03eb, 0x7100_0d9f], [0x17ff_fff5, RET], 1),
+        // adr x9, 0x1084; b 0x1014
+        ("a case that leads back with another table", usual, [0x1000_0229, 0x17ff_fff4], 1),
+        // cbz w1, 0x1014; adr x9, 0x1084; b 0x1014
+        ("one of two tables", [0x1000_0409, 0x1000_01ea, 0x3400_0061, 0x1000_03c9, 0x1400_0001, CMP], [RET, RET], 1),
+        // adrp x9, 0x1000; adr x10, 0x1040; cbz w1, 0x1010; adrp x9, 0x2000; add x9, x9, #0x80
+        ("a table in one of two pages", [0x9000_0009, 0x1000_01ea, 0x3400_0041, 0xb000_0009, 0x9102_0129, CMP], [RET, RET], 1),
+        // cbnz w1, 0x102c; adr x9, 0x1080; adr x10, 0x1040
+        ("a way that takes no address", [0x3500_0161, 0x1000_03e9, 0x1000_01ca, NOP, NOP, CMP], [RET, RET], 1),
+    ] {
+        let parts = [(BASE, code(&front)), (0x1018, code(&switch)), cases(4), (0x1040, code(&first_cases)), (0x1080, (0..8).collect())];
+        let p = analyze(&parts, &[]);
+        let f = &p.functions[&BASE];
+        assert_eq!(targets(f), [[0x1040, 0x1044, 0x1048, 0x104c]], "{how}");
+        assert_eq!(f.unresolved_indirect_jumps, unresolved, "{how}");
+        assert!(!p.functions.contains_key(&0x1080), "{how}: the table became a function");
+    }
+}
+
 /// `sub w10, w0, #7; cmp w10, #4; b.hs 0x101c; adr x9, 0x1080; ldrsb x8, [x9, w10, uxtw]; add x8, x9, x8, lsl #2; br x8; ret`
 fn with_table(table: [u8; 4], starts: &[u64]) -> Program {
     let words = [0x5100_1c0a, 0x7100_115f, 0x5400_00a2, 0x1000_03a9, 0x38aa_4928, 0x8b08_0928, 0xd61f_0100, RET];
