@@ -272,6 +272,8 @@ struct Scan {
     code_ptrs: Vec<u64>,
     truncated: bool,
     unresolved: u32,
+    /// Instructions without the address that a relocation has for them, because its field doesn't fit.
+    left_out: Vec<u64>,
     thunk_of: Option<String>,
     returns: bool,
 }
@@ -378,6 +380,7 @@ impl Program {
         let mut xref_slot_of: BTreeMap<u64, usize> = BTreeMap::new();
         let mut total_xrefs = 0usize;
         let mut total_insns = 0usize;
+        let mut left_out: BTreeSet<u64> = BTreeSet::new();
         let mut hit_function_cap = false;
         let mut hit_insn_cap = false;
         let mut covered: BTreeMap<u64, u64> = BTreeMap::new();
@@ -400,6 +403,7 @@ impl Program {
                 }
                 let scan = scan_function(&ctx, entry, &known);
                 total_insns += scan.insns.len();
+                left_out.extend(&scan.left_out);
                 for c in &scan.calls {
                     if let Some(t) = c.target
                         && img.is_exec(t)
@@ -611,7 +615,7 @@ impl Program {
                 "the file has more relocations than are read; in the rest of its code, calls and references may be missing or lead to the wrong place".into(),
             ));
         }
-        let unresolved = bin.fixups.iter().filter(|f| f.holds == Holds::Unknown).count();
+        let unresolved = bin.fixups.iter().filter(|f| f.holds == Holds::Unknown).count() + left_out.len();
         if unresolved > 0 {
             limitations.push((
                 RELOCATIONS_NOT_FOLLOWED.0.into(),
@@ -897,6 +901,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
         code_ptrs: Vec::new(),
         truncated: false,
         unresolved: 0,
+        left_out: Vec::new(),
         thunk_of: None,
         returns: false,
     };
@@ -930,6 +935,9 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                 consts.apply(&mut ins);
             }
             sc.insns.insert(a, (ins.len, ins.flow));
+            if ins.has_unresolved() && !img.is_unresolved(a, ins.len as usize) {
+                sc.left_out.push(a);
+            }
             for &r in &ins.refs {
                 if img.is_mapped(r) {
                     let kind = if ctx.slots.contains_key(&r) { XrefKind::Import } else { XrefKind::Data };
@@ -1817,6 +1825,7 @@ mod tests {
             code_ptrs: Vec::new(),
             truncated: false,
             unresolved: 0,
+            left_out: Vec::new(),
             thunk_of: None,
             returns: true,
         };

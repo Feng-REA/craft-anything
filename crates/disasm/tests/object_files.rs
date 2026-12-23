@@ -219,7 +219,7 @@ fn an_address_we_cannot_tell_is_left_out() {
         assert_eq!(call.text(), "call unresolved", "{name}");
         let code = lift(&img, &p, f, &|_| None).text;
         assert!(code.contains("unresolved(") && !code.contains("sub_"), "{name}: {code}");
-        assert!(says_what_is_missing(&p) || name == "too far", "{name}");
+        assert!(says_what_is_missing(&p), "{name}");
     }
     // One that is for a place outside its section doesn't get in the way of the other section's.
     let start = analyze(with_beta(&beta, &[], &[])).1.function_by_name("beta").unwrap().entry as u32;
@@ -252,6 +252,7 @@ fn an_address_we_cannot_tell_is_left_out() {
     let (img, p) = analyze(object_file::elf(62, &[(".text", 6, &code)], &[("beta", Some(0), 0)], &[to(0, 3, 1, 1, 4)]));
     let store = &p.instructions(&img, p.function_by_name("beta").unwrap(), true)[0];
     assert_eq!((store.text().as_str(), store.refs.len()), ("mov dword ptr [unresolved], unresolved", 0));
+    assert!(says_what_is_missing(&p));
 }
 
 #[test]

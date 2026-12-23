@@ -288,6 +288,15 @@ pub struct Insn {
 pub const UNRESOLVED: &str = "unresolved";
 
 impl Insn {
+    /// An address is missing in one of its operands.
+    pub fn has_unresolved(&self) -> bool {
+        self.ops.iter().any(|op| match op {
+            Op::Reg(r) => r == UNRESOLVED,
+            Op::Mem(m) => m.base.as_ref().is_some_and(|base| base.ends_with(UNRESOLVED)),
+            _ => false,
+        })
+    }
+
     /// A call or jump whose own target is still missing, unlike one through a register.
     pub fn is_unresolved_branch(&self) -> bool {
         matches!(self.ops.first(), Some(Op::Reg(r)) if r == UNRESOLVED)
