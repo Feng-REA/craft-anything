@@ -988,7 +988,8 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                         // A switch stays inside its own function: entries outside the known
                         // function starts around the jump were read past the table's end. With a
                         // check in front every entry is a case, wherever the compiler put it.
-                        if let Some(check) = check {
+                        let cases_missing = matches!(check, Some((_, false)));
+                        if let Some((check, true)) = check {
                             checks.push((check, a));
                         } else {
                             let lo = known.range(..=a).next_back().copied().unwrap_or(entry).min(entry);
@@ -1009,9 +1010,10 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                                 work.push(t);
                             }
                         }
-                        if jt.targets.is_empty() {
+                        if jt.targets.is_empty() || cases_missing {
                             sc.unresolved += 1;
-                        } else {
+                        }
+                        if !jt.targets.is_empty() {
                             sc.jump_tables.push(jt);
                         }
                     } else {
@@ -1092,9 +1094,9 @@ fn jump_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<JumpTa
 
 /// A `switch` as Visual C++ writes it for x64: `mov ecx, [rdx + rax*4 + T]; add rcx, rdx; jmp rcx`. `rdx` holds the image
 /// base, and T and the entries count from there. When many values share a case, a table of bytes in front of it says
-/// which entry each value takes: `movzx eax, byte [rdx + rax + I]`. When these are all the cases that a check in front
-/// lets through, also says where that stands.
-fn image_base_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<(JumpTable, Option<u64>)> {
+/// which entry each value takes: `movzx eax, byte [rdx + rax + I]`. With a check in front that limits the value, also says
+/// where that stands, and whether these are all the cases that it lets through.
+fn image_base_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<(JumpTable, Option<(u64, bool)>)> {
     let base = img.bin.image_base;
     let at = |rva: i64| u64::try_from(rva).ok().and_then(|r| base.checked_add(r));
     let reg = |i: &Insn, n: usize| if let Some(Op::Reg(r)) = i.ops.get(n) { Some(canonical_reg(r)) } else { None };
@@ -1148,19 +1150,25 @@ fn image_base_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<
         }
     })?;
     let index = canonical_reg(entry.index.as_deref()?);
-    let count = values(index.clone(), load).or_else(|| {
+    // The entries that the values which reach the jump take, and where the check stands.
+    let taken = values(index.clone(), load).map(|(n, check)| ((0..n).collect(), check)).or_else(|| {
         let (n, i) = writer(&index, load)?;
         let Some(Op::Mem(m)) = i.ops.get(1).filter(|_| i.mnemonic == "movzx" && full(i, 0)) else { return None };
         let (one, two) = (canonical_reg(m.base.as_deref()?), canonical_reg(m.index.as_deref()?));
         let (known, check) = [(&one, &two), (&two, &one)].into_iter().filter(|(b, _)| is_base(b, n)).find_map(|(_, value)| values(value.clone(), n))?;
         let bytes = img.read(at(m.disp)?, known).filter(|b| m.size == 1 && m.scale == 1 && b.len() == known)?;
-        bytes.iter().max().map(|b| (usize::from(*b) + 1, check))
+        Some((bytes.iter().map(|&b| usize::from(b)).collect::<BTreeSet<_>>(), check))
     });
     let table = at(entry.disp)?;
-    let (entries, _) = img.read(table, count.map_or(256, |c| c.0).min(1024) * 4)?.as_chunks::<4>();
-    let case = |e: &[u8; 4]| Some(base.wrapping_add(u64::from(u32::from_le_bytes(*e)))).filter(|&t| img.is_exec(t));
-    let mut targets: Vec<u64> = entries.iter().map_while(case).collect();
-    let check = count.filter(|c| c.0 == targets.len()).map(|c| c.1);
+    let case = |n: usize| {
+        let distance = img.read(table.checked_add(n as u64 * 4)?, 4)?.try_into().ok()?;
+        Some(base.wrapping_add(u64::from(u32::from_le_bytes(distance)))).filter(|&t| img.is_exec(t))
+    };
+    let mut targets: Vec<u64> = match &taken {
+        Some((entries, _)) => entries.iter().take(1024).map_while(|&n| case(n)).collect(),
+        None => (0..256).map_while(case).collect(),
+    };
+    let check = taken.map(|(entries, check)| (check, entries.len() == targets.len()));
     targets.sort_unstable();
     targets.dedup();
     (!targets.is_empty()).then_some((JumpTable { site: jmp.addr, table, entry_size: 4, targets }, check))
@@ -1731,7 +1739,7 @@ mod tests {
 
     /// The same with `case` at 0x1080, and how many jumps count as unresolved.
     fn image_base_switch_and_case(code: &[u8], entries: &[u32], bytes: &[u8], case: &[u8]) -> (Vec<u64>, u32) {
-        let mut text = vec![0xcc; 0x200];
+        let mut text = vec![0xcc; 0x200.max(0x100 + entries.len() * 4)];
         text[..code.len()].copy_from_slice(code);
         text[0x80..0xe0].fill(0xc3);
         text[0x80..0x80 + case.len()].copy_from_slice(case);
@@ -1829,6 +1837,25 @@ mod tests {
             let switch = image_base_switch_and_case(code, &[first, 0x1088, 0x1089, 0x108a], &[], &case);
             assert_eq!(switch, (vec![u64::from(first), 0x1088, 0x1089], unresolved), "{how}");
         }
+    }
+
+    #[test]
+    fn a_visual_cpp_switch_that_lacks_a_case_says_so() {
+        let switch = |check: &[u8], look_up: &[u8], entries: &[u32], bytes: &[u8]| {
+            let load = [0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0xf0 - check.len() as u8, 0xef, 0xff, 0xff];
+            image_base_switch_and_case(&[check, &JA, &load, look_up, &JUMP].concat(), entries, bytes, &[])
+        };
+        // cmp ecx, 1; ja; movzx eax, byte [rdx + rax + 0x1180]: the second entry leads nowhere, which matters when a value takes it.
+        let bytes = |b: &[u8]| switch(&[0x83, 0xf9, 1], &[0x0f, 0xb6, 0x84, 0x02, 0x80, 0x11, 0, 0], &[0x1080, 0, 0x1082], b);
+        assert_eq!(bytes(&[0, 2]), (vec![0x1080, 0x1082], 0));
+        assert_eq!(bytes(&[0, 1]), (vec![0x1080], 1));
+        // cmp ecx, 2; ja: an entry that leads nowhere ends the table.
+        let plain = |entries: &[u32]| switch(&[0x83, 0xf9, 2], &[], entries, &[]);
+        assert_eq!(plain(&[0x1080, 0x1081, 0]), (vec![0x1080, 0x1081], 1));
+        assert_eq!(plain(&[0x1080, 0, 0x1082]), (vec![0x1080], 1));
+        // cmp ecx, 1023; ja and cmp ecx, 1024; ja: no more than 1024 entries are read.
+        let long = |last: u8, high: u8| switch(&[0x81, 0xf9, last, high, 0, 0], &[], &[0x1080; 1025], &[]);
+        assert_eq!((long(0xff, 3), long(0, 4)), ((vec![0x1080], 0), (vec![0x1080], 1)));
     }
 
     #[test]
