@@ -377,8 +377,9 @@ impl Program {
         let mut hit_function_cap = false;
         let mut hit_insn_cap = false;
         let mut covered: BTreeMap<u64, u64> = BTreeMap::new();
-        let mut parts = bin.function_parts.iter().map(|&a| clean(a)).filter(|&a| img.is_exec(a));
-        for round in 0..2 {
+        let all_parts = bin.function_parts.iter().map(|&a| clean(a)).filter(|&a| img.is_exec(a));
+        let mut parts = all_parts.clone();
+        for round in 0..6 {
             loop {
                 // A part belongs to its function. One that isn't reached from there, as when a
                 // switch isn't resolved, is listed on its own.
@@ -431,7 +432,10 @@ impl Program {
                 xref_slots.push(XrefSlot { entry, xrefs, clipped });
                 functions.insert(entry, f);
             }
-            if round == 0 && limits.scan_prologues && !hit_function_cap && !hit_insn_cap {
+            if hit_function_cap || hit_insn_cap {
+                break;
+            }
+            if round == 0 && limits.scan_prologues {
                 if ctl.cancelled() {
                     return Err(DisasmError::Cancelled);
                 }
@@ -442,19 +446,31 @@ impl Program {
                     }
                 }
             }
+            if round > 0 && !bin.function_parts.is_empty() {
+                // Only a table read past its end may have led to a part. The scan below leaves that
+                // out, so go on with the parts that nothing leads to then.
+                covered.clear();
+                for f in functions.values() {
+                    if overran(f, &known) {
+                        if ctl.cancelled() {
+                            return Err(DisasmError::Cancelled);
+                        }
+                        covered.extend(scan_function(&ctx, f.entry, &known).insns.iter().map(|(&a, &(len, _))| (a, a + u64::from(len))));
+                    } else {
+                        covered.extend(f.blocks.iter().map(|b| (b.start, b.end)));
+                    }
+                }
+                parts = all_parts.clone();
+                if !parts.clone().any(|a| !is_covered(&covered, a) && !known.contains(&a)) {
+                    break;
+                }
+            }
         }
         // A function scanned before a later-found entry was known may have run on into it, or read
         // a switch table past its end into the next function; scan those again now that every
         // entry is known, so each keeps only its own body.
-        let overran: Vec<(usize, &'static str)> = functions
-            .values()
-            .filter(|f| {
-                let next = known.range(f.entry.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
-                f.blocks.iter().any(|b| known.range(b.start..b.end.max(b.start)).any(|&k| k != f.entry) || (!f.jump_tables.is_empty() && b.start >= next))
-                    || f.jump_tables.iter().any(|jt| jt.targets.iter().any(|&t| t >= next))
-            })
-            .filter_map(|f| xref_slot_of.get(&f.entry).map(|&idx| (idx, f.discovered_by)))
-            .collect();
+        let overran: Vec<(usize, &'static str)> =
+            functions.values().filter(|f| overran(f, &known)).filter_map(|f| xref_slot_of.get(&f.entry).map(|&idx| (idx, f.discovered_by))).collect();
         // Release all overran slots first, then reconcile overran rescans and clipped-slot
         // refills in a single discovery-order pass so later rescans never jump ahead of earlier
         // clipped slots for freed budget.
@@ -498,29 +514,6 @@ impl Program {
                     total_xrefs += extra.len();
                     slot.xrefs.extend(extra);
                 }
-            }
-        }
-        // A part that only a table read past its end led to is left out by the second scan.
-        if !overran.is_empty() && !hit_function_cap && !hit_insn_cap {
-            let mut covered: BTreeMap<u64, u64> = functions.values().flat_map(|f| f.blocks.iter().map(|b| (b.start, b.end))).collect();
-            for a in bin.function_parts.iter().map(|&a| clean(a)).filter(|&a| img.is_exec(a)) {
-                if is_covered(&covered, a) {
-                    continue;
-                }
-                if ctl.cancelled() {
-                    return Err(DisasmError::Cancelled);
-                }
-                (hit_function_cap, hit_insn_cap) = (functions.len() >= limits.max_functions, total_insns >= limits.max_total_insns);
-                if hit_function_cap || hit_insn_cap {
-                    break;
-                }
-                let scan = scan_function(&ctx, a, &known);
-                total_insns += scan.insns.len();
-                let (f, xrefs, clipped) = build_function(a, "function_starts", scan, limits.max_xrefs.saturating_sub(total_xrefs));
-                total_xrefs += xrefs.len();
-                covered.extend(f.blocks.iter().map(|b| (b.start, b.end)));
-                xref_slots.push(XrefSlot { entry: a, xrefs, clipped });
-                functions.insert(a, f);
             }
         }
         let mut all_xrefs: Vec<Xref> = Vec::with_capacity(total_xrefs);
@@ -1210,6 +1203,13 @@ fn build_function(entry: u64, src: &'static str, sc: Scan, xref_room: usize) -> 
     (func, xrefs, clipped)
 }
 
+/// Did `f` run on into a function that was found later, or read a switch table on into the next one?
+fn overran(f: &Function, known: &BTreeSet<u64>) -> bool {
+    let next = known.range(f.entry.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
+    f.blocks.iter().any(|b| known.range(b.start..b.end.max(b.start)).any(|&k| k != f.entry) || (!f.jump_tables.is_empty() && b.start >= next))
+        || f.jump_tables.iter().any(|jt| jt.targets.iter().any(|&t| t >= next))
+}
+
 /// Whether a block found so far (start → end) holds this address.
 fn is_covered(covered: &BTreeMap<u64, u64>, a: u64) -> bool {
     covered.range(..=a).next_back().is_some_and(|(_, &end)| a < end)
@@ -1664,17 +1664,28 @@ mod tests {
 
     #[test]
     fn a_part_only_a_table_read_past_its_end_leads_to_is_listed_on_its_own() {
-        // 0x1000: call 0x1080; jmp [rax*8 + 0x1100]   0x1010, 0x1080 and 0x1090 (part): ret
+        // 0x1000: call 0x1080; jmp [rax*8 + 0x1100]   0x1010 and 0x108c: ret   0x1080: nop; ret   0x1088: jmp 0x108c
+        // The parts: 0x1090: jmp 0x1088   0x10a0: jmp 0x108c   0x10b0: jmp 0x1081
         let mut code = vec![0xcc; 0x140];
         code[..12].copy_from_slice(&[0xe8, 0x7b, 0, 0, 0, 0xff, 0x24, 0xc5, 0x00, 0x11, 0, 0]);
-        for (i, t) in [0x1010u64, 0x1090, 0].iter().enumerate() {
+        for (i, t) in [0x1010u64, 0x1090, 0x10a0, 0x10b0, 0].iter().enumerate() {
             code[0x100 + i * 8..0x108 + i * 8].copy_from_slice(&t.to_le_bytes());
         }
-        for at in [0x10, 0x80, 0x90] {
-            code[at] = 0xc3;
+        for (at, bytes) in [
+            (0x10, [0xc3, 0xcc]),
+            (0x80, [0x90, 0xc3]),
+            (0x88, [0xeb, 2]),
+            (0x8c, [0xc3, 0xcc]),
+            (0x90, [0xeb, 0xf6]),
+            (0xa0, [0xeb, 0xea]),
+            (0xb0, [0xeb, 0xcf]),
+        ] {
+            code[at..at + 2].copy_from_slice(&bytes);
         }
-        let p = analyze_parts(code, vec![0x1000], vec![0x1090]);
-        assert_eq!(p.functions.keys().copied().collect::<Vec<_>>(), [0x1000, 0x1080, 0x1090]);
+        let p = analyze_parts(code, vec![0x1000], vec![0x1090, 0x10a0, 0x10b0]);
+        // What the parts jump to is found as well, also inside a function that seemed to go on there.
+        let found: Vec<_> = p.functions.values().map(|f| (f.entry, f.insn_count)).collect();
+        assert_eq!(found, [(0x1000, 3), (0x1080, 1), (0x1081, 1), (0x1088, 1), (0x108c, 1), (0x1090, 1), (0x10a0, 1), (0x10b0, 1)]);
     }
 
     /// x86-64 code at 0x1000 with a list of functions and parts of functions.
