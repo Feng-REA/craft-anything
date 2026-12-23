@@ -45,7 +45,8 @@ pub fn specs() -> Vec<ToolSpec> {
             .union(Effects::EXECUTES_FOREIGN_CODE)
             .union(Effects::WRITES_FILESYSTEM)
             .union(Effects::MUTATES_SESSION)
-            .union(Effects::CHANGES_UI_STATE),
+            .union(Effects::CHANGES_UI_STATE)
+            .union(Effects::CARRIES_TARGET_CONTENT),
         requires: Requires::Nothing,
         input_schema: schema_of::<CaptureParams>,
         run: native_window_capture,
