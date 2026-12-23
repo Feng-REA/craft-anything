@@ -1737,8 +1737,8 @@ mod tests {
         image_base_switch_and_case(code, entries, bytes, &[]).0
     }
 
-    /// The same with `case` at 0x1080, and how many jumps count as unresolved.
-    fn image_base_switch_and_case(code: &[u8], entries: &[u32], bytes: &[u8], case: &[u8]) -> (Vec<u64>, u32) {
+    /// The program for it, with `case` at 0x1080.
+    fn image_base_program(code: &[u8], entries: &[u32], bytes: &[u8], case: &[u8]) -> (Image, Program) {
         let mut text = vec![0xcc; 0x200.max(0x100 + entries.len() * 4)];
         text[..code.len()].copy_from_slice(code);
         text[0x80..0xe0].fill(0xc3);
@@ -1749,7 +1749,14 @@ mod tests {
         text[0x180..0x180 + bytes.len()].copy_from_slice(bytes);
         let mut bin = craft_anything_formats::Binary::raw(craft_anything_formats::Arch::X86_64, 0x11000, text.len() as u64, 0);
         (bin.format, bin.image_base, bin.function_starts) = (Format::Pe, 0x10000, vec![0x110c0]);
-        let p = Program::analyze(&Image::from_binary(Arc::from(text), bin), &Limits::default(), &NoControl).unwrap();
+        let image = Image::from_binary(Arc::from(text), bin);
+        let p = Program::analyze(&image, &Limits::default(), &NoControl).unwrap();
+        (image, p)
+    }
+
+    /// The targets with `case`, and how many jumps count as unresolved.
+    fn image_base_switch_and_case(code: &[u8], entries: &[u32], bytes: &[u8], case: &[u8]) -> (Vec<u64>, u32) {
+        let (_, p) = image_base_program(code, entries, bytes, case);
         let f = p.functions.get(&0x11000).unwrap();
         let targets: Vec<u64> = f.jump_tables.iter().flat_map(|t| &t.targets).map(|t| t - 0x10000).collect();
         assert!(targets.iter().all(|t| f.contains(t + 0x10000)), "{:?}", f.blocks);
@@ -1872,6 +1879,21 @@ mod tests {
         let unknown = [&[0x90; 9][..], &load, &JUMP].concat();
         assert_eq!(image_base_switch(&unknown, &entries, &[]), [0x1080, 0x1081]);
         assert_eq!(image_base_switch(&unknown, &[0x1080, 0x10d0, 0x1081, 0], &[]), [0x1080, 0x1081]);
+    }
+
+    /// The pseudo-C had the other cases only, as if they were all.
+    #[test]
+    fn a_case_that_is_another_functions_entry_is_in_the_pseudo_c() {
+        // cmp ecx, 2; ja: two cases here, or one, or none, and the function at 0x10c0.
+        let code = [&[0x83, 0xf9, 2], &JA[..], &[0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0xed, 0xef, 0xff, 0xff], &JUMP].concat();
+        for entries in [[0x1080, 0x10c0, 0x1081], [0x1080, 0x10c0, 0x1080], [0x10c0; 3]] {
+            let (image, p) = image_base_program(&code, &entries, &[], &[]);
+            let c = crate::pseudo::lift(&image, &p, p.functions.get(&0x11000).unwrap(), &|_| None);
+            let (_, switch) = c.text.split_once("switch (rcx) {").unwrap_or_else(|| panic!("{}", c.text));
+            assert!(entries.iter().all(|t| switch.matches(&format!("case_{:x}:", t + 0x10000)).count() == 1), "{}", c.text);
+            assert!(switch.split_once("case_110c0:").unwrap().1.trim_start().starts_with("return sub_110c0(); /* tail call */\n"), "{}", c.text);
+            assert_eq!(c.calls, ["sub_110c0"]);
+        }
     }
 
     #[test]
