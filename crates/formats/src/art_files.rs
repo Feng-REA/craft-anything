@@ -523,6 +523,10 @@ pub fn parse_vdex(data: &[u8]) -> Option<ArtFile> {
                     let (c, trunc) = count_dex(b);
                     embedded = c;
                     embedded_truncated |= trunc;
+                    if !b.is_empty() && c == 0 {
+                        dex_section_readable = false;
+                        warn(&mut warnings, "the DEX section is non-empty but contains no recognized DEX header; bytecode status is unknown".into());
+                    }
                 }
                 _ => {}
             }
@@ -601,7 +605,11 @@ fn parse_old_vdex(data: &[u8], version: &str, header_size: usize, warnings: &mut
                             let (c, trunc) = count_dex(b);
                             embedded = c;
                             embedded_truncated = trunc;
-                            embedded_known = true;
+                            if !b.is_empty() && c == 0 {
+                                warn(warnings, "the DEX section is non-empty but contains no recognized DEX header; bytecode status is unknown".into());
+                            } else {
+                                embedded_known = true;
+                            }
                         }
                         None => {
                             warn(warnings, "the DEX section runs past the end of the file".into());
@@ -675,8 +683,9 @@ pub fn parse_oat(data: &[u8]) -> Option<ArtFile> {
         Some(layout) => match read_header(oat, layout) {
             Some((h, kv_start)) => {
                 let settings = read_key_values(oat, kv_start, h.key_value_size, &mut warnings);
+                let kv_end = kv_start.checked_add(h.key_value_size as usize);
                 if let Some(rec) = layout.records {
-                    dex_list = read_dex_list(oat, &h, rec, &mut warnings);
+                    dex_list = read_dex_list(oat, &h, kv_end, rec, &mut warnings);
                 }
                 header = Some(h);
                 settings
@@ -786,7 +795,10 @@ fn settings_by_key(oat: &[u8]) -> Vec<(String, String)> {
             window.windows(pat.len()).enumerate().find_map(|(i, w)| (w == pat.as_slice() && (i == 0 || window.get(i - 1) == Some(&0))).then_some(i))
         {
             let rest = window.get(at.saturating_add(pat.len())..).unwrap_or_default();
-            let value: String = String::from_utf8_lossy(rest.split(|c| *c == 0).next().unwrap_or_default()).chars().take(MAX_VALUE).collect();
+            let Some(end) = rest.iter().position(|c| *c == 0) else {
+                continue;
+            };
+            let value: String = String::from_utf8_lossy(rest.get(..end).unwrap_or_default()).chars().take(MAX_VALUE).collect();
             settings.push((key.to_string(), value));
         }
     }
@@ -794,8 +806,15 @@ fn settings_by_key(oat: &[u8]) -> Vec<(String, String)> {
 }
 
 /// The DEX records, one after another from the header's DEX list offset.
-fn read_dex_list(oat: &[u8], h: &OatHeader, rec: DexRecord, warnings: &mut Vec<String>) -> Vec<OatDex> {
+fn read_dex_list(oat: &[u8], h: &OatHeader, kv_end: Option<usize>, rec: DexRecord, warnings: &mut Vec<String>) -> Vec<OatDex> {
     let count = h.dex_file_count as usize;
+    if count == 0 {
+        return Vec::new();
+    }
+    if kv_end.is_none_or(|min_off| (h.dex_list_offset as usize) < min_off) {
+        warn(warnings, format!("the DEX list offset ({}) overlaps the OAT header or key-value store; skipped DEX list", h.dex_list_offset));
+        return Vec::new();
+    }
     if count > MAX_DEX {
         warn(warnings, format!("{count} DEX files are listed; read at most {MAX_DEX}"));
     }
@@ -1140,5 +1159,37 @@ mod tests {
         write_sh(&mut elf, 4, 25, 3, 0, 0x1c0, 35, 0, 0); // .shstrtab
         let ArtFile::Oat { version, header_offset, header_confirmed, .. } = parse_oat(&elf).unwrap() else { panic!() };
         assert_eq!((version.as_str(), header_offset, header_confirmed), ("238", 0x100, true));
+
+        // Unknown-version OAT heuristic omits unterminated trailing values while keeping complete ones.
+        let heur = settings_by_key(b"pic\0true\0compiler-filter\0speed");
+        assert_eq!(heur, vec![("pic".into(), "true".into())]);
+
+        // OAT DEX list overlapping the header/key-value store is skipped with a warning.
+        let mut overlap_warn = Vec::new();
+        let bad_h = OatHeader {
+            checksum: 0,
+            instruction_set: "arm64".into(),
+            instruction_set_features: 0,
+            dex_file_count: 1,
+            dex_list_offset: 16,
+            key_value_size: 32,
+            other_fields: vec![],
+            layout_checked: "test".into(),
+        };
+        let recs = read_dex_list(&[0u8; 128], &bad_h, Some(64), DexRecord { copies_dex_header: false, bss_mappings: 0 }, &mut overlap_warn);
+        assert!(recs.is_empty());
+        assert!(overlap_warn.iter().any(|w| w.contains("overlaps")), "{overlap_warn:?}");
+
+        // Nonempty VDEX 027 DEX section with no recognized DEX header reports embedded_dex_known = false.
+        let mut vdex_garbage = Vec::new();
+        vdex_garbage.extend_from_slice(b"vdex027\0");
+        vdex_garbage.extend_from_slice(&1u32.to_le_bytes()); // 1 section
+        vdex_garbage.extend_from_slice(&1u32.to_le_bytes()); // kind = dex_files
+        vdex_garbage.extend_from_slice(&24u32.to_le_bytes()); // offset
+        vdex_garbage.extend_from_slice(&16u32.to_le_bytes()); // size (nonempty)
+        vdex_garbage.extend_from_slice(&[0xde; 16]); // garbage, no DEX magic
+        let ArtFile::Vdex { embedded_dex, embedded_dex_known, warnings: vw, .. } = parse_vdex(&vdex_garbage).unwrap() else { panic!() };
+        assert_eq!((embedded_dex, embedded_dex_known), (0, false));
+        assert!(vw.iter().any(|w| w.contains("no recognized DEX header")), "{vw:?}");
     }
 }

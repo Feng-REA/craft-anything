@@ -277,6 +277,9 @@ pub fn parse(data: &[u8]) -> Result<Document, FormatError> {
             }
         }
         let name = string_field(&ef, 3, &mut string_truncated).unwrap_or_default();
+        if depth == 0 && name.is_empty() {
+            return Err(FormatError::Malformed("protobuf XML root element has no name".into()));
+        }
         let namespace = string_field(&ef, 2, &mut string_truncated).filter(|s| !s.is_empty());
         saw_element = true;
         doc.nodes.push(Node::Start { depth, name: name.clone(), namespace, line: 0, attributes });
@@ -345,7 +348,9 @@ fn config_qualifiers_tracked(data: &[u8], string_truncated: &mut bool) -> Result
         q.push(format!("mcc{}", num(1)));
     }
     if num(2) != 0 {
-        q.push(format!("mnc{}", num(2)));
+        // Explicit mnc0 is encoded as 0xffff in AAPT2's Configuration protobuf, whereas 0 means unset.
+        let mnc = if num(2) == 0xffff { 0 } else { num(2) };
+        q.push(format!("mnc{mnc}"));
     }
     let locale = string_field(&fs, 3, string_truncated).map(|l| qualifier_locale(&l)).unwrap_or_default();
     if !locale.is_empty() {
@@ -408,13 +413,14 @@ fn compound_items(
     let cf = fields(compound)?;
     let mut parent = None;
     let mut bag = Vec::new();
-    let mut push = |name: String,
-                    it: Option<&[u8]>,
-                    budget: &mut usize,
-                    bytes_left: &mut usize,
-                    truncated: &mut bool,
-                    bytes_exhausted: &mut bool,
-                    string_truncated: &mut bool|
+    let push = |bag: &mut Vec<BagItem>,
+                name: String,
+                it: Option<&[u8]>,
+                budget: &mut usize,
+                bytes_left: &mut usize,
+                truncated: &mut bool,
+                bytes_exhausted: &mut bool,
+                string_truncated: &mut bool|
      -> Result<(), FormatError> {
         if bag.len() >= MAX_BAG || *budget == 0 {
             *truncated = true;
@@ -445,6 +451,10 @@ fn compound_items(
             .filter(|p| p != "@0x00000000");
         for (n, f) in &sf {
             let (3, Field::Bytes(eb)) = (n, f) else { continue };
+            if bag.len() >= MAX_BAG || *budget == 0 {
+                *truncated = true;
+                break;
+            }
             let ef = fields(eb)?;
             let name = match message(&ef, 3).map(|r| reference(r, string_truncated)).transpose()? {
                 Some((shown, id, _)) => {
@@ -456,7 +466,7 @@ fn compound_items(
                 }
                 None => format!("@{:#010x}", 0),
             };
-            push(name, message(&ef, 4), budget, bytes_left, truncated, bytes_exhausted, string_truncated)?;
+            push(&mut bag, name, message(&ef, 4), budget, bytes_left, truncated, bytes_exhausted, string_truncated)?;
             if *bytes_exhausted {
                 break;
             }
@@ -466,8 +476,12 @@ fn compound_items(
         // gives array items no name.
         for (n, f) in fields(array)? {
             let (1, Field::Bytes(eb)) = (n, f) else { continue };
+            if bag.len() >= MAX_BAG || *budget == 0 {
+                *truncated = true;
+                break;
+            }
             let ef = fields(eb)?;
-            push(format!("@{:#010x}", 0), message(&ef, 3), budget, bytes_left, truncated, bytes_exhausted, string_truncated)?;
+            push(&mut bag, format!("@{:#010x}", 0), message(&ef, 3), budget, bytes_left, truncated, bytes_exhausted, string_truncated)?;
             if *bytes_exhausted {
                 break;
             }
@@ -478,6 +492,10 @@ fn compound_items(
         // other 0x01000004).
         for (n, f) in fields(plural)? {
             let (1, Field::Bytes(eb)) = (n, f) else { continue };
+            if bag.len() >= MAX_BAG || *budget == 0 {
+                *truncated = true;
+                break;
+            }
             let ef = fields(eb)?;
             let id: u32 = match varint_field(&ef, 3).unwrap_or(0) {
                 0 => 0x0100_0005,
@@ -487,7 +505,7 @@ fn compound_items(
                 4 => 0x0100_0009,
                 _ => 0x0100_0004,
             };
-            push(format!("@{id:#010x}"), message(&ef, 4), budget, bytes_left, truncated, bytes_exhausted, string_truncated)?;
+            push(&mut bag, format!("@{id:#010x}"), message(&ef, 4), budget, bytes_left, truncated, bytes_exhausted, string_truncated)?;
             if *bytes_exhausted {
                 break;
             }
@@ -962,5 +980,29 @@ mod tests {
         assert!(budgeted.truncated);
         assert!(budgeted.entries.len() < 10, "retained-byte budget must stop cloning early: {}", budgeted.entries.len());
         assert!(budgeted.warnings.iter().any(|w| w.starts_with("resource value budget")), "{:?}", budgeted.warnings);
+
+        // Empty root element name is rejected.
+        let empty_root = bytes(1, &[]);
+        assert!(parse(&empty_root).is_err());
+
+        // Explicit mnc0 (0xffff) renders as `mnc0`, while 0 remains omitted.
+        let mnc0 = [key(1, 0), var(310), key(2, 0), var(0xffff)].concat();
+        assert_eq!(config_qualifiers(&mnc0).unwrap(), ("mcc310-mnc0".into(), String::new()));
+        let mnc_unset = [key(1, 0), var(310), key(2, 0), var(0)].concat();
+        assert_eq!(config_qualifiers(&mnc_unset).unwrap(), ("mcc310".into(), String::new()));
+
+        // Bag budget check stops BEFORE decoding an excess malformed entry, while an exact-fit bag
+        // stays non-truncated.
+        let valid_entry = bytes(3, &bytes(4, &bytes(2, &bytes(1, b"ok"))));
+        let malformed_entry = bytes(3, &[0xff, 0xff, 0xff]);
+        let style_exact = bytes(2, &valid_entry);
+        let (mut budget, mut left, mut trunc, mut ex, mut st) = (1usize, 1024usize, false, false, false);
+        let exact_bag = compound_items(&style_exact, &mut budget, &mut left, &mut trunc, &mut ex, &mut st).unwrap().unwrap();
+        assert!(!trunc && exact_bag.1.len() == 1);
+
+        let style_overflow = bytes(2, &[valid_entry, malformed_entry].concat());
+        let (mut budget, mut left, mut trunc, mut ex, mut st) = (1usize, 1024usize, false, false, false);
+        let capped_bag = compound_items(&style_overflow, &mut budget, &mut left, &mut trunc, &mut ex, &mut st).unwrap().unwrap();
+        assert!(trunc && capped_bag.1.len() == 1, "excess malformed entry must not discard retained prefix");
     }
 }
