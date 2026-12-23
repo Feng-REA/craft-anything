@@ -3362,6 +3362,12 @@ Owner: open · Status: in progress
       — claimed: haranishi, branch bugfix/r3.11-tail-call-site
 - [x] Discard stale overran-function cross-references once function boundaries settle while maintaining a strict global `max_xrefs` cap in function discovery order and backfilling clipped slots cleanly.
       — claimed: Plastic-time, branch bugfix/r3.11-overran-function-xrefs
+- [x] Tables of functions and texts in the data of current Mach-O programs (callback tables,
+      vtables, string constants) count as references: `native_xrefs_list`, `address_taken` and a
+      string's `references` showed none, because these files pack their pointers. The chains that
+      link the packed pointers are followed, so a number beside them is never taken for one, and
+      pointers that can't be followed are said.
+      — claimed: haranishi, branch bugfix/r3.11-pointers-in-chained-fixups
 - [x] Resolve known library argument counts across ELF symbol-version (`@GLIBC_…`, `@@GLIBC_…`) and Darwin symbol-variant (`$UNIX2003`, `$INODE64`) suffixes when lifting imported calls to pseudo-C.
       — claimed: Plastic-time, branch bugfix/r3.11-disasm-versioned-import-arity
 - [x] Record full register-list and base-pointer read/write effects for ARM32 and Thumb `pop`, `push`,

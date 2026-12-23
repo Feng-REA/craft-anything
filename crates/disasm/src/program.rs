@@ -521,7 +521,12 @@ impl Program {
         // Data → code and data → string pointers.
         ctl.progress(0.93, "scanning data for pointers");
         let string_index: BTreeMap<u64, usize> = strings.iter().enumerate().map(|(i, s)| (s.addr, i)).collect();
-        pointer_scan(img, mode, limits, &functions, &string_index, &mut all_xrefs);
+        if !pointer_scan(img, mode, limits, &functions, &string_index, &mut all_xrefs) {
+            limitations.push((
+                "data_pointers_incomplete".into(),
+                "some of the pointers in the program's data couldn't be read; a function or text used only from there may show no references".into(),
+            ));
+        }
         let strings = split_at_references(strings, &all_xrefs);
         let string_index: BTreeMap<u64, usize> = strings.iter().enumerate().map(|(i, s)| (s.addr, i)).collect();
         // Re-classify references that land on strings.
@@ -1259,11 +1264,35 @@ fn prologue_scan(img: &Image, mode: Mode, covered: &BTreeMap<u64, u64>) -> Vec<u
     out
 }
 
-fn pointer_scan(img: &Image, mode: Mode, limits: &Limits, functions: &BTreeMap<u64, Function>, strings: &BTreeMap<u64, usize>, xrefs: &mut Vec<Xref>) {
+/// False when some of the pointers in the data couldn't be read.
+fn pointer_scan(img: &Image, mode: Mode, limits: &Limits, functions: &BTreeMap<u64, Function>, strings: &BTreeMap<u64, usize>, xrefs: &mut Vec<Xref>) -> bool {
     let bin = &img.bin;
     let ptr = img.pointer_size();
     if ptr < 4 {
-        return;
+        return true;
+    }
+    let mut note = |from: u64, v: u64| {
+        if xrefs.len() >= limits.max_xrefs {
+            return false;
+        }
+        let code_target = clean_code_addr(mode, v);
+        if functions.contains_key(&code_target) {
+            xrefs.push(Xref { from, to: code_target, kind: XrefKind::Pointer });
+        } else if strings.contains_key(&v) {
+            xrefs.push(Xref { from, to: v, kind: XrefKind::String });
+        }
+        true
+    };
+    let mut complete = true;
+    if let Some(fixups) = bin.chained_fixups {
+        complete = craft_anything_formats::macho::chained_pointers(&img.data, bin, fixups, limits.max_data_scan / 8, |from, to| {
+            note(from, to);
+        });
+        // Only a program that is always loaded at its own address can hold plain addresses
+        // outside the chains. In any other image such a word is a number.
+        if bin.kind != "executable" || bin.mitigations.pie != Some(false) {
+            return complete;
+        }
     }
     let mut budget = limits.max_data_scan;
     for s in bin.sections.iter().filter(|s| s.alloc && !s.exec && matches!(s.kind, "data" | "rodata" | "other" | "metadata")) {
@@ -1274,20 +1303,14 @@ fn pointer_scan(img: &Image, mode: Mode, limits: &Limits, functions: &BTreeMap<u
         let first = (ptr - (s.addr % ptr)) % ptr;
         let mut i = first as usize;
         while i + ptr as usize <= bytes.len() {
-            if xrefs.len() >= limits.max_xrefs {
-                return;
-            }
             let Some(w) = bytes.get(i..i + ptr as usize) else { break };
             let v = if ptr == 8 { w.try_into().ok().map(u64::from_le_bytes) } else { w.try_into().ok().map(|x| u64::from(u32::from_le_bytes(x))) };
             if let Some(v) = v
                 && v != 0
             {
                 let Some(from) = s.addr.checked_add(i as u64) else { break };
-                let code_target = clean_code_addr(mode, v);
-                if functions.contains_key(&code_target) {
-                    xrefs.push(Xref { from, to: code_target, kind: XrefKind::Pointer });
-                } else if strings.contains_key(&v) {
-                    xrefs.push(Xref { from, to: v, kind: XrefKind::String });
+                if !note(from, v) {
+                    return complete;
                 }
             }
             i += ptr as usize;
@@ -1296,6 +1319,7 @@ fn pointer_scan(img: &Image, mode: Mode, limits: &Limits, functions: &BTreeMap<u
             break;
         }
     }
+    complete
 }
 
 /// `_start` passes `main` to `__libc_start_main` in the first argument register.

@@ -324,7 +324,8 @@ fn native_function_callers_list(ctx: &mut Ctx<'_>, params: Value) -> Result<Tool
             .confidence(Confidence::Derived)
             .coverage(Coverage::complete(list.len() as u64))
             .location(Location::address(f.entry))
-            .limitation(Limitation::new("direct_calls_only", "callers that reach it through function pointers are not listed (see address_taken)"));
+            .limitation(Limitation::new("direct_calls_only", "callers that reach it through function pointers are not listed (see address_taken)"))
+            .limitations(super::native_listing::data_pointers_limitation(&st.prog.limitations));
         if list.is_empty() {
             b = b.limitation(Limitation::new("no_static_callers", "no direct callers found; it may be an entry point, a callback or only reached indirectly"));
         }
@@ -369,6 +370,7 @@ fn native_function_references_list(ctx: &mut Ctx<'_>, params: Value) -> Result<T
             .confidence(Confidence::Derived)
             .coverage(Coverage::complete(rows.len() as u64))
             .location(Location::address(f.entry))
+            .limitations(super::native_listing::data_pointers_limitation(&st.prog.limitations).filter(|_| matches!(p.direction, Direction::Incoming)))
             .build()?;
         Ok(ToolOutput::evidence(e))
     })
