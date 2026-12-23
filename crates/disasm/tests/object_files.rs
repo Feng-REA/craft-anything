@@ -2,6 +2,7 @@
 //! until the relocations are followed. Layouts: the ELF gABI with its x86-64 and AArch64
 //! supplements, the PE/COFF specification, and Apple's `<mach-o/loader.h>` and `<mach-o/reloc.h>`.
 
+use craft_anything_disasm::dataflow::def_use;
 use craft_anything_disasm::pseudo::lift;
 use craft_anything_disasm::{Image, Limits, NoControl, Program, XrefKind};
 use craft_anything_testkit::mutations;
@@ -286,6 +287,29 @@ fn a_jump_to_another_file_is_a_call() {
     let (img, p) = analyze(object_file::elf(62, &[(".text", 6, &[0xe9, 0, 0, 0, 0])], &symbols, &[Relocation { section: 0, symbol: 2, ..jump(1, 4, -4) }]));
     let code = lift(&img, &p, p.function_by_name("beta").unwrap(), &|_| None).text;
     assert!(code.contains("return puts(rdi);"), "{code}");
+}
+
+#[test]
+fn a_call_in_an_object_file_for_windows_takes_its_arguments_as_there() {
+    // `ext` becomes a function of the C library, and `beta` stores what it had as a number:
+    // mov [rsp + 32], edi; nop
+    let mut bytes = coff(false);
+    for (old, new) in [(&b"ext\0"[..], &b"free"[..]), (&[0xbf, 4, 2, 0, 0], &[0x89, 0x7c, 0x24, 32, 0x90])] {
+        // The last one: the names of the sections end in `ext`, too.
+        let at = bytes.windows(old.len()).rposition(|w| w == old).unwrap();
+        bytes[at..at + old.len()].copy_from_slice(new);
+    }
+    let (img, p) = analyze(bytes);
+    for (name, call) in [("alpha", "free(rcx);"), ("beta", "free(rcx, rdx, r8, r9, edi);")] {
+        let f = p.function_by_name(name).unwrap();
+        let code = lift(&img, &p, f, &|_| None).text;
+        assert!(code.contains(call), "{name}: {code}");
+        let flow = def_use(&img, &p, f, 100, 100);
+        let defines = |kind| flow.nodes.iter().filter(|n| n.kind == kind).flat_map(|n| n.defines.clone()).collect::<Vec<_>>();
+        assert_eq!(defines("parameter"), ["rcx", "rdx", "r8", "r9"], "{name}");
+        // A call leaves `rdi` and `rsi` as they are.
+        assert!(defines("instruction").contains(&"r11".to_string()) && !defines("instruction").contains(&"rdi".to_string()), "{name}: {flow:?}");
+    }
 }
 
 #[test]

@@ -5,7 +5,7 @@
 use crate::decode::{ArmConsts, Flow, Insn, Kind, Mode, Op};
 use crate::image::Image;
 use crate::program::{Function, Program};
-use craft_anything_formats::{Format, hex_addr};
+use craft_anything_formats::hex_addr;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,14 +60,14 @@ fn ignored(mode: Mode, r: &str) -> bool {
 pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_edges: usize) -> DefUse {
     let mode = prog.mode;
     let args: &[&str] = match mode {
-        Mode::X64 if img.bin.format == Format::Pe => &["rcx", "rdx", "r8", "r9"],
+        Mode::X64 if img.windows_calls() => &["rcx", "rdx", "r8", "r9"],
         Mode::X64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
         Mode::A64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
         Mode::A32 | Mode::T32 => &["r0", "r1", "r2", "r3"],
         _ => &[],
     };
     let clobbered: &[&str] = match mode {
-        Mode::X64 if img.bin.format == Format::Pe => &["rax", "rcx", "rdx", "r8", "r9", "r10", "r11"],
+        Mode::X64 if img.windows_calls() => &["rax", "rcx", "rdx", "r8", "r9", "r10", "r11"],
         Mode::X64 => &["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"],
         Mode::A64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17"],
         Mode::A32 | Mode::T32 => &["r0", "r1", "r2", "r3", "r12"],

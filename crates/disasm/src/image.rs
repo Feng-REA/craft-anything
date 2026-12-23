@@ -89,6 +89,11 @@ impl Image {
         self.bin.format
     }
 
+    /// Whether its x86-64 code passes arguments as Windows does, which the object files for it do too.
+    pub fn windows_calls(&self) -> bool {
+        matches!(self.bin.format, Format::Pe | Format::Coff)
+    }
+
     /// File-backed bytes at `va` (never crossing the end of the section).
     pub fn read(&self, va: u64, len: usize) -> Option<&[u8]> {
         self.bin.read(&self.data, va, len)

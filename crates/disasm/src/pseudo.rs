@@ -7,7 +7,6 @@
 use crate::decode::{ArmConsts, Cond, Flow, Insn, Kind, MemOp, Mode, Op, Shift, UNRESOLVED, canonical_reg};
 use crate::image::Image;
 use crate::program::{Function, Program};
-use craft_anything_formats::Format;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1566,7 +1565,7 @@ fn simplify(lines: &mut Vec<Line>) {
 pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Option<String>) -> Pseudo {
     let mode = prog.mode;
     let arg_regs: &'static [&'static str] = match mode {
-        Mode::X64 if img.bin.format == Format::Pe => &["rcx", "rdx", "r8", "r9"],
+        Mode::X64 if img.windows_calls() => &["rcx", "rdx", "r8", "r9"],
         Mode::X64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
         Mode::A64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
         Mode::A32 | Mode::T32 => &["r0", "r1", "r2", "r3"],
@@ -1642,7 +1641,7 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
         "int64_t"
     };
     let signature = format!("{ret_ty} {name}({})", params.iter().map(|p| format!("int64_t {p}")).collect::<Vec<_>>().join(", "));
-    let win64 = mode == Mode::X64 && img.bin.format == Format::Pe;
+    let win64 = mode == Mode::X64 && img.windows_calls();
     let mut lifter =
         Lifter { img, prog, names, mode, arg_regs, win64, tail_calls: &f.tail_calls, ret_reg, calls: BTreeSet::new(), strings: Vec::new(), asm_fallbacks: 0 };
     let n = f.blocks.len();
