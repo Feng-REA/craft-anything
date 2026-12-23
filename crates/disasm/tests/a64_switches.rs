@@ -147,8 +147,16 @@ fn the_check_of_the_index_says_how_many_cases_there_are() {
 #[test]
 fn a_way_around_the_check_or_with_another_table_is_said() {
     const NOP: u32 = 0xd503_201f;
-    // From 0x1018 on: b.hi 0x1028; ldrb w8, [x9, x11]; add x8, x10, x8, lsl #2; br x8; ret; b 0x1014
-    let switch = [0x5400_0088, 0x386b_6928, 0x8b08_0948, 0xd61f_0100, RET, 0x17ff_fffa];
+    let check = |how: &str, front: [u32; 6], sum: [u32; 2], first_cases: [u32; 2], unresolved: u32| {
+        // From 0x1018 on: b.hi 0x1028; ldrb w8, [x9, x11]; the sum and the jump; ret; b 0x1014
+        let switch = [0x5400_0088, 0x386b_6928, sum[0], sum[1], RET, 0x17ff_fffa];
+        let parts = [(BASE, code(&front)), (0x1018, code(&switch)), cases(4), (0x1040, code(&first_cases)), (0x1080, (0..8).collect())];
+        let p = analyze(&parts, &[]);
+        let f = &p.functions[&BASE];
+        assert_eq!(targets(f), [[0x1040, 0x1044, 0x1048, 0x104c]], "{how}");
+        assert_eq!(f.unresolved_indirect_jumps, unresolved, "{how}");
+        assert!(!p.functions.contains_key(&0x1080), "{how}: the table became a function");
+    };
     // cmp w11, #3, at 0x1014
     const CMP: u32 = 0x7100_0d7f;
     // adr x9, 0x1080; adr x10, 0x1040
@@ -171,13 +179,14 @@ fn a_way_around_the_check_or_with_another_table_is_said() {
         // cbnz w1, 0x102c; adr x9, 0x1080; adr x10, 0x1040
         ("a way that takes no address", [0x3500_0161, 0x1000_03e9, 0x1000_01ca, NOP, NOP, CMP], [RET, RET], 1),
     ] {
-        let parts = [(BASE, code(&front)), (0x1018, code(&switch)), cases(4), (0x1040, code(&first_cases)), (0x1080, (0..8).collect())];
-        let p = analyze(&parts, &[]);
-        let f = &p.functions[&BASE];
-        assert_eq!(targets(f), [[0x1040, 0x1044, 0x1048, 0x104c]], "{how}");
-        assert_eq!(f.unresolved_indirect_jumps, unresolved, "{how}");
-        assert!(!p.functions.contains_key(&0x1080), "{how}: the table became a function");
+        // add x8, x10, x8, lsl #2; br x8
+        check(how, front, [0x8b08_0948, 0xd61f_0100], first_cases, unresolved);
     }
+    // add x10, x10, x8, lsl #2; br x10: what the distances count from is gone after that.
+    let sum = [0x8b08_094a, 0xd61f_0140];
+    check("a sum in place of its address", usual, sum, [RET, RET], 0);
+    // b 0x1014
+    check("the same with a case that leads back to the check", usual, sum, [0x17ff_fff5, RET], 1);
 }
 
 /// `sub w10, w0, #7; cmp w10, #4; b.hs 0x101c; adr x9, 0x1080; ldrsb x8, [x9, w10, uxtw]; add x8, x9, x8, lsl #2; br x8; ret`

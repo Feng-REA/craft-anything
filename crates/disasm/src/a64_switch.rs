@@ -191,7 +191,8 @@ impl Proof {
 
 /// Whether a register has, where it's used, what the instruction at `written` left in it, on every way there.
 fn only_from(img: &Image, entry: u64, insns: &Insns, branches: &Branches, (reg, used, written): (&String, u64, u64), steps: &mut usize) -> bool {
-    let mut seen = BTreeSet::from([used]);
+    // The instruction at `used` may write the register itself, which counts when a loop leads back to it.
+    let mut seen = BTreeSet::new();
     let mut todo = vec![used];
     while let Some(at) = todo.pop() {
         let mut ways = ways(insns, branches, at).peekable();
