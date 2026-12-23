@@ -1164,9 +1164,9 @@ impl Resolver<'_> {
     /// Expand one load path (or run path) to candidate paths.
     fn expand(&self, name: &str, exe_dir: &Path, loader_dir: &Path) -> Option<PathBuf> {
         if let Some(r) = name.strip_prefix("@executable_path") {
-            Some(normalize(&exe_dir.join(r.trim_start_matches('/'))))
+            Some(exe_dir.join(r.trim_start_matches('/')))
         } else if let Some(r) = name.strip_prefix("@loader_path") {
-            Some(normalize(&loader_dir.join(r.trim_start_matches('/'))))
+            Some(loader_dir.join(r.trim_start_matches('/')))
         } else if name.starts_with('/') {
             Some(PathBuf::from(name))
         } else {
@@ -1176,12 +1176,14 @@ impl Resolver<'_> {
 
     /// The places to look for `path`, and what is there. Only the bundle and the roots are read; a
     /// path as the program names it (`absolute`) is also looked up below each root.
-    fn places(&self, path: &Path, absolute: bool) -> Vec<(PathBuf, Probe)> {
-        let path = normalize(path);
+    fn places(&self, spelled: &Path, absolute: bool) -> Vec<(PathBuf, Probe)> {
+        let path = normalize(spelled);
         let in_bundle = path.starts_with(&self.bundle);
+        let mut places = Vec::new();
         let mut found = Vec::new();
         if in_bundle {
-            found.push(path.clone());
+            // `..` behind a link goes up from where the link leads.
+            places.push((path.clone(), self.probe(spelled)));
         } else if !absolute {
             found.extend(self.in_root(&path));
         }
@@ -1189,7 +1191,7 @@ impl Resolver<'_> {
             let stripped = path.strip_prefix("/").unwrap_or(&path);
             found.extend(self.roots.iter().map(|r| normalize(&r.join(stripped))));
         }
-        let mut places: Vec<_> = found.into_iter().map(|c| (c.clone(), self.probe(&c))).collect();
+        places.extend(found.into_iter().map(|c| (c.clone(), self.probe(&c))));
         // The system's own libraries are seldom files, so a root without one doesn't settle it. macOS
         // opens no path of 1,024 bytes or more.
         if !in_bundle
@@ -1374,9 +1376,9 @@ fn apple_dylibs_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let mut roots = Vec::new();
     for r in &p.roots {
         let root = super::artifact_tools::abs_path(r, "roots entry")?;
-        let plain = normalize(&root);
-        // `..` behind a link goes up from where the link leads.
-        roots.push(if plain == root { root } else { std::fs::canonicalize(&root).unwrap_or(plain) });
+        // `..` behind a link goes up from where the link leads. Without the link it would be another folder.
+        let plain = normalize(&root) == root;
+        roots.push(if plain { root } else { std::fs::canonicalize(&root).map_err(|e| ToolError::invalid(format!("can't open the roots entry {r}: {e}")))? });
     }
     let mut res = Resolver { bundle: bundle.clone(), bundle_canon, roots, arch: p.architecture.map(DyldArch::name), max_images: p.max_images, bytes_read: 0 };
     // A framework's program is usually given through its links; the loader works from the real file.
@@ -1864,6 +1866,9 @@ mod tests {
             std::fs::create_dir(dir.path().join("Links")).unwrap();
             std::os::unix::fs::symlink(dir.path().join("Shared"), dir.path().join("Links/Shared")).unwrap();
             assert_eq!(outcomes(&with_root(dir.path().join("Links/Shared/../root")), helpers[0])[0], "resolved");
+            // Behind nothing it is no folder, though there is one without that part.
+            let nowhere = json!({"path": app, "roots": [dir.path().join("Gone/../root")]});
+            assert!(e.call("apple_dylibs_resolve", nowhere, crate::CallOptions::new(crate::Caller::Mcp)).is_err());
             // And this is the folder the bundle is in, under another name.
             std::os::unix::fs::symlink(dir.path(), dir.path().join("Links/Again")).unwrap();
             assert_eq!(outcomes(&with_root(dir.path().join("Links/Again")), "Contents/MacOS/Main")[5..], ["resolved", "unresolved"]);
@@ -1934,6 +1939,34 @@ mod tests {
             let kits = images.iter().filter(|p| p.ends_with("Versions/A/Kit")).count();
             assert_eq!((kits, images.iter().filter(|p| p.ends_with("Helper.dylib")).count()), (1, 1), "{images:?}");
             assert_eq!((&r["outcomes"]["unresolved"], &r["unreferenced_images"]), (&json!(null), &json!([])), "{r}");
+        }
+    }
+
+    /// `..` behind a link goes up from where the link leads, so a path in the bundle can end outside.
+    #[cfg(unix)]
+    #[test]
+    fn a_library_named_through_a_link_and_back_up_is_looked_for_behind_the_link() {
+        let e = Engine::new(crate::testing::session());
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Up.app");
+        let full = format!("{}/Contents/Frameworks/Folder/../Kit.dylib", app.display());
+        let names = [&full, "@executable_path/../Frameworks/Folder/../Kit.dylib", "@rpath/Folder/../Kit.dylib", "@rpath/Kit.dylib"];
+        let mut main = vec![fx::lc_rpath("@executable_path/../Frameworks")];
+        main.extend(names.map(|name| fx::lc_dylib(0xc, name)));
+        app_with(&app, &main, &[("Frameworks/Kit.dylib", 6, vec![])]);
+        let other = dir.path().join("Other");
+        std::fs::create_dir_all(other.join("Folder")).unwrap();
+        std::os::unix::fs::symlink(other.join("Folder"), app.join("Contents/Frameworks/Folder")).unwrap();
+        for there in [false, true] {
+            if there {
+                std::fs::write(other.join("Kit.dylib"), fx::macho_min(fx::CPU_ARM64, 6, &[], &[])).unwrap();
+            }
+            let r = call(&e, "apple_dylibs_resolve", json!({"path": app}));
+            let libraries = r["result"]["images"][0]["dependencies"].as_array().unwrap();
+            let outcomes: Vec<_> = libraries.iter().map(|d| d["outcome"].as_str().unwrap()).collect();
+            assert_eq!(outcomes, ["unresolved", "unresolved", "unresolved", "resolved"], "{r}");
+            let targets: Vec<_> = r["result"]["findings"].as_array().unwrap().iter().map(|f| f["target"].as_str().unwrap()).collect();
+            assert!(targets.len() == 3 && targets.iter().all(|t| t.ends_with("/Other/Kit.dylib")), "{targets:?}");
         }
     }
 
