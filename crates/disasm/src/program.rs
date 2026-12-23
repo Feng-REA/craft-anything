@@ -1084,21 +1084,30 @@ fn image_base_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<
     let base = img.bin.image_base;
     let at = |rva: i64| u64::try_from(rva).ok().and_then(|r| base.checked_add(r));
     let reg = |i: &Insn, n: usize| if let Some(Op::Reg(r)) = i.ops.get(n) { Some(canonical_reg(r)) } else { None };
+    // Whether it's all of a register, not only `cl` or `cx`. `ecx` counts: writing it clears the rest.
+    let full = |i: &Insn, n: usize| matches!(i.ops.get(n), Some(Op::Reg(r)) if r.starts_with('e') || r.starts_with('r') && !r.ends_with(['w', 'l']));
     let writes = |i: &Insn, r: &str| i.writes.iter().any(|w| w == r);
+    // A call may change the registers and the flags, so only what comes behind the last one counts.
+    let call = recent.iter().rposition(|i| matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }));
+    let recent: Vec<&Insn> = recent.iter().skip(call.map_or(0, |n| n + 1)).collect();
     // The last instruction before the `end`th that writes a register.
-    let writer = |r: &str, end: usize| (0..end).rev().find_map(|n| recent.get(n).filter(|i| writes(i, r)).map(|i| (n, i)));
+    let writer = |r: &str, end: usize| (0..end).rev().find_map(|n| recent.get(n).filter(|i| writes(i, r)).map(|i| (n, *i)));
     // How many values of a register reach the `end`th instruction, by the `cmp` and `ja` or the mask in front of it.
     let values = |mut r: String, end: usize| {
         let mut above = false;
         for i in recent.iter().take(end).rev() {
-            let own = reg(i, 0).as_ref() == Some(&r);
+            let own = full(i, 0) && reg(i, 0).as_ref() == Some(&r);
             match (i.mnemonic.as_str(), i.ops.get(1)) {
                 (op @ ("cmp" | "and"), Some(Op::Imm(n @ 0..4096))) if own && (above || op == "and") => return usize::try_from(n + 1).ok(),
-                ("mov" | "movzx" | "movsx" | "movsxd", Some(Op::Reg(from))) if own => r = canonical_reg(from),
+                ("mov" | "movsxd", Some(Op::Reg(from))) if own && full(i, 1) => r = canonical_reg(from),
                 ("cdqe", _) => {}
                 _ if writes(i, &r) => return None,
-                // The branch goes by the flags of the last instruction in front of it that sets them.
-                _ => above = i.cond.as_ref().map_or(above && !i.sets_flags, |c| *c == crate::decode::Cond::Above),
+                // The branch goes by the flags of the last instruction in front of it that sets them, and keeps no value
+                // away from the jump when it leads there itself.
+                _ => {
+                    let here = matches!(i.flow, Flow::Cond { target } if target > i.addr && target <= jmp.addr);
+                    above = i.cond.as_ref().map_or(above && !i.sets_flags, |c| *c == crate::decode::Cond::Above && !here);
+                }
             }
         }
         None
@@ -1124,10 +1133,10 @@ fn image_base_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<
     let index = canonical_reg(entry.index.as_deref()?);
     let count = values(index.clone(), load).or_else(|| {
         let (n, i) = writer(&index, load)?;
-        let Some(Op::Mem(m)) = i.ops.get(1).filter(|_| i.mnemonic == "movzx") else { return None };
+        let Some(Op::Mem(m)) = i.ops.get(1).filter(|_| i.mnemonic == "movzx" && full(i, 0)) else { return None };
         let (one, two) = (canonical_reg(m.base.as_deref()?), canonical_reg(m.index.as_deref()?));
         let known = [(&one, &two), (&two, &one)].into_iter().filter(|(b, _)| is_base(b, n)).find_map(|(_, value)| values(value.clone(), n))?;
-        let bytes = img.read(at(m.disp)?, known).filter(|b| m.size == 1 && b.len() == known)?;
+        let bytes = img.read(at(m.disp)?, known).filter(|b| m.size == 1 && m.scale == 1 && b.len() == known)?;
         bytes.iter().max().map(|b| usize::from(*b) + 1)
     });
     let table = at(entry.disp)?;
@@ -1738,8 +1747,6 @@ mod tests {
         assert_eq!(switch(&[&[0x83, 0xf9, 3], &JA, &[0x48, 0x63, 0xc1], &image_base(12), &look_up, &JUMP]), cases(2));
         // The same and cmp eax, 2; ja behind it: the program looks the number up itself, in a table of its own.
         assert_eq!(switch(&[&[0x83, 0xf9, 3], &JA, &[0x48, 0x63, 0xc1], &image_base(12), &look_up, &[0x83, 0xf8, 2, 0x77, 0x6d], &JUMP]), cases(3));
-        // cmp ecx, 1; cmp edx, 7; ja: that is about another value, so every entry that leads somewhere counts.
-        assert_eq!(switch(&[&[0x83, 0xf9, 1, 0x83, 0xfa, 7], &JA, &[0x48, 0x63, 0xc1], &image_base(15), &JUMP]), cases(8));
         // cmp ecx, 2; ja; and the distance added to r8, which holds the image base too. If it holds the address of the
         // table instead, it's another kind of table.
         let other = |to: [u8; 4]| [&JUMP[..7], &[0x4c, 0x8d, 0x05], &to, &[0x4c, 0x01, 0xc1, 0xff, 0xe1]].concat();
@@ -1749,6 +1756,21 @@ mod tests {
         // and ecx, 1; mov eax, [rdx + rcx*4 + 0x1100]; add rdx, rax; jmp rdx
         let mask = [0x8b, 0x84, 0x8a, 0x00, 0x11, 0, 0, 0x48, 0x01, 0xc2, 0xff, 0xe2];
         assert_eq!(switch(&[&[0x83, 0xe1, 1], &image_base(3), &mask]), cases(2));
+
+        // What doesn't limit the value: then every entry that leads somewhere counts.
+        let copy = [0x48, 0x63, 0xc1];
+        let twice = [&look_up[..3], &[0x42], &look_up[4..]].concat();
+        let unknown: [(&str, Vec<u8>); 6] = [
+            ("cmp ecx, 1; cmp edx, 7; ja: a check of another value", [&[0x83, 0xf9, 1, 0x83, 0xfa, 7], &JA[..], &copy, &image_base(15)].concat()),
+            ("cmp cl, 2; ja: the rest of ecx can be anything", [&[0x80, 0xf9, 2], &JA[..], &copy, &image_base(12)].concat()),
+            ("and cl, 1", [&[0x80, 0xe1, 1], &copy[..], &image_base(6)].concat()),
+            ("cmp ecx, 2; ja; call: the function called may change it", [&[0x83, 0xf9, 2], &JA[..], &[0xe8, 0xb2, 0, 0, 0], &copy, &image_base(17)].concat()),
+            ("cmp ecx, 2; ja to the next instruction", [&[0x83, 0xf9, 2], &JA[..2], &[0; 4], &copy, &image_base(12)].concat()),
+            ("cmp ecx, 1; ja; movzx eax, byte [rdx + rax*2 + 0x1180]", [&[0x83, 0xf9, 1], &JA[..], &copy, &image_base(12), &twice].concat()),
+        ];
+        for (what, code) in unknown {
+            assert_eq!(switch(&[&code, &JUMP]), cases(8), "{what}");
+        }
     }
 
     #[test]
@@ -1761,9 +1783,10 @@ mod tests {
         // cmp ecx, 3; ja: the fourth entry leads nowhere, so this isn't the whole table.
         let short = [&[0x83, 0xf9, 3], &JA[..], &load, &JUMP].concat();
         assert_eq!(image_base_switch(&short, &entries, &[]), [0x1080, 0x1081]);
-        // Nine bytes of `nop` instead: the table may as well have been read past its end.
+        // Nine bytes of `nop` instead: the table may as well have been read past its end. But a far entry isn't the end.
         let unknown = [&[0x90; 9][..], &load, &JUMP].concat();
         assert_eq!(image_base_switch(&unknown, &entries, &[]), [0x1080, 0x1081]);
+        assert_eq!(image_base_switch(&unknown, &[0x1080, 0x10d0, 0x1081, 0], &[]), [0x1080, 0x1081]);
     }
 
     #[test]

@@ -3369,7 +3369,7 @@ Owner: open · Status: in progress
 - [x] Read the `switch` of a 64-bit Windows program built with Visual C++: its table counts from the
       image base, often behind a table of bytes, and the function ended at the jump. Its cases, with
       their calls and texts, belong to it now. A table whose length no check in sight gives is read
-      as far as its entries lead into the function.
+      as far as its entries lead to code, without those outside of the function.
       — claimed: haranishi, branch bugfix/r3.11-visual-cpp-switches
 - [x] Pass an argument register used as a memory-indirect call's base as the call's argument, keep the static address of A32 PC-relative stores, and give import tail calls through `ldr pc`/`jmp [slot]` their register arguments and a `Pseudo.calls` entry.
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-call-args
