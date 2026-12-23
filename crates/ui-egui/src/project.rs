@@ -233,7 +233,7 @@ impl CraftApp {
         draft.repository.as_ref().is_some_and(|repo| !repo.ready(self.settings.deep_mode) || !draft.same_review(&self.state.make))
     }
 
-    /// Each frame, before finished jobs: a running confirmation learns that its review is gone.
+    /// Before finished jobs and again after each frame's input: a running confirmation learns that its review is gone.
     pub(crate) fn watch_confirmation(&mut self) {
         if let Some((live, draft)) = &self.confirming
             && self.review_changed(draft)
@@ -5051,6 +5051,7 @@ mod tests {
         };
         let ws = snapshot.create_pending(d.path(), "Build this", fields(), "digest".into()).unwrap();
         let approved_ws = snapshot.create_pending(d.path(), "Build this", fields(), "digest".into()).unwrap();
+        let racing = snapshot.create_pending(d.path(), "Build this", fields(), "digest".into()).unwrap();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         app.settings.deep_mode = true;
         let approved = crate::state::RepositoryDraft {
@@ -5091,12 +5092,29 @@ mod tests {
         assert_eq!(app.workspace.as_ref().unwrap().root, approved_ws.root);
 
         let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        app.confirming = Some((live.clone(), Box::new(draft)));
+        app.confirming = Some((live.clone(), Box::new(draft.clone())));
         app.watch_confirmation();
         assert!(live.load(std::sync::atomic::Ordering::SeqCst), "an unchanged review keeps confirming");
-        app.state.make = current;
+        app.state.make = current.clone();
         app.watch_confirmation();
         assert!(!live.load(std::sync::atomic::Ordering::SeqCst), "withdrawn consent reaches the running confirmation");
+        app.confirming = None;
+
+        // Consent withdrawn while the confirmation is already running: nothing is approved.
+        let held = craft_anything_platform::fs::open_lock_file(&racing.root.join(craft_anything_engine::workspace::MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        app.state.make = draft.clone();
+        app.created(racing.clone(), &draft, "test-backend".into(), None, false, Vec::new());
+        let job = app.creating.unwrap();
+        app.state.make = current;
+        app.watch_confirmation();
+        drop(held);
+        let done = wait_for_job(&mut app, job);
+        app.handle_done(done);
+        let saved = Workspace::open(&racing.root).unwrap();
+        assert!(saved.require_reviewed().is_err(), "a review withdrawn during confirmation approves nothing");
+        assert!(!saved.root.join(rebuild::repository::FILE).exists());
+        assert!(app.workspace.as_ref().is_none_or(|w| w.root != racing.root) && !app.runs.is_running(&racing.root));
     }
 
     #[test]

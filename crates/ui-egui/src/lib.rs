@@ -3065,6 +3065,8 @@ impl eframe::App for CraftApp {
             }
         }
         self.show(ui);
+        // Input this frame may have withdrawn the review: tell a running confirmation now, not a frame later.
+        self.watch_confirmation();
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
