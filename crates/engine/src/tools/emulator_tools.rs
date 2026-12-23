@@ -723,11 +723,7 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
                 let budget = rem.min(QUICK);
                 emulator_boot_id(&adb.clone().timeout(budget).idle_timeout(budget), &r.serial)
             });
-            headless(ctx)
-                .0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(serial, HeadlessRecord { avd_name: name.to_string(), boot_id, launched: l });
+            headless(ctx).0.lock().unwrap_or_else(PoisonError::into_inner).insert(serial, HeadlessRecord { avd_name: name.to_string(), boot_id, launched: l });
         } else {
             l.stop();
         }
@@ -827,11 +823,8 @@ fn end_emulator(
     if wait_until_gone(ctx, adb, serial, deadline)? {
         return Ok(());
     }
-    Err(ToolError::new(
-        ErrorCode::ProgramFailed,
-        format!("{serial} stayed offline and was still listed in adb when the stop wait budget ended."),
-    )
-    .with_remediation("Close the emulator's window or end its process, then start the device again with cold_boot true."))
+    Err(ToolError::new(ErrorCode::ProgramFailed, format!("{serial} stayed offline and was still listed in adb when the stop wait budget ended."))
+        .with_remediation("Close the emulator's window or end its process, then start the device again with cold_boot true."))
 }
 
 fn adb_emulator_start(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {

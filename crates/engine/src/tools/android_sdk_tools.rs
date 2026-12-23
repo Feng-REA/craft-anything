@@ -118,7 +118,10 @@ fn engines_android_sdk_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     if truncated {
         lims.push(Limitation::new(
             "truncated",
-            format!("A folder exceeded {} entries or a properties file exceeded its read cap; the lists or revisions may be incomplete.", android_sdk::MAX_ENTRIES),
+            format!(
+                "A folder exceeded {} entries or a properties file exceeded its read cap; the lists or revisions may be incomplete.",
+                android_sdk::MAX_ENTRIES
+            ),
         ));
     }
     let sdk_unreadable = sdk.as_ref().and_then(|s| s.read_error.as_deref());
@@ -139,9 +142,10 @@ fn engines_android_sdk_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     let has_platform_jar = sdk.as_ref().is_some_and(|s| s.platforms.iter().any(|p| p.path.join("android.jar").is_file()));
     let has_build_tools = BuildTool::ALL.iter().all(|t| sdk.as_ref().and_then(|s| s.build_tool(*t)).is_some());
     let can_build = has_platform_jar && has_build_tools;
-    let has_bootable_avd = sdk.as_ref().zip(avds.as_ref()).is_some_and(|(s, a)| {
-        a.devices.iter().any(|d| d.usable && d.system_image.as_deref().is_some_and(|rel| avd_system_image_present(s, rel)))
-    });
+    let has_bootable_avd = sdk
+        .as_ref()
+        .zip(avds.as_ref())
+        .is_some_and(|(s, a)| a.devices.iter().any(|d| d.usable && d.system_image.as_deref().is_some_and(|rel| avd_system_image_present(s, rel))));
     let can_emulate = sdk.as_ref().and_then(craft_anything_engines::emulator::program).is_some() && has_bootable_avd;
     let summary = match &sdk {
         Some(s) => format!(

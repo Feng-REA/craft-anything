@@ -377,7 +377,9 @@ fn read_apk(bytes: &[u8], file: &str) -> Value {
     let (dex, abis, abis_truncated) = code_of(&z, "", "");
     let Some(m) = z.entries.iter().find(|e| e.name == "AndroidManifest.xml") else {
         let mut v = json!({"file": file, "error": "no AndroidManifest.xml", "dex_files": dex, "abis": abis, "abis_truncated": abis_truncated});
-        if z.truncated && let Value::Object(o) = &mut v {
+        if z.truncated
+            && let Value::Object(o) = &mut v
+        {
             o.insert("zip_truncated".into(), json!(true));
         }
         return v;
@@ -403,7 +405,9 @@ fn read_apk(bytes: &[u8], file: &str) -> Value {
         }
         Err(e) => {
             let mut v = json!({"file": file, "error": format!("manifest: {e}"), "dex_files": dex, "abis": abis, "abis_truncated": abis_truncated});
-            if z.truncated && let Value::Object(o) = &mut v {
+            if z.truncated
+                && let Value::Object(o) = &mut v
+            {
                 o.insert("zip_truncated".into(), json!(true));
             }
             v
@@ -549,7 +553,9 @@ fn android_bundle_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     if budget_exhausted {
         lims.push(Limitation::new(
             "decompression_budget_exhausted",
-            format!("Stopped reading nested APKs after exhausting the {MAX_SET_DECOMPRESS_TOTAL}-byte total decompression budget; remaining parts were skipped."),
+            format!(
+                "Stopped reading nested APKs after exhausting the {MAX_SET_DECOMPRESS_TOTAL}-byte total decompression budget; remaining parts were skipped."
+            ),
         ));
     }
     if !duplicate_modules.is_empty() {
@@ -855,10 +861,7 @@ mod tests {
         assert_eq!(v2["result"]["package"], "com.example.real");
 
         // 3. Duplicate AAB module manifest entries report ambiguity instead of counting twice.
-        let dup_aab = zip_stored(&[
-            ("base/manifest/AndroidManifest.xml", b"bad1"),
-            ("base/manifest/AndroidManifest.xml", b"bad2"),
-        ]);
+        let dup_aab = zip_stored(&[("base/manifest/AndroidManifest.xml", b"bad1"), ("base/manifest/AndroidManifest.xml", b"bad2")]);
         let f3 = d.path().join("dup.aab");
         std::fs::write(&f3, &dup_aab).unwrap();
         let v3 = call(&engine(), BUNDLE_TOOL, json!({"path": f3}));
@@ -870,8 +873,7 @@ mod tests {
         let big_set = zip_stored(&[("a.apk", &base), ("b.apk", &feat_foo)]);
         let z = zip::parse(&big_set, 1000).unwrap();
         let entries: Vec<&zip::ZipEntry> = z.entries.iter().collect();
-        let (parts, _trunc, exhausted) =
-            inspect_apk_set(&big_set, &entries, base.len() as u64, &crate::CancelToken::default(), |_, _| {}).unwrap();
+        let (parts, _trunc, exhausted) = inspect_apk_set(&big_set, &entries, base.len() as u64, &crate::CancelToken::default(), |_, _| {}).unwrap();
         assert!(exhausted, "second APK must exhaust the shared budget");
         assert_eq!(parts.len(), 1);
     }

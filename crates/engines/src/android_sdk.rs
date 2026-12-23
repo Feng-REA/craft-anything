@@ -266,19 +266,7 @@ pub fn read(root: &Path, source: RootSource) -> Sdk {
     system_images.sort_by(|a, b| {
         version_key(&a.platform).cmp(&version_key(&b.platform)).then_with(|| (&a.platform, &a.tag, &a.abi).cmp(&(&b.platform, &b.tag, &b.abi)))
     });
-    Sdk {
-        root: root.to_path_buf(),
-        source,
-        platform_tools,
-        emulator,
-        build_tools,
-        platforms,
-        ndks,
-        cmdline_tools,
-        system_images,
-        truncated,
-        read_error,
-    }
+    Sdk { root: root.to_path_buf(), source, platform_tools, emulator, build_tools, platforms, ndks, cmdline_tools, system_images, truncated, read_error }
 }
 
 /// A program the SDK's `build-tools/<version>/` folder holds, which the build and signing tools run.

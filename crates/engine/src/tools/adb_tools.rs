@@ -715,8 +715,7 @@ fn adb_devices_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let needs_seen = p.for_check || matches!(default, Some(crate::android_device::DeviceRef::Avd(_)));
     let seen = needs_seen.then(|| super::emulator_tools::seen_from_devices(ctx, &adb, devices.clone()));
     let default_online = default.as_ref().is_some_and(|d| {
-        devices.iter().any(|x| x.is_online() && x.serial == d.text())
-            || seen.as_ref().is_some_and(|s| crate::android_device::default_online(s, d))
+        devices.iter().any(|x| x.is_online() && x.serial == d.text()) || seen.as_ref().is_some_and(|s| crate::android_device::default_online(s, d))
     });
     let pick = if p.for_check { seen.as_ref().map(|s| check_pick(s, default.as_ref())) } else { None };
     let summary = format!("{} device(s) attached, {online} online.", devices.len());
@@ -1380,23 +1379,19 @@ fn adb_app_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     {
         drop(staged);
         let apk_s = apk.to_string_lossy().into_owned();
-        let e = dev_ev(
-            ctx,
-            "adb_app_install",
-            serial,
-            json!({"serial": serial, "apk_path": apk_s, "replace": p.replace, "verify_existing_package": expected_pkg}),
-        )
-        .result(json!({
-            "apk_path": apk,
-            "apk_sha256": apk_sha256,
-            "replace": p.replace,
-            "installed_package": expected_pkg,
-            "already_installed_verified": true,
-            "output": "already installed with matching SHA-256",
-        }))
-        .summary(format!("Confirmed {} is already installed as {expected_pkg}.", apk.display()))
-        .coverage(Coverage::complete(1))
-        .build()?;
+        let e =
+            dev_ev(ctx, "adb_app_install", serial, json!({"serial": serial, "apk_path": apk_s, "replace": p.replace, "verify_existing_package": expected_pkg}))
+                .result(json!({
+                    "apk_path": apk,
+                    "apk_sha256": apk_sha256,
+                    "replace": p.replace,
+                    "installed_package": expected_pkg,
+                    "already_installed_verified": true,
+                    "output": "already installed with matching SHA-256",
+                }))
+                .summary(format!("Confirmed {} is already installed as {expected_pkg}.", apk.display()))
+                .coverage(Coverage::complete(1))
+                .build()?;
         return done(e);
     }
     let before = list_third_party_packages(&adb, serial);

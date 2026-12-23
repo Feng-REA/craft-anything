@@ -1266,13 +1266,12 @@ fn adb_walkthrough_replay(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         .map(|(k, c)| {
             let mut cmp = compare_capture(&old_dir, old_captures.get(k), &dir, c, p.other_app);
             if let Some(exp) = expected_package.as_deref() {
-                let old_in_app = old_captures
-                    .get(k)
-                    .and_then(|o| o.get("package"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|op| original_app_package == Some(op));
+                let old_in_app = old_captures.get(k).and_then(|o| o.get("package")).and_then(Value::as_str).is_some_and(|op| original_app_package == Some(op));
                 let new_pkg = c.get("package").and_then(Value::as_str);
-                if old_in_app && new_pkg != Some(exp) && let Value::Object(map) = &mut cmp {
+                if old_in_app
+                    && new_pkg != Some(exp)
+                    && let Value::Object(map) = &mut cmp
+                {
                     map.insert("changed".into(), json!(true));
                     map.insert("expected_package_mismatch".into(), json!(true));
                 }

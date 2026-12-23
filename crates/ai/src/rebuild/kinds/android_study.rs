@@ -236,8 +236,7 @@ fn read_promotion_intent_id(intent: &Path) -> Option<String> {
 
 /// Read the `walk_id` recorded in `dir/study-outcome.json`.
 fn study_outcome_walk_id(dir: &Path) -> Option<String> {
-    read_json(&dir.join(STUDY_OUTCOME_FILE))
-        .and_then(|doc| doc.get("walk_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
+    read_json(&dir.join(STUDY_OUTCOME_FILE)).and_then(|doc| doc.get("walk_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
 }
 
 /// Whether `walk` is verified to be the exact study walk whose promotion `intent` recorded.

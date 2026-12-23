@@ -400,16 +400,8 @@ fn is_root_dex(name: &str) -> bool {
 
 fn load_pkg(ctx: &Ctx<'_>, path: Option<&str>, want_dex: bool) -> Result<Pkg, ToolError> {
     let input = static_input::load(ctx, path, MAX_APK)?;
-    let mut pkg = Pkg {
-        zip: None,
-        dexes: Vec::new(),
-        warnings: Vec::new(),
-        input,
-        module: None,
-        scope: None,
-        split_base_extracted: false,
-        base_scan_issue: None,
-    };
+    let mut pkg =
+        Pkg { zip: None, dexes: Vec::new(), warnings: Vec::new(), input, module: None, scope: None, split_base_extracted: false, base_scan_issue: None };
     if dex::is_dex(&pkg.input.bytes) {
         pkg.dexes.push((pkg.input.name.clone(), pkg.input.bytes.to_vec()));
         return Ok(pkg);
@@ -1495,16 +1487,7 @@ fn android_resources_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let input = static_input::load(ctx, p.path.as_deref(), MAX_APK)?;
     let is_arsc = input.bytes.get(..2) == Some(&[0x02, 0x00]);
     let pkg = if is_arsc {
-        Pkg {
-            input,
-            zip: None,
-            dexes: Vec::new(),
-            warnings: Vec::new(),
-            module: None,
-            scope: None,
-            split_base_extracted: false,
-            base_scan_issue: None,
-        }
+        Pkg { input, zip: None, dexes: Vec::new(), warnings: Vec::new(), module: None, scope: None, split_base_extracted: false, base_scan_issue: None }
     } else {
         load_pkg(ctx, p.path.as_deref(), false)?
     };
