@@ -379,7 +379,8 @@ impl Program {
         let mut covered: BTreeMap<u64, u64> = BTreeMap::new();
         let all_parts = bin.function_parts.iter().map(|&a| clean(a)).filter(|&a| img.is_exec(a));
         let mut parts = all_parts.clone();
-        for round in 0..6 {
+        let mut looked_again = 0usize;
+        for round in 0.. {
             loop {
                 // A part belongs to its function. One that isn't reached from there, as when a
                 // switch isn't resolved, is listed on its own.
@@ -446,22 +447,34 @@ impl Program {
                     }
                 }
             }
-            if round > 0 && !bin.function_parts.is_empty() {
+            if round > 0 {
+                if bin.function_parts.is_empty() {
+                    break;
+                }
                 // Only a table read past its end may have led to a part. The scan below leaves that
-                // out, so go on with the parts that nothing leads to then.
+                // out, so go on with the parts that nothing leads to then. Each round finds at least
+                // one, and all of them together may look at as much as the first scan.
                 covered.clear();
                 for f in functions.values() {
                     if overran(f, &known) {
                         if ctl.cancelled() {
                             return Err(DisasmError::Cancelled);
                         }
-                        covered.extend(scan_function(&ctx, f.entry, &known).insns.iter().map(|(&a, &(len, _))| (a, a.wrapping_add(u64::from(len)))));
+                        let insns = scan_function(&ctx, f.entry, &known).insns;
+                        looked_again += insns.len();
+                        covered.extend(insns.iter().map(|(&a, &(len, _))| (a, a.wrapping_add(u64::from(len)))));
                     } else {
+                        looked_again += f.blocks.len();
                         covered.extend(f.blocks.iter().map(|b| (b.start, b.end)));
                     }
                 }
                 parts = all_parts.clone();
                 if !parts.clone().any(|a| !is_covered(&covered, a) && !known.contains(&a)) {
+                    break;
+                }
+                looked_again += bin.function_parts.len();
+                if looked_again >= limits.max_total_insns {
+                    hit_insn_cap = true;
                     break;
                 }
             }
@@ -1688,11 +1701,39 @@ mod tests {
         assert_eq!(found, [(0x1000, 3), (0x1080, 1), (0x1081, 1), (0x1088, 1), (0x108c, 1), (0x1090, 1), (0x10a0, 1), (0x10b0, 1)]);
     }
 
+    #[test]
+    fn no_part_is_lost_when_each_one_listed_cuts_the_table_shorter() {
+        // 0x1000: jmp [rax*8 + 0x1200]. Each of the 16 parts jumps to a `ret` in front of the one before it, and the
+        // table leads to all but the last. So with each part that is listed, one less stays with the switch.
+        let mut code = vec![0xcc; 0x300];
+        code[..7].copy_from_slice(&[0xff, 0x24, 0xc5, 0x00, 0x12, 0, 0]);
+        let parts: Vec<u64> = (0..16).map(|i| 0x1028 + i * 0x10).collect();
+        for (i, part) in parts.iter().enumerate() {
+            let at = (part - 0x1000) as usize;
+            code[at - 8] = 0xc3;
+            code[at..at + 2].copy_from_slice(&[0xeb, 0xe6]);
+            code[0x200 + i * 8..0x208 + i * 8].copy_from_slice(&(if i < 15 { *part } else { 0 }).to_le_bytes());
+        }
+        code[0x10] = 0xc3;
+        let img = image_with_parts(code, vec![0x1000], parts.clone());
+        // Looking again takes no longer than the first look may, and it's said when that isn't enough.
+        for (max_total_insns, enough) in [(Limits::default().max_total_insns, true), (200, false)] {
+            let p = Program::analyze(&img, &Limits { max_total_insns, ..Limits::default() }, &NoControl).unwrap();
+            let lost: Vec<_> = parts.iter().filter(|&&a| p.function_containing(a).is_none()).collect();
+            let said = p.limitations.iter().any(|(code, _)| code == "instruction_limit");
+            assert_eq!((lost.is_empty(), said), (enough, !enough), "{lost:x?}: {:x?}", p.functions.keys().collect::<Vec<_>>());
+        }
+    }
+
     /// x86-64 code at 0x1000 with a list of functions and parts of functions.
-    fn analyze_parts(code: Vec<u8>, starts: Vec<u64>, parts: Vec<u64>) -> Program {
+    fn image_with_parts(code: Vec<u8>, starts: Vec<u64>, parts: Vec<u64>) -> Image {
         let mut bin = craft_anything_formats::Binary::raw(craft_anything_formats::Arch::X86_64, 0x1000, code.len() as u64, 0);
         (bin.entry, bin.function_starts, bin.function_parts) = (None, starts, parts);
-        Program::analyze(&Image::from_binary(Arc::from(code), bin), &Limits::default(), &NoControl).unwrap()
+        Image::from_binary(Arc::from(code), bin)
+    }
+
+    fn analyze_parts(code: Vec<u8>, starts: Vec<u64>, parts: Vec<u64>) -> Program {
+        Program::analyze(&image_with_parts(code, starts, parts), &Limits::default(), &NoControl).unwrap()
     }
 
     #[test]
