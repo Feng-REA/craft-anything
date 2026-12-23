@@ -73,8 +73,6 @@ egui_kittest = "0.37"
 rfd = "0.17"
 # Pictures pasted from the clipboard, including native Wayland sessions.
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
-rayon = "1"
-proptest = "1"
 # JavaScript (pure Rust, wasm-safe)
 oxc_allocator = "0.153"
 oxc_ast = "0.153"
