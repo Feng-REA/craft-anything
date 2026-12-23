@@ -109,9 +109,7 @@ impl Check for BehaviourCheck {
         let mut measured_ok = true;
         for (i, (m, value, probe)) in probed.iter().enumerate() {
             let title = format!("In play, {} is {} as app/mechanics.json says", m.name, with_unit(*value, &m.unit));
-            let measured = probe_script(probe).and_then(|script| play(&format!("probe-{}", i + 1), script)).and_then(|(f, focused)| {
-                if focused { measure(&f, probe) } else { Err("the window didn't take the focus, so the key may not have reached it".into()) }
-            });
+            let measured = probe_script(probe).and_then(|script| play(&format!("probe-{}", i + 1), script)).and_then(|played| measure_focused(played, probe));
             match measured {
                 Ok((got, pictures)) => {
                     let ok = within(got, *value, probe.tolerance.unwrap_or(0.25));
@@ -165,9 +163,9 @@ fn within(got: f64, want: f64, tolerance: f64) -> bool {
     (got - want).abs() <= tolerance.clamp(0.0, 1.0) * want.abs().max(f64::EPSILON)
 }
 
-/// A click to give the window the focus (on Windows nothing else does), two still pictures at
-/// least as far apart as the input then takes (how much it changes by itself), then keys and a
-/// click and a picture after them.
+/// A click sent to take the focus (the keys and picture follow regardless; a measurement is only
+/// accepted when the focus is confirmed afterwards, which Windows can't check yet), two still pictures at least as far apart as the input then
+/// takes (how much it changes by itself), then keys and a click and a picture after them.
 fn answers_script() -> Value {
     json!([
         {"click": [-1, -1]}, {"wait_ms": 300}, {"picture": true},
@@ -199,7 +197,8 @@ fn probe_script(p: &Probe) -> Result<Value, String> {
     if !craft_anything_platform::input::key_known(&p.key) || p.before.iter().any(|k| !craft_anything_platform::input::key_known(k)) {
         return Err(format!("the probe names a key scripted input doesn't know ({})", p.key));
     }
-    // A click first gives the window the focus (on Windows nothing else does).
+    // A click first to take the focus; the keys are sent regardless, and a measurement is only accepted when the focus is
+    // confirmed afterwards (`measure_focused`), which Windows can't check yet.
     let mut steps = vec![json!({"click": [-1, -1]}), json!({"wait_ms": 300})];
     steps.extend(p.before.iter().take(10).flat_map(|k| [json!({"key": k}), json!({"wait_ms": 300})]));
     steps.push(json!({"picture": true}));
@@ -235,10 +234,17 @@ fn measure(frames: &[Frame], p: &Probe) -> Result<(f64, usize), String> {
     read.map(|v| (v, played.len())).ok_or_else(|| "nothing moved on its own over a still view in the pictures".into())
 }
 
+/// A probe's value from its played pictures; without a confirmed focus nothing is measured, so the
+/// caller records an unknown instead of a result.
+fn measure_focused((frames, focused): (Vec<Frame>, bool), p: &Probe) -> Result<(f64, usize), String> {
+    if focused { measure(&frames, p) } else { Err("the window didn't take the focus, so the key may not have reached it".into()) }
+}
+
 /// The pictures a capture saved, with when each was taken (`result.input.frames`), and whether
-/// the window took the focus (`result.input.focused`).
+/// the window took the focus (`result.input.focused`); only an explicit `true` counts, a missing or
+/// malformed value is not confirmed.
 fn frames(evidence: &Value) -> Result<(Vec<Frame>, bool), String> {
-    let focused = evidence.pointer("/result/input/focused").and_then(Value::as_bool).unwrap_or(true);
+    let focused = evidence.pointer("/result/input/focused").and_then(Value::as_bool).unwrap_or(false);
     let listed = evidence.pointer("/result/input/frames").and_then(Value::as_array).ok_or("the window was pictured but the script took no pictures")?;
     listed
         .iter()
@@ -302,6 +308,27 @@ mod tests {
         assert!(script.as_array().unwrap().first().is_some_and(|s| s.get("click").is_some()), "a click first gives the window the focus");
         let bad: Probe = serde_json::from_value(json!({"measure": "rate", "key": "fire"})).unwrap();
         assert!(probe_script(&bad).is_err());
+    }
+
+    #[test]
+    fn only_an_explicit_true_confirms_the_focus() {
+        // Pictures that would measure fine, so only the focus decides the outcome.
+        let p: Probe = serde_json::from_value(json!({"measure": "speed_across", "key": "right", "hold_ms": 1000})).unwrap();
+        let measured = |input: Value| {
+            let focused = frames(&json!({"result": {"input": input}})).unwrap().1;
+            let mut moving = vec![frame(0, Some((100, 80)))];
+            moving.extend((0..11).map(|i| frame(1000 + i * 100, Some((5 + 5 * i as u32, 40)))));
+            measure_focused((moving, focused), &p)
+        };
+        assert!(measured(json!({"frames": [], "focused": true})).is_ok(), "a confirmed focus is measured");
+        for (input, what) in [
+            (json!({"frames": []}), "an absent value"),
+            (json!({"frames": [], "focused": false}), "an explicit false"),
+            (json!({"frames": [], "focused": "yes"}), "a malformed value"),
+        ] {
+            let why = measured(input).expect_err(what);
+            assert!(why.contains("focus"), "{what} is unknown, not a measurement: {why}");
+        }
     }
 
     #[test]
