@@ -653,7 +653,7 @@ impl Drop for RebuildRun {
 
 /// Serve a workspace's built site for previewing (without running the workflow).
 pub fn preview(ws: &Workspace) -> Result<StaticServer, ToolError> {
-    let site = site_dir(&ws.app_dir()).ok_or_else(|| {
+    let site = craft_anything_engine::outputs::preview_site(ws)?.ok_or_else(|| {
         ToolError::new(ErrorCode::NotFound, "There's no built website to show yet.").with_remediation("Ask for a rebuild, or open the project folder.")
     })?;
     serve_dir(&site).map_err(|e| ToolError::io(site.display(), e))
@@ -1105,6 +1105,12 @@ impl Worker {
         kept_without_api: KeptHistory,
         opts: &RunOptions,
     ) -> Result<String, ToolError> {
+        let check_only = api.is_some() && craft_anything_engine::tools::build_tools::check_only();
+        // Try again owes the previous normal turn a real check. Only a new request replaces it.
+        if check_only && ws.manifest.awaiting_check && opts.message.as_deref().is_none_or(|m| m.trim().is_empty()) {
+            return Err(ToolError::unsupported("The previous build still needs verification. Offline checks cannot verify its output.")
+                .with_remediation("If you trust the project and its dependencies, restart with normal builds enabled and choose Try again."));
+        }
         let mut progress = BuildProgress::load(&ws.root)?;
         *self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner) = kept_check::KeptChecks::from_saved(&progress, ws);
         let mut progress_available = true;
@@ -1272,11 +1278,19 @@ impl Worker {
             assets: self.assets,
             image_model: image_model.as_deref(),
             sees_pictures,
+            offline: check_only,
             sandboxed: craft_anything_platform::in_flatpak() && !study::tools_run_remotely(remote, api_loop),
         };
         // The project's settings as they are now, for an agent that carries on its session.
         let now = || kind.follow_up_sections(&cx).iter().map(|s| format!("\n\n{s}")).collect::<String>() + &pictures_reminder(ws, sees_pictures);
         let mut prompt = match &opts.message {
+            _ if check_only => {
+                let mut b = offline_brief(kind, &cx, first, has_history, opts.message.as_deref());
+                if !first && has_history {
+                    b.push_str(&now());
+                }
+                b
+            }
             // An agent with a saved session gets the follow-up; one without (an API loop) starts
             // from the brief with the request added.
             Some(m) if !first && has_history => follow_up(m, kind, api_loop) + &now(),
@@ -1317,6 +1331,7 @@ impl Worker {
         }
         let mut refinements = 0;
         let mut reminded = false;
+        let mut offline_recorded = false;
         // The builder finished and only the check didn't: the build is there to check.
         let mut only_check = carrying_on && !first && opts.message.is_none() && ws.manifest.awaiting_check;
         loop {
@@ -1338,6 +1353,17 @@ impl Worker {
                 };
                 self.step(ws, Step::Build, Status::Building, doing)?;
                 ws.manifest.awaiting_check = false;
+                // The builder can edit files before it replies. Block stale previews on disk
+                // before that first edit, even if the turn or its progress scan is interrupted.
+                // Notes and reminders can send another turn in the same round.
+                if check_only && !offline_recorded {
+                    let mut skipped = CheckResult::new(CheckResult::OFFLINE, round.saturating_add(1), false, craft_anything_engine::outputs::OFFLINE_NOTE);
+                    skipped.skipped = true;
+                    ws.manifest.checks.push(skipped);
+                    ws.manifest.number_checks();
+                    ws.save()?;
+                    offline_recorded = true;
+                }
                 let language_files = stacks::language_files(&ws.app_dir());
                 let reply = self.builder_turn(ws, agent.as_mut(), &prompt, deep, fresh.take(), &mut fingerprints);
                 // Kept even when the turn failed: the conversation is still worth carrying.
@@ -1387,7 +1413,7 @@ impl Worker {
                     ws.manifest.stack = s.name.clone();
                     ws.manifest.toolchain = None;
                 }
-                ws.manifest.awaiting_check = true;
+                ws.manifest.awaiting_check = !check_only;
                 ws.save()?;
                 // Keep the finished turn before scanning: a cancellation during the scan
                 // must not make Try again repeat work that only needs its checks.
@@ -1412,6 +1438,13 @@ impl Worker {
                     prompt = DECOMPILE_FIRST.to_string();
                     continue;
                 }
+            }
+            if check_only {
+                self.stop.check()?;
+                if let Some(check) = ws.manifest.checks.last() {
+                    self.emit(RunEvent::Checked(check.clone()));
+                }
+                return Err(ToolError::unsupported(craft_anything_engine::outputs::OFFLINE_NOTE));
             }
             round += 1;
             let checking = if ws.manifest.target == TargetRef::None { "Checking the build…" } else { "Checking the build against the original…" };

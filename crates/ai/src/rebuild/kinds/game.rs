@@ -145,7 +145,7 @@ impl TargetKind for GameKind {
     fn brief_sections(&self, cx: &BriefCx) -> Vec<String> {
         let target = &cx.ws.manifest.target;
         if matches!(target, TargetRef::Website { .. }) {
-            return vec![screenshot::contract(cx.sees_pictures), self_test::SELF_TEST_CONTRACT.to_string()];
+            return vec![screenshot::brief(cx), self_test::brief(cx)];
         }
         // Paid, so only when the person turned it on for this project and a key is set up.
         let generated = cx.assets && cx.ws.manifest.generate_assets;
@@ -156,8 +156,8 @@ impl TargetKind for GameKind {
         if generated {
             s.push(assets_note(cx.ws, cx.image_model));
         }
-        s.push(screenshot::contract(cx.sees_pictures));
-        s.push(self_test::SELF_TEST_CONTRACT.to_string());
+        s.push(screenshot::brief(cx));
+        s.push(self_test::brief(cx));
         s
     }
 

@@ -66,7 +66,7 @@ impl TargetKind for AppKind {
         if !runs::captured(cx.ws).is_empty() {
             s.push(RUNS_BRIEF.to_string());
         } else if screenshot::pictured(cx.ws) {
-            s.push(screenshot::contract(cx.sees_pictures));
+            s.push(screenshot::brief(cx));
         } else {
             s.push(CONSOLE_BRIEF.to_string());
         }

@@ -86,6 +86,8 @@ pub struct BriefCx<'a> {
     /// The builder can look at pictures (an agent app opens them with its Read tool). One that
     /// can't (the API loop) is never sent to open a screenshot; it's told what to use instead.
     pub sees_pictures: bool,
+    /// The built-in builder can check a copy only. No automatic checks run after its turn.
+    pub offline: bool,
     /// The builder's tools run in this app's Flatpak sandbox (not on another computer over SSH).
     pub sandboxed: bool,
 }

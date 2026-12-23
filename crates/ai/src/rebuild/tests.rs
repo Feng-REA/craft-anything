@@ -33,7 +33,11 @@ fn kind_of(request: &str, target: &TargetRef, stack: &str) -> &'static str {
     KindRegistry::built_in().detect(request, target, stack).unwrap().id()
 }
 fn brief(ws: &Workspace, k: &str, deep: bool, ghidra: bool, editor: Option<&Path>, assets: bool, extra: Option<&str>) -> String {
-    super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra, editor, assets, image_model: None, sees_pictures: true, sandboxed: false }, extra)
+    super::brief(
+        kind(k).as_ref(),
+        &BriefCx { ws, deep, ghidra, editor, assets, image_model: None, sees_pictures: true, offline: false, sandboxed: false },
+        extra,
+    )
 }
 fn refine(k: &str, check: &CheckResult) -> String {
     kind(k).refine(check, true)
@@ -805,6 +809,25 @@ fn pictures_of_the_original_reach_the_builder() {
     assert!(pictures_reminder(&ws, true).contains("1 picture(s)"));
 }
 
+#[test]
+fn offline_briefs_keep_the_screenshot_option_without_promising_a_run() {
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Window", "Make it", TargetRef::None).unwrap();
+    let pic = d.path().join("shot.png");
+    std::fs::write(&pic, "x").unwrap();
+    ws.add_references(&[pic]).unwrap();
+    let cx =
+        BriefCx { ws: &ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: false, offline: true, sandboxed: false };
+    for k in ["app", "game"] {
+        let target = kind(k);
+        let offline = offline_brief(target.as_ref(), &cx, true, false, None);
+        assert!(offline.contains("--screenshot <file.png>") && offline.contains("reference/picture-1.png"));
+        assert_eq!(offline.contains("--self-test <file.json>"), k == "game");
+        assert!(!offline.contains("Craft Anything runs") && !offline.contains("Try it yourself"), "{k}: {offline}");
+        assert!(super::brief(target.as_ref(), &BriefCx { offline: false, ..cx }, None).contains("Craft Anything runs it that way"));
+    }
+}
+
 /// What a builder that can't look at pictures (the API loop) is told to open or look at a
 /// picture with. A sighted builder's prompts say these; a blind one's never do (R5.4).
 const LOOK_AT_A_PICTURE: &[&str] = &[
@@ -833,7 +856,11 @@ fn said_to_look(text: &str) -> Option<&'static str> {
 #[test]
 fn a_builder_that_cant_see_is_never_sent_to_a_picture() {
     let sees_only = |ws: &Workspace, k: &str, deep: bool, assets: bool, sees_pictures: bool| {
-        super::brief(kind(k).as_ref(), &BriefCx { ws, deep, ghidra: false, editor: None, assets, image_model: None, sees_pictures, sandboxed: false }, None)
+        super::brief(
+            kind(k).as_ref(),
+            &BriefCx { ws, deep, ghidra: false, editor: None, assets, image_model: None, sees_pictures, offline: false, sandboxed: false },
+            None,
+        )
     };
     let mut checked = 0;
     // Everything a sighted builder is sent, to show the guard's phrases are still what it's told.
@@ -1717,7 +1744,7 @@ fn a_registered_kind_is_chosen_from_its_words_and_brings_its_checks() {
     assert_eq!(checks.iter().map(|c| c.id()).collect::<Vec<_>>(), ["outline"]);
     let b = super::brief(
         &SlidesKind,
-        &BriefCx { ws: &ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true, sandboxed: false },
+        &BriefCx { ws: &ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true, offline: false, sandboxed: false },
         None,
     );
     assert!(b.contains("What to build: a slide deck."), "{b}");
@@ -1909,7 +1936,8 @@ fn other_pages_of_the_same_site_are_picked_from_its_links() {
     // The brief mentions the other pages only when some were captured.
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Shop", "Clone it", TargetRef::Website { url: "https://shop.example.com/".into() }).unwrap();
-    let cx = |ws| BriefCx { ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true, sandboxed: false };
+    let cx =
+        |ws| BriefCx { ws, deep: false, ghidra: false, editor: None, assets: false, image_model: None, sees_pictures: true, offline: false, sandboxed: false };
     // #1590: and it always says how to run the site without Craft Anything.
     assert_eq!(kinds::WebsiteKind.brief_sections(&cx(&ws)), [kinds::website::HOW_TO_RUN]);
     std::fs::create_dir_all(ws.capture_dir()).unwrap();
@@ -4427,7 +4455,7 @@ fn a_resumed_game_builder_hears_the_asset_choice_as_it_is_now() {
     let mut ws = Workspace::create(d.path(), "Game", "A snake game", TargetRef::None).unwrap();
     let game = kind("game");
     fn cx(ws: &Workspace, assets: bool) -> BriefCx<'_> {
-        BriefCx { ws, deep: false, ghidra: false, editor: None, assets, image_model: None, sees_pictures: true, sandboxed: false }
+        BriefCx { ws, deep: false, ghidra: false, editor: None, assets, image_model: None, sees_pictures: true, offline: false, sandboxed: false }
     }
     assert!(game.follow_up_sections(&cx(&ws, true)).is_empty(), "off and never used: nothing to say");
     // Turned on after the first build, with a key: the follow-up carries the asset note and budget.

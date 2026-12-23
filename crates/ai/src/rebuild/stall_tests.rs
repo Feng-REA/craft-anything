@@ -3,6 +3,149 @@ use crate::agent::tests::{Scripted, turn};
 use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
 use crate::model::{Block, ChatModel, Delta, Msg, Stop, StopReason, TurnRequest, TurnResult};
 
+// The switch is process-wide. Run each scenario in a child so other tests keep normal builds.
+fn in_offline_process(test: &str) -> bool {
+    if std::env::var_os("CRAFT_ANYTHING_ISOLATED_BUILD").is_none() {
+        let run = craft_anything_platform::Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("rebuild::tests::stall::{test}")])
+            .env("CRAFT_ANYTHING_ISOLATED_BUILD", "unavailable")
+            .timeout(Duration::from_secs(60))
+            .run()
+            .unwrap();
+        assert!(run.success && run.stdout_text().contains("1 passed"), "{} {}", run.stdout_text(), run.stderr_text());
+        return false;
+    }
+    true
+}
+
+#[test]
+fn offline_builder_does_not_offer_an_old_site() {
+    if !in_offline_process("offline_builder_does_not_offer_an_old_site") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Old site", "Build a website", TargetRef::None).unwrap();
+    std::fs::create_dir_all(ws.app_dir().join("dist")).unwrap();
+    std::fs::write(ws.app_dir().join("dist/index.html"), "old").unwrap();
+    ws.manifest.checks.push(CheckResult::new(CheckResult::BUILD, 1, true, "Built before isolation"));
+    ws.save().unwrap();
+    let mut worker = check_worker(&ws, false);
+    let registry = worker.engine.registry();
+    let command = registry.get("build_command_run").unwrap();
+    assert!(command.summary.contains("node --run build") && !command.summary.contains("npm install"));
+    assert_eq!(registry.input_schema(command)["properties"]["command"]["enum"], json!(["node --run build"]));
+    let seen = Arc::default();
+    let model = Scripted { turns: [turn(vec![Block::Text { text: "The check passed.".into() }], StopReason::EndTurn)].into(), seen: Arc::clone(&seen) };
+    let result = offline_turn(&mut worker, &mut ws, model, &RunOptions::default());
+    let requests = seen.lock().unwrap();
+    let prompt = requests[0].iter().map(Msg::text).collect::<String>();
+    assert!(prompt.contains("node --run build") && !prompt.contains("npm install"), "{prompt}");
+    assert_eq!(requests.len(), 1, "no retries to produce output the tool discards");
+    assert!(result.unwrap_err().message.contains("preview"));
+    let mut reopened = Workspace::open(&ws.root).unwrap();
+    assert_eq!(reopened.manifest.checks.len(), 2, "exactly one new record");
+    assert!(!reopened.manifest.awaiting_check && !reopened.manifest.checks.last().unwrap().passed);
+    assert!(preview(&reopened).is_err());
+    let opts = CallOptions::new(Caller::Cli).with_consent(craft_anything_engine::Consent::Granted);
+    assert_eq!(worker.engine.call("project_preview", json!({"project": ws.root}), opts).unwrap_err().code, ErrorCode::NotSupported);
+    assert_eq!(std::fs::read_to_string(ws.app_dir().join("dist/index.html")).unwrap(), "old");
+    reopened.manifest.checks.push(CheckResult::new(CheckResult::BUILD, 3, false, "Build failed"));
+    assert!(preview(&reopened).is_err());
+    reopened.manifest.checks.push(CheckResult::new(CheckResult::BUILD, 4, true, "Built normally"));
+    assert!(preview(&reopened).is_ok());
+}
+
+fn offline_turn(worker: &mut Worker, ws: &mut Workspace, model: impl ChatModel + 'static, opts: &RunOptions) -> Result<String, ToolError> {
+    let slot =
+        ModelSlot { name: "Scripted".into(), model: Box::new(model), local: true, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
+    let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
+    let entry = crate::BackendEntry {
+        config: crate::BackendConfig {
+            name: "Scripted".into(),
+            kind: BackendKind::OpenaiCompatible,
+            model: "scripted".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
+        options: Default::default(),
+    };
+    worker.run(ws, entry, Some(api), None, super::super::KeptHistory::default(), opts)
+}
+
+#[test]
+fn offline_follow_up_invalidates_preview_before_an_interrupted_edit() {
+    if !in_offline_process("offline_follow_up_invalidates_preview_before_an_interrupted_edit") {
+        return;
+    }
+    struct Edit {
+        root: PathBuf,
+        cancel: Option<CancelToken>,
+    }
+    impl ChatModel for Edit {
+        fn model(&self) -> String {
+            "scripted".into()
+        }
+        fn turn(&mut self, _: &TurnRequest<'_>, _: &mut dyn FnMut(Delta), _: &Stop) -> Result<TurnResult, ToolError> {
+            let saved = Workspace::open(&self.root).unwrap();
+            std::fs::write(saved.app_dir().join("index.html"), "edited").unwrap();
+            assert!(craft_anything_engine::outputs::preview_site(&saved).is_err(), "already blocked before the edit");
+            if let Some(stop) = &self.cancel {
+                stop.cancel();
+                return Err(ToolError::cancelled());
+            }
+            // Force progress_after_notes to fail after the turn, before the final scan.
+            std::fs::write(self.root.join(craft_anything_engine::workspace::progress::BUILD_PROGRESS_FILE), "{").unwrap();
+            turn(vec![Block::Text { text: "Edited the page.".into() }], StopReason::EndTurn)
+        }
+    }
+    for cancel in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "Site", "Build a website", TargetRef::None).unwrap();
+        std::fs::create_dir_all(ws.app_dir().join("dist")).unwrap();
+        std::fs::write(ws.app_dir().join("dist/index.html"), "old").unwrap();
+        ws.manifest.checks.push(CheckResult::new(CheckResult::BUILD, 1, true, "Built normally"));
+        ws.manifest.awaiting_check = true;
+        ws.save().unwrap();
+        let mut worker = check_worker(&ws, false);
+        let model = Edit { root: ws.root.clone(), cancel: cancel.then(|| worker.stop.clone()) };
+        let opts = RunOptions { message: Some("Change the heading".into()), ..RunOptions::default() };
+        let err = offline_turn(&mut worker, &mut ws, model, &opts).unwrap_err();
+        if cancel {
+            assert_eq!(err.code, ErrorCode::Cancelled);
+        } else {
+            assert!(err.message.contains("build-progress.json"), "{err:?}");
+        }
+        let saved = Workspace::open(&ws.root).unwrap();
+        assert_eq!(std::fs::read_to_string(saved.app_dir().join("index.html")).unwrap(), "edited");
+        assert!(!saved.manifest.awaiting_check && preview(&saved).is_err());
+        assert_eq!(saved.manifest.checks.len(), 2);
+    }
+}
+
+#[test]
+fn offline_resume_defers_a_normal_check_without_running_it() {
+    if !in_offline_process("offline_resume_defers_a_normal_check_without_running_it") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Resume", "Build an app", TargetRef::None).unwrap();
+    std::fs::create_dir_all(ws.capture_dir()).unwrap();
+    ws.manifest.capture_deep = Some(false);
+    ws.manifest.awaiting_check = true;
+    ws.manifest.stack = "Scripted stack".into();
+    ws.save().unwrap();
+    let prompts = Arc::default();
+    let checks = Arc::default();
+    let kept = super::super::KeptHistory { in_mode: true, elsewhere: false };
+    let err = run_build_only(&mut ws, dir.path().join("unused"), &prompts, &checks, None, kept, 0).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotSupported);
+    assert!(prompts.lock().unwrap().is_empty());
+    assert_eq!(checks.load(Ordering::SeqCst), 0);
+    let saved = Workspace::open(&ws.root).unwrap();
+    assert!(saved.manifest.awaiting_check && saved.manifest.checks.is_empty());
+}
+
 /// A kind whose one check always says the build isn't there yet (as a website with an empty
 /// app/ does, #736). The builder is scripted to answer every turn without writing a file.
 struct NeverBuilt;

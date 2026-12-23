@@ -1,6 +1,19 @@
 //! Finding what a project's build produced: the built site, the program, and what "Play" starts.
 
+use crate::workspace::{CheckResult, Workspace};
+use craft_anything_evidence::ToolError;
 use std::path::{Path, PathBuf};
+
+pub const OFFLINE_NOTE: &str = "The built-in builder could only check a temporary copy. No new build is available to preview. Complete a normal rebuild only if you trust the project and its dependencies.";
+
+/// A previous build may still be on disk after an offline check, even across restarts.
+pub fn preview_site(ws: &Workspace) -> Result<Option<PathBuf>, ToolError> {
+    let last = ws.manifest.checks.iter().rev().find(|c| c.passed || c.check == CheckResult::OFFLINE);
+    if last.is_some_and(|c| c.check == CheckResult::OFFLINE) {
+        return Err(ToolError::unsupported(OFFLINE_NOTE));
+    }
+    Ok(site_dir(&ws.app_dir()))
+}
 
 /// Where a built site lives in `app`: a build folder with index.html, else a plain static site.
 /// An Electron app's bundled page is its window, not a site.
