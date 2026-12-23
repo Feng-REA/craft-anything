@@ -279,6 +279,8 @@ struct Ctx<'a> {
     slots: &'a BTreeMap<u64, SlotInfo>,
     stubs: &'a BTreeMap<u64, String>,
     sym_noreturn: &'a BTreeSet<u64>,
+    /// Where a further part of a listed function is.
+    parts: &'a BTreeSet<u64>,
 }
 
 impl Program {
@@ -356,7 +358,8 @@ impl Program {
                 }
             }
         }
-        let ctx = Ctx { img, mode, limits, slots: &slots, stubs: &stubs, sym_noreturn: &sym_noreturn };
+        let all_parts: BTreeSet<u64> = bin.function_parts.iter().map(|&a| clean(a)).filter(|&a| img.is_exec(a)).collect();
+        let ctx = Ctx { img, mode, limits, slots: &slots, stubs: &stubs, sym_noreturn: &sym_noreturn, parts: &all_parts };
         let mut known: BTreeSet<u64> = BTreeSet::new();
         let mut queue: VecDeque<(u64, &'static str)> = VecDeque::new();
         for (a, src) in seeds {
@@ -377,8 +380,7 @@ impl Program {
         let mut hit_function_cap = false;
         let mut hit_insn_cap = false;
         let mut covered: BTreeMap<u64, u64> = BTreeMap::new();
-        let all_parts = bin.function_parts.iter().map(|&a| clean(a)).filter(|&a| img.is_exec(a));
-        let mut parts = all_parts.clone();
+        let mut parts = all_parts.iter().copied();
         let mut looked_again = 0usize;
         for round in 0.. {
             loop {
@@ -448,14 +450,19 @@ impl Program {
                 }
             }
             if round > 0 {
-                if bin.function_parts.is_empty() {
+                if all_parts.is_empty() {
                     break;
                 }
                 // Only a table read past its end may have led to a part. The scan below leaves that
                 // out, so go on with the parts that nothing leads to then. Each round finds at least
                 // one, and all of them together may look at as much as the first scan.
                 covered.clear();
+                looked_again += all_parts.len();
                 for f in functions.values() {
+                    if looked_again >= limits.max_total_insns {
+                        hit_insn_cap = true;
+                        break;
+                    }
                     if overran(f, &known) {
                         if ctl.cancelled() {
                             return Err(DisasmError::Cancelled);
@@ -468,13 +475,8 @@ impl Program {
                         covered.extend(f.blocks.iter().map(|b| (b.start, b.end)));
                     }
                 }
-                parts = all_parts.clone();
-                if !parts.clone().any(|a| !is_covered(&covered, a) && !known.contains(&a)) {
-                    break;
-                }
-                looked_again += bin.function_parts.len();
-                if looked_again >= limits.max_total_insns {
-                    hit_insn_cap = true;
+                parts = all_parts.iter().copied();
+                if hit_insn_cap || !parts.clone().any(|a| !is_covered(&covered, a) && !known.contains(&a)) {
                     break;
                 }
             }
@@ -961,10 +963,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     // names (a stripped program's `frame_dummy` jumping to `register_tm_clones`,
                     // or a jump to a `.cold` part). Its target is analysed as a function of its own.
                     // The exception table tells of parts, which stay with it.
-                    let below = target < entry
-                        && !sc.leaders.contains(&target)
-                        && !sc.insns.contains_key(&target)
-                        && img.bin.function_parts.binary_search(&target).is_err();
+                    let below = target < entry && !sc.leaders.contains(&target) && !sc.insns.contains_key(&target) && !ctx.parts.contains(&target);
                     if target != entry && (known.contains(&target) || !img.is_exec(target) || below) {
                         sc.tails.push(target);
                     } else {
@@ -1668,7 +1667,8 @@ mod tests {
         code[0x10..0x16].copy_from_slice(&[0x85, 0xc0, 0x74, 0x0c, 0xeb, 0xea]);
         code[0x20..0x27].copy_from_slice(&[0xb8, 2, 0, 0, 0, 0xeb, 0xde]);
         code[0x30..0x36].copy_from_slice(&[0xb8, 3, 0, 0, 0, 0xc3]);
-        let p = analyze_parts(code, vec![0x1010], vec![0x1000, 0x1014, 0x1020, 0x1030]);
+        // A list that a caller makes can have any order.
+        let p = analyze_parts(code, vec![0x1010], vec![0x1030, 0x1020, 0x1014, 0x1000]);
         assert_eq!(p.functions.keys().copied().collect::<Vec<_>>(), [0x1010, 0x1030]);
         let whole = p.functions.get(&0x1010).unwrap();
         assert_eq!((whole.insn_count, whole.tail_calls.as_slice()), (7, [].as_slice()), "{:?}", whole.blocks);
@@ -1716,12 +1716,13 @@ mod tests {
         }
         code[0x10] = 0xc3;
         let img = image_with_parts(code, vec![0x1000], parts.clone());
-        // Looking again takes no longer than the first look may, and it's said when that isn't enough.
-        for (max_total_insns, enough) in [(Limits::default().max_total_insns, true), (200, false)] {
+        // Looking again takes no longer than the first look may, and it's said when that isn't enough: also when only
+        // the last look, which finds no more parts, is cut short.
+        for (max_total_insns, all, enough) in [(Limits::default().max_total_insns, true, true), (730, true, false), (200, false, false)] {
             let p = Program::analyze(&img, &Limits { max_total_insns, ..Limits::default() }, &NoControl).unwrap();
             let lost: Vec<_> = parts.iter().filter(|&&a| p.function_containing(a).is_none()).collect();
             let said = p.limitations.iter().any(|(code, _)| code == "instruction_limit");
-            assert_eq!((lost.is_empty(), said), (enough, !enough), "{lost:x?}: {:x?}", p.functions.keys().collect::<Vec<_>>());
+            assert_eq!((lost.is_empty(), said), (all, !enough), "{lost:x?}: {:x?}", p.functions.keys().collect::<Vec<_>>());
         }
     }
 
