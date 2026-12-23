@@ -54,10 +54,10 @@ fn a_number_is_an_address_only_where_the_image_can_hold_one() {
     assert!(analyze(&adjusted).functions.contains_key(&0x1010));
     adjusted.bin.relocations = vec![field(0x1006)];
     assert!(!analyze(&adjusted).functions.contains_key(&0x1010));
-    // mov dword ptr [rip + 0x16], 0x1010: the relocation is the memory operand's, or the number's.
+    // mov dword ptr [0x16], 0x1010: the relocation is the memory operand's, or the number's.
     code[..11].copy_from_slice(&[0xc7, 0x05, 0x16, 0, 0, 0, 0x10, 0x10, 0, 0, 0xc3]);
     for (at, address) in [(0x1002, false), (0x1006, true)] {
-        let mut adjusted = image(Arch::X86_64, Format::Elf, "relocatable", false, &code);
+        let mut adjusted = image(Arch::X86, Format::Elf, "shared-library", false, &code);
         (adjusted.bin.relocations, adjusted.bin.relocation_count) = (vec![field(at)], 1);
         assert_eq!(analyze(&adjusted).functions.contains_key(&0x1010), address, "relocation at {at:#x}");
     }
