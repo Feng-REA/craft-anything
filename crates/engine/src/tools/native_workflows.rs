@@ -10,6 +10,7 @@ use craft_anything_evidence::{Confidence, Coverage, Limitation, Location, ToolEr
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 pub fn specs() -> Vec<ToolSpec> {
     use Toolset::{Apple, Core, Native};
@@ -56,7 +57,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Literal text → matching strings, functions and imports → the code that uses them → the functions involved.",
             "Follow a word you see in the app to the code behind it.",
             Core,
-            trace,
+            trace.union(Effects::CARRIES_TARGET_CONTENT),
             t,
             schema_of::<TraceFeatureParams>,
             core_feature_find,
@@ -457,7 +458,8 @@ fn native_function_study(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         .map(|(a, c)| json!({"address": hex(*a), "comment": c}))
         .collect();
     r.result["comments"] = json!(comments);
-    let e = super::native_common::report_evidence(ctx, "native_function_study", params_json(&p), r)?;
+    let mut e = super::native_common::report_evidence(ctx, "native_function_study", params_json(&p), r)?;
+    e.carries_target_content = true;
     let extras = super::native_common::counts_of(&e.result);
     super::detailed(ctx, e, p.detail, extras)
 }
@@ -526,6 +528,7 @@ fn native_functions_decompile(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     let names = |a: u64| user.get(&a).cloned();
     let mut items = Vec::new();
     let mut ok = 0;
+    let mut lifted = BTreeMap::new();
     let mut locations = Vec::new();
     for (i, a) in p.addresses.iter().enumerate() {
         ctx.cancel.check()?;
@@ -534,6 +537,7 @@ fn native_functions_decompile(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
             Ok(f) => {
                 let ps = lift(&st.img, &st.prog, f, &names);
                 ok += 1;
+                lifted.insert(f.entry, f);
                 locations.push(Location::address(f.entry));
                 items.push(json!({"input": a, "ok": true, "entry": hex(f.entry), "signature": ps.signature, "pseudo_code": ps.text, "structured": ps.structured, "limitations": ps.limitations.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>()}));
             }
@@ -548,6 +552,7 @@ fn native_functions_decompile(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
         .coverage(Coverage::complete(n as u64))
         .locations(locations)
         .limitation(Limitation::new("pseudo_code_inferred", "pseudo-C from the clean-room lifter is register-level and approximate"))
+        .limitations(an::undecoded_instructions(lifted.into_values()))
         .build()?;
     Ok(ToolOutput::evidence(e))
 }

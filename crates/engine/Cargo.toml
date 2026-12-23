@@ -3,6 +3,7 @@ name = "craft-anything-engine"
 description = "Craft Anything engine: session, projects, the tool registry every surface dispatches through, settings and jobs"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 
