@@ -3,7 +3,7 @@
 
 use crate::js_app::Cancelled;
 use craft_anything_evidence::sha256_hex;
-use craft_anything_formats::{asar, java_class, zip};
+use craft_anything_formats::{asar, is_zip_behind_script, java_class, zip};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -107,7 +107,7 @@ pub fn sniff_kind(bytes: &[u8], name: &str) -> &'static str {
     if starts(b"dex\n") {
         return "dex";
     }
-    if zip::looks_like_zip(bytes) {
+    if zip::looks_like_zip(bytes) || is_zip_behind_script(bytes) {
         return match lower.rsplit('.').next().unwrap_or("") {
             "apk" | "aab" | "xapk" => "apk",
             "ipa" => "ipa",

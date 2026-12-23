@@ -4437,6 +4437,63 @@ fn the_builders_open_questions_show_beside_the_project() {
     h.get_by_label("Answer any of them in a message below.");
 }
 
+/// Past the first five, the rest of the open questions unfold in place and fold back, by keyboard
+/// or click; the disclosure says whether it is open; a long question wraps inside the panel (#3104).
+#[test]
+fn the_open_questions_past_the_first_five_unfold_in_place() {
+    use egui_kittest::kittest::NodeT;
+    let long = format!("Should the {} be kept as it is?", ["sign-in page's wording and the footer's links"; 6].join(", and the "));
+    let questions: Vec<String> = (1..=6).map(|i| format!("Open question number {i}?")).chain([long.clone()]).collect();
+    let size = egui::vec2(1920.0, 1152.0);
+    let mut h = harness_sized(size, move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        demo::fill_project(&mut a);
+        a.facts.open_questions = questions;
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("Open question number 5?");
+    assert!(h.query_by_label("Open question number 6?").is_none(), "the sixth waits behind the disclosure");
+    let more = h.get_by_label("Show 2 more");
+    assert_eq!(more.accesskit_node().role(), egui::accesskit::Role::DisclosureTriangle);
+    assert_eq!(more.accesskit_node().data().is_expanded(), Some(false), "it says it is folded");
+    more.focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(10);
+    h.get_by_label("Open question number 6?");
+    h.get_by_label(&long);
+    let fewer = h.get_by_label("Show fewer");
+    assert_eq!(fewer.accesskit_node().data().is_expanded(), Some(true), "it says it is open");
+    // The long question wraps inside the panel rather than widening it (docs/pitfalls.md, #2943).
+    let shapes = &h.output().shapes;
+    let side = shapes
+        .iter()
+        .find_map(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Progress").then_some(s.clip_rect.min.x))
+        .expect("the side panel is shown beside the feed");
+    let wrapped = shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == long && t.galley.rows.len() > 1));
+    assert!(wrapped, "the long question wraps");
+    for s in shapes.iter().filter(|s| s.clip_rect.min.x >= side) {
+        let right = s.shape.visual_bounding_rect().max.x;
+        assert!(right <= size.x + 0.5, "the side panel draws to x = {right}");
+    }
+    h.get_by_label("Show fewer").click();
+    h.run_steps(10);
+    assert!(h.query_by_label("Open question number 6?").is_none(), "folded again");
+    // Unfolded, they stay unfolded when the window narrows and the details move above the feed.
+    h.get_by_label("Show 2 more").click();
+    h.run_steps(10);
+    h.set_size(egui::vec2(760.0, 820.0));
+    // Sizes measured on one frame are used on the next.
+    h.run_steps(5);
+    h.get_by_label("Project details").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(10);
+    h.get_by_label("Open question number 6?");
+    h.get_by_label("Show fewer");
+}
+
 #[test]
 fn saves_a_picture_from_a_unity_bundle() {
     use craft_anything_testkit::games::{unity_bundle_with, unity_serialized_file, unity_texture2d};

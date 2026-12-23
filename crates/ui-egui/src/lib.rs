@@ -11,6 +11,7 @@ pub mod activity_box;
 pub mod approvals;
 pub mod builders;
 pub mod chat;
+mod closing;
 pub mod demo;
 pub mod detect_tabs;
 pub mod engine_ui;
@@ -717,6 +718,9 @@ pub struct CraftApp {
     /// Whether a text field had keyboard focus as the last frame ended. egui lets go of focus on
     /// Esc as a frame begins, before [`Self::shortcuts`] runs, so that frame can't ask (#2434).
     text_was_focused: bool,
+    /// Whether [`Self::background`] ran in this frame's `App::logic`, so the frame's
+    /// [`Self::tick`] doesn't run it again.
+    background_done: bool,
     /// Distinguish repeated error occurrences without changing the persisted toast representation.
     pub(crate) toast_error_revision: u64,
     settings_dirty: bool,
@@ -902,6 +906,7 @@ impl CraftApp {
             ghidra: Default::default(),
             toast_at: Vec::new(),
             text_was_focused: false,
+            background_done: false,
             toast_error_revision: 0,
             settings_dirty: false,
             save_due: None,
@@ -1451,7 +1456,7 @@ impl CraftApp {
                 Ok(_),
             ) => self.assets_changed(),
             (craft_anything_engine::tools::project_tools::USAGE_RESET_TOOL, r) => self.usage_reset(r),
-            ("rebuild_question_ask", r) => self.question_done(r),
+            ("rebuild_question_ask", r) => self.question_done(job, r),
             ("project_build_finish", Ok(v)) => {
                 if let Some(ws) = self.workspace.as_mut().filter(|w| v["project"].as_str().is_some_and(|p| w.root == std::path::Path::new(p))) {
                     let _ = ws.reload();
@@ -1579,7 +1584,7 @@ impl CraftApp {
                 }
                 if widgets::secondary(ui, None, "Restart").clicked() {
                     match craft_anything_platform::process::start_another_copy() {
-                        Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                        Ok(_) => closing::quit(ctx),
                         Err(e) => self.toast(e.message, true),
                     }
                 }
@@ -1942,8 +1947,10 @@ impl CraftApp {
                 }
                 // The AI that was picked didn't start (it may be turned off), so the error is the
                 // answer; an AI is set up, so the built-in engines' "no AI brain" line would be wrong.
+                // It never got the message, so the attached item waits for the next one.
                 Err(e) => {
                     self.state.chat.push(ChatItem::Error { message: e.message, remediation: e.remediation, log: None });
+                    self.state.chat_attachment = attachment;
                     return;
                 }
             }
@@ -2230,6 +2237,11 @@ impl CraftApp {
                     }
                 }
                 self.conversation_job_failed(job);
+                // A question whose worker failed says why where its answer would be.
+                if let Some(asked) = self.asked.values_mut().flatten().find(|a| a.job == Some(job)) {
+                    asked.settle(Err(e));
+                    return;
+                }
                 // A Game files job that failed in the worker settles only its own request; one a
                 // newer pick replaced is logged above and says nothing.
                 if let Some(pending) = self.state.game.finish(job) {
@@ -2680,13 +2692,12 @@ impl CraftApp {
             theme::apply(ctx, want);
             self.applied_theme = Some(want);
         }
-        self.take_finished_jobs();
         if let Some(url) = self.open_url.take() {
             ctx.open_url(egui::OpenUrl::new_tab(url));
         }
-        guard("conversation", || self.poll_conversation());
-        guard("rebuild", || self.poll_run());
-        guard("pins", || self.poll_pins(ctx));
+        if !std::mem::take(&mut self.background_done) {
+            self.background(ctx);
+        }
         // Back from another window: projects may have been added, moved or removed meanwhile.
         if !self.headless && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
             self.refresh_projects();
@@ -2699,25 +2710,10 @@ impl CraftApp {
             self.refresh_side_panel();
         }
         self.read_facts(ctx);
-        self.flush_settings(ctx);
-        // Work ended or a question came while the window is behind others: flash it in the taskbar,
-        // and say what happened.
-        let (asked, mut notices) = (std::mem::take(&mut self.attention), std::mem::take(&mut self.notices));
-        if (asked || !notices.is_empty()) && !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
-            notices.dedup();
-            if self.system_notices && !notices.is_empty() {
-                craft_anything_platform::notify::show(notices.join("\n"));
-            }
-        }
         self.refresh_view();
         // A busy session needs another snapshot attempt even when the workbench is empty.
-        // A conversation and jobs are checked on a timer; runs repaint the window themselves
-        // (`RunOptions::wake`), so only a slow check covers them.
-        if self.view_dirty || self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() || !self.ending.is_empty() {
+        if self.view_dirty {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if self.runs.any_busy() || (self.chat_pending > 0 && self.conversation.is_some()) {
-            ctx.request_repaint_after(Duration::from_secs(1));
         }
         // Dropped pictures go to the prompt box on Make or a project (videos too, on a project);
         // anything else opens.
@@ -2735,9 +2731,42 @@ impl CraftApp {
         }
     }
 
+    /// The work that draws nothing and reads no input: finished jobs, the conversation, builds
+    /// (a queued one starts as another ends, and a question asks for attention), notices, pins,
+    /// saving settings and the update worker. It
+    /// runs in `App::logic`, so it goes on while the window is hidden, when eframe skips
+    /// `App::ui`.
+    pub fn background(&mut self, ctx: &egui::Context) {
+        self.take_finished_jobs();
+        guard("conversation", || self.poll_conversation());
+        guard("rebuild", || self.poll_run());
+        // Work ended or a question came while the window is behind others or hidden: flash it in the
+        // taskbar, or bounce it in the Dock, and say what happened.
+        let (asked, mut notices) = (std::mem::take(&mut self.attention), std::mem::take(&mut self.notices));
+        if (asked || !notices.is_empty()) && !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            notices.dedup();
+            if self.system_notices && !notices.is_empty() {
+                craft_anything_platform::notify::show(notices.join("\n"));
+            }
+        }
+        guard("pins", || self.poll_pins(ctx));
+        self.flush_settings(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.updates.poll(ctx);
+        // A conversation and jobs are checked on a timer; runs repaint the window themselves
+        // (`RunOptions::wake`), so only a slow check covers them.
+        if self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() || !self.ending.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.runs.any_busy() || (self.chat_pending > 0 && self.conversation.is_some()) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
     /// Whether an update may install now: it closes the app, so not while work is running or
     /// unsaved, nor while a sign-in window is open (its job is invisible, and closing would lose
-    /// the sign-in before the browser profile is saved).
+    /// the sign-in before the browser profile is saved), nor while a project is being created (its
+    /// job is invisible too, and its build would start and then stop as the app closes).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn safe_to_install(&self) -> bool {
         !self.jobs.busy()
@@ -2748,6 +2777,7 @@ impl CraftApp {
             && self.save_due.is_none()
             && self.saving.is_none()
             && self.signing_in.is_none()
+            && self.creating.is_none()
     }
 
     /// Draw the whole interface.
@@ -3051,6 +3081,11 @@ pub fn guard_ui(ui: &mut egui::Ui, what: &str, f: impl FnOnce(&mut egui::Ui)) {
 }
 
 impl eframe::App for CraftApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.background(ctx);
+        self.background_done = true;
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // This frame is being built, so the ones before it have been shown.
         if let Some(f) = self.first_frames.as_mut() {
@@ -3064,6 +3099,9 @@ impl eframe::App for CraftApp {
                 ui.ctx().request_repaint();
             }
         }
+        // macOS: the close button hides the app, which keeps running in the Dock.
+        #[cfg(target_os = "macos")]
+        closing::keep_running(ui.ctx(), craft_anything_platform::window::hide_this_app);
         self.show(ui);
         // Input this frame may have withdrawn the review: tell a running confirmation now, not a frame later.
         self.watch_confirmation();
@@ -4097,6 +4135,42 @@ mod notice_tests {
         fn is_busy(&self) -> bool {
             false
         }
+    }
+
+    /// An AI that passes on each message it is sent.
+    struct Heard(std::sync::mpsc::Sender<String>);
+
+    impl Conversation for Heard {
+        fn send(&mut self, text: &str) {
+            self.0.send(text.to_string()).unwrap();
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            Vec::new()
+        }
+        fn answer_consent(&mut self, _call_id: &str, _allow: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+
+    /// The message never reached an AI that couldn't start, so asking again once it works must
+    /// still say which saved finding the question is about.
+    #[test]
+    fn an_attached_finding_waits_for_an_ai_that_could_not_start() {
+        let finding = state::ChatAttachment { evidence_id: "ev-7".into(), operation: "native_function_pseudocode".into(), label: "main".into(), item: None };
+        let mut app = demo::app(demo::engine(Mode::Experienced, true));
+        app.state.backend = Some("Not set up".into());
+        app.state.chat_attachment = Some(finding.clone());
+        app.send("What calls this?", false);
+        assert!(matches!(app.state.chat.last(), Some(ChatItem::Error { .. })), "{:?}", app.state.chat);
+        assert_eq!(app.state.chat_attachment.as_ref(), Some(&finding));
+
+        let (tx, heard) = std::sync::mpsc::channel();
+        app.conversation = Some(Box::new(Heard(tx)));
+        app.send("What calls this?", false);
+        assert!(heard.try_recv().unwrap().contains(&finding.evidence_id));
+        assert_eq!(app.state.chat_attachment, None, "it goes with one message");
     }
 
     #[test]
