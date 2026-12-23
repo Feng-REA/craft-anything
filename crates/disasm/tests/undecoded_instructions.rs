@@ -95,6 +95,9 @@ fn padding_and_data_behind_a_function_do_not_become_part_of_it() {
         assert_eq!((f.size(), f.blocks.len(), f.blocks[0].term), (4, 1, Term::Unknown), "{starts:?}: {:?}", f.blocks);
         assert_eq!((f.undecoded, f.first_undecoded, f.tail_calls.len()), (1, Some(BASE + at + 4), 0), "{starts:?}");
     }
+    // Each way to such words stops where it comes to one: beq to the second; an unknown one twice; nop; then the next function.
+    let (_, prog) = analyze(Mode::A32, a32(&[0x0a00_0000, !0, !0, nop, ret]), &[0, 16]);
+    assert_eq!(prog.functions[&BASE].stopped_at, [BASE + 4, BASE + 8]);
     // Nothing names the function behind the padding, but it starts like one: push {r4, lr}; pop {r4, pc},
     // and on arm64 stp x29, x30, [sp, #-16]!; ret. `nop`s (two kinds in A32) are padding as well.
     let (a32_starts, a64_starts) = ([0xe92d_4010, 0xe8bd_8010], [0xa9bf_7bfd, 0xd65f_03c0]);

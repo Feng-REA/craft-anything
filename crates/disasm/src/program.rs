@@ -936,7 +936,12 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                 sc.undecoded.extend(gap.drain(..).filter(|g| g.1).map(|g| g.0));
                 break;
             }
-            if data.contains(&a) || a != start && literals.contains(&a) {
+            if data.contains(&a) {
+                // Another way to it, which stops here.
+                gap.push((a, true));
+                break;
+            }
+            if a != start && literals.contains(&a) {
                 break;
             }
             if sc.insns.len() >= ctx.limits.max_insns_per_function {
