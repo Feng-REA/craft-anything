@@ -427,7 +427,7 @@ impl Program {
                 let room = limits.max_xrefs.saturating_sub(total_xrefs);
                 let (f, xrefs, clipped) = build_function(entry, src, scan, room);
                 for b in &f.blocks {
-                    covered.insert(b.start, b.end);
+                    cover(&mut covered, b);
                 }
                 total_xrefs += xrefs.len();
                 let idx = xref_slots.len();
@@ -453,11 +453,13 @@ impl Program {
                 if all_parts.is_empty() {
                     break;
                 }
-                // Only a table read past its end may have led to a part. The scan below leaves that
-                // out, so go on with the parts that nothing leads to then. Each round finds at least
-                // one, and all of them together may look at as much as the first scan.
+                // Only a table read past its end may have led to a part, or to where a jump goes.
+                // The scan below leaves that out, so go on with what no function holds then. Each
+                // round finds at least one more, and all of them together may look at as much as
+                // the first scan.
                 covered.clear();
                 looked_again += all_parts.len();
+                let mut tails = Vec::new();
                 for f in functions.values() {
                     if looked_again >= limits.max_total_insns {
                         hit_insn_cap = true;
@@ -467,16 +469,22 @@ impl Program {
                         if ctl.cancelled() {
                             return Err(DisasmError::Cancelled);
                         }
-                        let insns = scan_function(&ctx, f.entry, &known).insns;
-                        looked_again += insns.len();
-                        covered.extend(insns.iter().map(|(&a, &(len, _))| (a, a.wrapping_add(u64::from(len)))));
+                        let (now, ..) = build_function(f.entry, f.discovered_by, scan_function(&ctx, f.entry, &known), 0);
+                        looked_again += now.insn_count as usize;
+                        now.blocks.iter().for_each(|b| cover(&mut covered, b));
+                        tails.extend(now.tail_calls);
                     } else {
                         looked_again += f.blocks.len();
-                        covered.extend(f.blocks.iter().map(|b| (b.start, b.end)));
+                        f.blocks.iter().for_each(|b| cover(&mut covered, b));
                     }
                 }
+                if hit_insn_cap {
+                    break;
+                }
+                let lost = |&t: &u64| img.is_exec(t) && !is_covered(&covered, t) && known.insert(t);
+                queue.extend(tails.into_iter().filter(lost).map(|t| (t, "call")));
                 parts = all_parts.iter().copied();
-                if hit_insn_cap || !parts.clone().any(|a| !is_covered(&covered, a) && !known.contains(&a)) {
+                if queue.is_empty() && !parts.clone().any(|a| !is_covered(&covered, a) && !known.contains(&a)) {
                     break;
                 }
             }
@@ -1222,9 +1230,20 @@ fn overran(f: &Function, known: &BTreeSet<u64>) -> bool {
         || f.jump_tables.iter().any(|jt| jt.targets.iter().any(|&t| t >= next))
 }
 
-/// Whether a block found so far (start → end) holds this address. One at the top of the address space ends at 0.
+/// Adds a block to the code found so far: ranges from a start to the last address, none of which overlap. A block at the
+/// top of the address space ends at 0.
+fn cover(covered: &mut BTreeMap<u64, u64>, b: &Block) {
+    let (mut start, mut last) = (b.start, b.end.wrapping_sub(1));
+    while let Some((&s, &l)) = covered.range(..=last).next_back().filter(|(_, l)| **l >= start) {
+        covered.remove(&s);
+        (start, last) = (start.min(s), last.max(l));
+    }
+    covered.insert(start, last);
+}
+
+/// Whether the code found so far holds this address.
 fn is_covered(covered: &BTreeMap<u64, u64>, a: u64) -> bool {
-    covered.range(..=a).next_back().is_some_and(|(_, &end)| a <= end.wrapping_sub(1))
+    covered.range(..=a).next_back().is_some_and(|(_, &last)| a <= last)
 }
 
 /// Addresses in executable gaps that start like a function.
@@ -1724,6 +1743,45 @@ mod tests {
             let said = p.limitations.iter().any(|(code, _)| code == "instruction_limit");
             assert_eq!((lost.is_empty(), said), (all, !enough), "{lost:x?}: {:x?}", p.functions.keys().collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn what_a_part_jumps_to_is_found_when_no_table_leads_there_any_more() {
+        // 0x1000: ret
+        // 0x1010, a part: test eax, eax; je 0x1030; call 0x1060; jmp [rax*8 + 0x1200]
+        // 0x1030: jmp 0x1080      0x1060: ret      0x1080: ret
+        // 0x1100: jmp 0x1010      0x1200, the table: 0x1060, 0x1080, 0
+        // The call makes a function of 0x1060, so the table has no case left, and only the jump leads to 0x1080.
+        let mut code = vec![0xcc; 0x218];
+        (code[0], code[0x60], code[0x80]) = (0xc3, 0xc3, 0xc3);
+        code[0x10..0x20].copy_from_slice(&[0x85, 0xc0, 0x74, 0x1c, 0xe8, 0x47, 0, 0, 0, 0xff, 0x24, 0xc5, 0, 0x12, 0, 0]);
+        code[0x30..0x32].copy_from_slice(&[0xeb, 0x4e]);
+        code[0x100..0x105].copy_from_slice(&[0xe9, 0x0b, 0xff, 0xff, 0xff]);
+        for (i, t) in [0x1060u64, 0x1080, 0].iter().enumerate() {
+            code[0x200 + i * 8..0x208 + i * 8].copy_from_slice(&t.to_le_bytes());
+        }
+        let check = |code: &[u8], found: &[u64]| {
+            let p = analyze_parts(code.to_vec(), vec![0x1000, 0x1100], vec![0x1010]);
+            assert_eq!(p.functions.keys().copied().collect::<Vec<_>>(), found);
+            let whole = p.functions.get(&0x1100).unwrap();
+            assert!(whole.contains(0x1030) && whole.tail_calls == [0x1080], "{whole:?}");
+        };
+        check(&code, &[0x1000, 0x1060, 0x1080, 0x1100]);
+        // 0x1060: call 0x1070; ret      0x1070: 16 nops, then the ret at 0x1080, which needs no function of its own.
+        code[0x60..0x66].copy_from_slice(&[0xe8, 0x0b, 0, 0, 0, 0xc3]);
+        code[0x70..0x80].fill(0x90);
+        check(&code, &[0x1000, 0x1060, 0x1070, 0x1100]);
+    }
+
+    #[test]
+    fn a_part_stays_in_its_function_when_a_jump_leads_into_an_instruction_of_it() {
+        // 0x1000: jmp 0x1021      0x1020: mov eax, 0xc3 (a ret at 0x1021); 7 nops      0x102c, a part: ret
+        let mut code = vec![0xcc; 0x30];
+        code[..2].copy_from_slice(&[0xeb, 0x1f]);
+        code[0x20..0x2d].copy_from_slice(&[0xb8, 0xc3, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+        let p = analyze_parts(code, vec![0x1000, 0x1020], vec![0x102c]);
+        assert_eq!(p.functions.keys().copied().collect::<Vec<_>>(), [0x1000, 0x1020]);
+        assert_eq!(p.functions.get(&0x1020).map(|f| f.insn_count), Some(9));
     }
 
     /// x86-64 code at 0x1000 with a list of functions and parts of functions.
