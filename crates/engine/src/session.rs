@@ -547,6 +547,9 @@ mod tests {
             let mut session = crate::testing::session();
             session.open_project(project.clone()).unwrap();
             allow(0o555);
+            if std::fs::write(folder.join("probe"), "").is_ok() {
+                return; // Run as root: nothing is read-only.
+            }
             let recorded = session.record(Evidence { carries_target_content: true, ..old.clone() });
             let opened = session.open_project(project.clone());
             allow(0o755);
