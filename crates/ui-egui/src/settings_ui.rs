@@ -1612,10 +1612,13 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
             changed |= number(ui, &mut b.command_limit_minutes, craft_anything_engine::settings::COMMAND_LIMIT_MINUTES, "", &minutes);
         },
     );
-    row(
+    row_with_subtitle(
         ui,
         "Spending limit for new projects",
-        "A build stops and asks once API keys were billed this much for it. Only builds billed to an API key count. A coding agent on an API key is checked between its turns, so one turn may go over; one run over SSH isn't checked. Each project keeps its own once created.",
+        // Looked up here so the translation coverage check sees this description.
+        &tr(
+            "A build stops and asks once API keys were billed this much for it. Only builds billed to an API key count. A coding agent on an API key is checked between its turns, so one turn may go over. When a build starts, Craft Anything asks an agent over SSH what it is billed to: if it uses an API key, its reported spending counts against this limit (an agent that takes a budget cap also stops itself at what is left); where Craft Anything can't ask whether it uses an API key or can't read the answer, this limit doesn't hold its builds. Each project keeps its own once created.",
+        ),
         |ui| {
             let mut on = b.spending_limit_usd.is_some();
             if widgets::toggle(ui, &mut on, "Stop at a limit").changed() {
@@ -2420,6 +2423,28 @@ mod tests {
         assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&true), "the newer state stays");
         app.handle_done(Finished { job: 2, result: Ok(Done::BackendKeys { request: 2, keys: BTreeMap::from([("OpenAI".to_string(), false)]) }) });
         assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&false), "the current check applies");
+    }
+
+    /// #3102: an AI whose key was just saved can be asked at once, so which keys are missing is read
+    /// again after a save.
+    #[test]
+    fn saving_a_key_reads_again_which_keys_are_missing() {
+        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
+        let config =
+            BackendConfig { name: "Chat test".into(), kind: BackendKind::Gemini, model: "test-model".into(), base_url: None, ssh_host: None, enabled: true };
+        app.hub.add_backend(config, None).unwrap();
+        app.missing_key.insert("Chat test".into());
+        app.save_backend_key("Chat test".into(), "test-key".into());
+        for _ in 0..1000 {
+            app.take_finished_jobs();
+            if app.missing_key.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.missing_key.is_empty(), "still {:?}", app.missing_key);
+        assert!(app.backends.iter().any(|b| b.name == "Chat test"), "it is still set up");
+        assert!(app.hub.has_key("Chat test"));
     }
 
     /// A failed key save keeps what was typed; a success clears it only when it is still the same
