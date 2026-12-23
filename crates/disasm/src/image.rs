@@ -2,7 +2,7 @@
 //! instruction decoding.
 
 use crate::DisasmError;
-use crate::decode::{Flow, Insn, Kind, Mode, Op, UNRESOLVED, decode};
+use crate::decode::{Flow, Insn, Kind, Mode, Op, UNRESOLVED, decode, is_ip_relative};
 use craft_anything_formats::relocatable::{Fixup, Holds};
 use craft_anything_formats::{Arch, Binary, Format, SymbolKind};
 use std::borrow::Cow;
@@ -160,13 +160,12 @@ impl Image {
             hide_addresses(insn, last, fixups.iter().any(|f| unknown(f) && (f.end() < end || !number)));
         }
         if self.mode.is_some_and(Mode::is_x86) {
-            let bytes = self.read_linked(start, len).unwrap_or_default();
             // An operand that counts from the instruction has the distance in it.
-            let near = |a: u64| bytes.windows(4).any(|field| field == (a.wrapping_sub(end) as u32).to_le_bytes());
+            let near = self.mode == Some(Mode::X64) && is_ip_relative(&self.read_linked(start, len).unwrap_or_default());
             let given = |a: u64| fixups.iter().any(|f| f.holds == Holds::Address && f.value == a);
             for op in &mut insn.ops {
                 if let Op::Mem(m) = op
-                    && m.addr.take_if(|a| !near(*a) && !given(*a)).is_some()
+                    && m.addr.take_if(|a| !near && !given(*a)).is_some()
                     && let Flow::IndirectCall { slot } | Flow::IndirectJump { slot } = &mut insn.flow
                 {
                     *slot = None;
@@ -203,10 +202,13 @@ fn hide_addresses(insn: &mut Insn, last: bool, offset: bool) {
             Op::Mem(m) if offset || m.addr.is_some() || m.base.is_none() => {
                 let registers = m.base.is_some() || m.index.is_some();
                 let base = m.base.take().map_or(UNRESOLVED.into(), |base| format!("{base} + {UNRESOLVED}"));
-                (m.addr, m.base, m.disp) = (None, Some(base), 0);
+                let placeholder = std::mem::take(&mut m.disp) != 0;
+                (m.addr, m.base) = (None, Some(base));
                 if let (Some(from), Some(to)) = (text.find('['), text.rfind(']')) {
                     if registers {
-                        text.insert_str(to, &format!(" + {UNRESOLVED}"));
+                        // `[rdi+0x10]`, `[x8, #0x10]`
+                        let number = text.get(..to).filter(|_| placeholder).and_then(|t| t.rfind(", #").or_else(|| t.rfind(['+', '-'])));
+                        text.replace_range(number.unwrap_or(to).max(from + 1)..to, &format!(" + {UNRESOLVED}"));
                     } else {
                         text.replace_range(from + 1..to.max(from + 1), UNRESOLVED);
                     }

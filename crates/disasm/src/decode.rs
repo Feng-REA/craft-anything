@@ -387,6 +387,11 @@ fn x86_cond(c: ConditionCode) -> Option<Cond> {
     })
 }
 
+/// Does the x86-64 instruction in `bytes` reach its memory operand by the distance from itself (`[rip + …]`)?
+pub(crate) fn is_ip_relative(bytes: &[u8]) -> bool {
+    Decoder::new(64, bytes, DecoderOptions::NONE).decode().is_ip_rel_memory_operand()
+}
+
 fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
     let mut dec = Decoder::with_ip(bitness, bytes, addr, DecoderOptions::NONE);
     if !dec.can_decode() {
