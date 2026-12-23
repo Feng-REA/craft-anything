@@ -246,6 +246,12 @@ fn an_address_we_cannot_tell_is_left_out() {
         let expected = if shown.ends_with("unresolved") { "= unresolved" } else { " + unresolved" };
         assert!(text == shown && code.contains(expected), "{text}: {code}");
     }
+
+    // One address of 8 bytes over both numbers of an instruction is for neither: mov dword ptr [4], 5; ret
+    let code = [0xc7, 4, 0x25, 4, 0, 0, 0, 5, 0, 0, 0, 0xc3];
+    let (img, p) = analyze(object_file::elf(62, &[(".text", 6, &code)], &[("beta", Some(0), 0)], &[to(0, 3, 1, 1, 4)]));
+    let store = &p.instructions(&img, p.function_by_name("beta").unwrap(), true)[0];
+    assert_eq!((store.text().as_str(), store.refs.len()), ("mov dword ptr [unresolved], unresolved", 0));
 }
 
 #[test]

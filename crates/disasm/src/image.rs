@@ -157,7 +157,9 @@ impl Image {
         let behind = x86.map(|(size, _)| start + size as u64);
         let operand = |f: &Fixup| behind.is_none_or(|behind| f.addr < behind);
         let immediate = |f: &Fixup| behind.is_none_or(|behind| f.end() > behind);
-        let unknown: Vec<_> = fixups.iter().filter(|f| f.holds == Holds::Unknown || f.addr < start || f.end() > end).collect();
+        // One that reaches from the first into the second is for neither.
+        let both = |f: &Fixup| behind.is_some() && operand(f) && immediate(f);
+        let unknown: Vec<_> = fixups.iter().filter(|f| f.holds == Holds::Unknown || f.addr < start || f.end() > end || both(f)).collect();
         if !unknown.is_empty() {
             hide_addresses(insn, unknown.iter().any(|f| operand(f)), unknown.iter().any(|f| immediate(f)));
         }
