@@ -1362,6 +1362,13 @@ impl Worker {
                         // work before touching the record, and retain the original failure.
                         agent.stop();
                         drop(agent);
+                        // The turn ran the project's code: the record is written again, so the
+                        // next run doesn't read what that may have made of it.
+                        if ws.manifest.own_project()
+                            && let Err(e) = self.own_tests_unchecked(&ws.root)
+                        {
+                            log::warn!("couldn't write what the project's tests did before the request: {}", e.message);
+                        }
                         if self.reset_progress_after_notes
                             && let Err(reset_error) = self.progress_after_notes(ws)
                         {

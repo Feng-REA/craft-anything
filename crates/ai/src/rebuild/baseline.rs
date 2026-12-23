@@ -743,7 +743,7 @@ FAILED tests/test_adds.py::test_negative - assert -1 == 1
     }
 
     /// The project's code can write the file while a run goes on. The run goes by what it read
-    /// first, a record or none, and puts the file right after each round.
+    /// first, a record or none, and puts the file right.
     #[test]
     fn a_run_goes_by_its_own_copy_of_the_record() {
         let forge = |ws: &Workspace| {
@@ -753,11 +753,16 @@ FAILED tests/test_adds.py::test_negative - assert -1 == 1
         let (_d, ws, worker) = own_project();
         worker.hold_own_tests(&ws.root, Baseline::new("Rust", one_failing())).unwrap();
         worker.own_tests_unchecked(&ws.root).unwrap();
-        forge(&ws);
-        assert_eq!(worker.own_tests_baseline(&ws.root).unwrap().state, one_failing());
-        worker.own_tests_checked(&ws.root, 1, OwnTestsOutcome::Failed).unwrap();
-        let kept = Baseline::load(&ws.root).unwrap();
-        assert_eq!((kept.state, kept.settled), (one_failing(), false), "the next request reads what this one held");
+        // Written again after a round, and as a turn starts or fails.
+        let after_a_round = || worker.own_tests_checked(&ws.root, 1, OwnTestsOutcome::Failed);
+        let around_a_turn = || worker.own_tests_unchecked(&ws.root);
+        for rewrite in [&after_a_round as &dyn Fn() -> Result<(), ToolError>, &around_a_turn] {
+            forge(&ws);
+            assert_eq!(worker.own_tests_baseline(&ws.root).unwrap().state, one_failing());
+            rewrite().unwrap();
+            let kept = Baseline::load(&ws.root).unwrap();
+            assert_eq!((kept.state, kept.settled), (one_failing(), false), "the next request reads what this one held");
+        }
 
         let (_d, ws, worker) = own_project();
         worker.start_own_tests_baseline(&ws, false).unwrap();
