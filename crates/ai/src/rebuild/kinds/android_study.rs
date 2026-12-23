@@ -19,14 +19,18 @@ use craft_anything_engines::android_walk::{self, MAX_TAPS, Next, Plan, Why};
 pub const NEW_WALK: &str = "android-walkthrough-new";
 /// What the study writes as the walk's `by`, so a later study knows the walk is its own.
 pub const BY_STUDY: &str = "study";
-/// Sidecar recording the study's own completion outcome, separate from `walkthrough.json`'s
-/// recorder `complete` flag (which governs `adb_walkthrough_record` appends).
+/// Sidecar recording the study's own completion outcome and unique `walk_id`, separate from
+/// `walkthrough.json`'s recorder `complete` flag (which governs `adb_walkthrough_record` appends).
 const STUDY_OUTCOME_FILE: &str = "study-outcome.json";
+/// Sidecar recording a verified Clean Room install `(serial, package, apk_sha256)` so a retry of
+/// the study walk on the same device can re-verify the installed APK by digest without `replace`.
+const STUDY_INSTALL_FILE: &str = ".study-install.json";
 /// Durable promotion-intent record written and synced BEFORE moving `walk` to `.prev` or `new` to
-/// `walk`, so an interruption at any point during promotion can either restore `.prev` (when
-/// `walk` is absent) or finish cleaning up `.prev` (when both `walk` and `.prev` exist), while
-/// leaving any unmarked `.prev` protected.
+/// `walk`, carrying the target `walk_id` so recovery only deletes `.prev` when `walk` holds that
+/// exact promoted study walk (never when a person-owned or older walk is in `walk`).
 const PROMOTION_INTENT_FILE: &str = "android-walkthrough.promoting";
+/// Bounded timeout for post-cancellation `adb_app_force_stop` cleanup.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the app is given after it starts before its first screen is recorded.
 const LAUNCH_SETTLE: Duration = Duration::from_secs(6);
 /// The most time a walk takes, looked at between its steps.
@@ -40,6 +44,10 @@ const MAX_APK: u64 = 2 * 1024 * 1024 * 1024;
 pub(super) trait Study {
     /// Run an engine tool; its `result`.
     fn call(&self, tool: &str, params: Value) -> Result<Value, ToolError>;
+    /// Run a bounded `adb_app_force_stop` cleanup even after the run has been cancelled/paused.
+    fn force_stop_cleanup(&self, serial: &str, package: &str) -> Result<(), ToolError> {
+        self.call("adb_app_force_stop", json!({"serial": serial, "package": package})).map(|_| ())
+    }
     /// Say a line in the feed.
     fn say(&mut self, text: &str) -> Result<(), ToolError>;
     /// Refuses once the person paused or stopped the run.
@@ -51,6 +59,9 @@ pub(super) trait Study {
 impl Study for StudyCx<'_> {
     fn call(&self, tool: &str, params: Value) -> Result<Value, ToolError> {
         StudyCx::call(self, tool, params).map(|o| o.to_json().get("result").cloned().unwrap_or(Value::Null))
+    }
+    fn force_stop_cleanup(&self, serial: &str, package: &str) -> Result<(), ToolError> {
+        StudyCx::call_cleanup(self, "adb_app_force_stop", json!({"serial": serial, "package": package}), CLEANUP_TIMEOUT).map(|_| ())
     }
     fn say(&mut self, text: &str) -> Result<(), ToolError> {
         StudyCx::say(self, text)
@@ -188,12 +199,23 @@ impl BackupError {
     }
 }
 
-/// Durably record promotion intent before moving either directory so a crash at any point after
-/// either rename can be recovered deterministically on the next run.
-fn write_promotion_intent(intent: &Path) -> Result<(), std::io::Error> {
+/// Generate a unique study walk identifier shared between `study-outcome.json` and the pre-move
+/// promotion intent record so recovery can verify that `walk` actually holds the promoted walk.
+fn next_walk_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("walk-{}-{nanos}-{seq}", std::process::id())
+}
+
+/// Durably record promotion intent for `walk_id` before moving either directory so a crash at any
+/// point after either rename can be recovered deterministically on the next run.
+fn write_promotion_intent(intent: &Path, walk_id: &str) -> Result<(), std::io::Error> {
     use std::io::Write;
     let mut f = std::fs::File::create(intent)?;
-    f.write_all(b"promoting\n")?;
+    writeln!(f, "promoting:{walk_id}")?;
     f.sync_all()?;
     // Persist the new directory entry, not only the file, before any rename.
     #[cfg(unix)]
@@ -205,9 +227,34 @@ fn write_promotion_intent(intent: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
+/// Read the `walk_id` recorded in `intent`, returning `None` if absent or malformed.
+fn read_promotion_intent_id(intent: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(intent).ok()?;
+    let id = text.trim().strip_prefix("promoting:")?.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Read the `walk_id` recorded in `dir/study-outcome.json`.
+fn study_outcome_walk_id(dir: &Path) -> Option<String> {
+    read_json(&dir.join(STUDY_OUTCOME_FILE))
+        .and_then(|doc| doc.get("walk_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
+}
+
+/// Whether `walk` is verified to be the exact study walk whose promotion `intent` recorded.
+/// Prevents deleting `.prev` when a crash left the previous walk in place or a person replaced `walk`.
+fn intent_matches_promoted_walk(walk: &Path, intent: &Path) -> bool {
+    if owner(walk) != Owner::Study {
+        return false;
+    }
+    let Some(expected) = read_promotion_intent_id(intent) else {
+        return false;
+    };
+    study_outcome_walk_id(walk).as_deref() == Some(expected.as_str())
+}
+
 /// Recover an interrupted promotion or finish cleaning up a committed `.prev` backup using the
-/// durable pre-move `intent` record. Never deletes a backup that still needs recovery or lacks a
-/// matching intent record.
+/// durable pre-move `intent` record. Deletes `.prev` ONLY when `walk` holds the exact `walk_id`
+/// named by `intent`; preserves `.prev` (and `walk`) whenever identity does not match.
 fn prepare_walk_backup(walk: &Path, backup: &Path, intent: &Path) -> Result<(), BackupError> {
     let _walk_lock = craft_anything_engine::tools::adb_walkthrough_tools::lock_walkthrough_path(walk).map_err(|e| {
         BackupError::new(
@@ -228,20 +275,30 @@ fn prepare_walk_backup(walk: &Path, backup: &Path, intent: &Path) -> Result<(), 
         let _ = std::fs::remove_file(intent);
         return Ok(());
     }
-    if walk.exists() && backup.exists() && intent.exists() {
-        // Both `walk` and `.prev` exist alongside our pre-move intent record: the second rename
-        // (`new` -> `walk`) already committed before interruption or cleanup failure.
-        if let Err(e) = std::fs::remove_dir_all(backup) {
+    if walk.exists() && backup.exists() {
+        if intent_matches_promoted_walk(walk, intent) {
+            // Both `walk` and `.prev` exist and `walk/study-outcome.json` matches the exact
+            // `walk_id` in `intent`: the second rename (`new` -> `walk`) already committed.
+            if let Err(e) = std::fs::remove_dir_all(backup) {
+                return Err(BackupError::new(
+                    BackupErrorKind::StaleCleanupFailed(e.kind()),
+                    format!(
+                        "An obsolete post-promotion backup in capture/{ORIGINAL_WALK}.prev/ still couldn't be removed ({:?}: {e}), so the original wasn't walked.",
+                        e.kind()
+                    ),
+                ));
+            }
+            let _ = std::fs::remove_file(intent);
+            return Ok(());
+        }
+        if intent.exists() {
             return Err(BackupError::new(
-                BackupErrorKind::StaleCleanupFailed(e.kind()),
+                BackupErrorKind::UncommittedBackupPresent,
                 format!(
-                    "An obsolete post-promotion backup in capture/{ORIGINAL_WALK}.prev/ still couldn't be removed ({:?}: {e}), so the original wasn't walked.",
-                    e.kind()
+                    "Both capture/{ORIGINAL_WALK}/ and capture/{ORIGINAL_WALK}.prev/ exist, and capture/{ORIGINAL_WALK}/ does not match the promotion record; preserving both folders so neither walk is lost."
                 ),
             ));
         }
-        let _ = std::fs::remove_file(intent);
-        return Ok(());
     }
     if !backup.exists() && intent.exists() {
         let _ = std::fs::remove_file(intent);
@@ -251,10 +308,18 @@ fn prepare_walk_backup(walk: &Path, backup: &Path, intent: &Path) -> Result<(), 
 
 /// Promote `new` into `walk` recoverably under the shared walkthrough path lock: re-verifies
 /// ownership and completion under that lock so a person-recorded walk or an earlier complete
-/// study walk is never overwritten, records promotion intent durably before moving either
-/// directory, preserves any unmarked `.prev` backup, and distinguishes a post-promotion cleanup
-/// failure (`Ok(Some(BackupError))`) from a promotion failure (`Err`).
-fn promote_walk(walk: &Path, new: &Path, backup: &Path, intent: &Path, new_complete: bool, ended_because: &str) -> Result<Option<BackupError>, BackupError> {
+/// study walk is never overwritten, records promotion intent with `walk_id` durably before moving
+/// either directory, preserves any unmarked or mismatched `.prev` backup, and distinguishes a
+/// post-promotion cleanup failure (`Ok(Some(BackupError))`) from a promotion failure (`Err`).
+fn promote_walk(
+    walk: &Path,
+    new: &Path,
+    backup: &Path,
+    intent: &Path,
+    walk_id: &str,
+    new_complete: bool,
+    ended_because: &str,
+) -> Result<Option<BackupError>, BackupError> {
     let _walk_lock = craft_anything_engine::tools::adb_walkthrough_tools::lock_walkthrough_path(walk).map_err(|e| {
         BackupError::new(
             BackupErrorKind::LockFailed,
@@ -279,7 +344,7 @@ fn promote_walk(walk: &Path, new: &Path, backup: &Path, intent: &Path, new_compl
         ));
     }
     if backup.exists() {
-        if walk.exists() && intent.exists() {
+        if walk.exists() && intent_matches_promoted_walk(walk, intent) {
             if let Err(e) = std::fs::remove_dir_all(backup) {
                 return Err(BackupError::new(
                     BackupErrorKind::StaleCleanupFailed(e.kind()),
@@ -294,13 +359,13 @@ fn promote_walk(walk: &Path, new: &Path, backup: &Path, intent: &Path, new_compl
             return Err(BackupError::new(
                 BackupErrorKind::UncommittedBackupPresent,
                 format!(
-                    "An earlier walk backup already exists at capture/{ORIGINAL_WALK}.prev/ without a promotion record; preserving it instead of replacing capture/{ORIGINAL_WALK}/ (the new walk is in capture/{NEW_WALK}/)."
+                    "An earlier walk backup already exists at capture/{ORIGINAL_WALK}.prev/ without a matching promotion record; preserving it instead of replacing capture/{ORIGINAL_WALK}/ (the new walk is in capture/{NEW_WALK}/)."
                 ),
             ));
         }
     }
     if had_old {
-        if let Err(e) = write_promotion_intent(intent) {
+        if let Err(e) = write_promotion_intent(intent, walk_id) {
             return Err(BackupError::new(
                 BackupErrorKind::IntentWriteFailed(e.kind()),
                 format!(
@@ -358,10 +423,28 @@ fn promote_walk(walk: &Path, new: &Path, backup: &Path, intent: &Path, new_compl
     Ok(None)
 }
 
-/// Persist the study's own completion outcome separately from `walkthrough.json`'s recorder flag.
-fn write_study_outcome(dir: &Path, complete: bool, ended_because: &str) -> Result<(), std::io::Error> {
-    let bytes = serde_json::to_vec_pretty(&json!({"complete": complete, "ended_because": ended_because})).unwrap_or_default();
+/// Persist the study's own completion outcome and unique `walk_id` separately from
+/// `walkthrough.json`'s recorder flag.
+fn write_study_outcome(dir: &Path, walk_id: &str, complete: bool, ended_because: &str) -> Result<(), std::io::Error> {
+    let bytes = serde_json::to_vec_pretty(&json!({"walk_id": walk_id, "complete": complete, "ended_because": ended_because})).unwrap_or_default();
     std::fs::write(dir.join(STUDY_OUTCOME_FILE), bytes)
+}
+
+/// Read the previously verified Clean Room study install for `serial`, if any.
+fn prior_study_install(capture: &Path, serial: &str) -> Option<String> {
+    let doc = read_json(&capture.join(STUDY_INSTALL_FILE))?;
+    if doc.get("serial").and_then(Value::as_str) != Some(serial) {
+        return None;
+    }
+    doc.get("package").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string)
+}
+
+/// Record a verified Clean Room study install so a subsequent retry on the same serial can
+/// re-verify the installed APK by SHA-256 without replacing an existing app.
+fn record_study_install(capture: &Path, serial: &str, package: &str, apk_sha256: Option<&str>) {
+    let _ = std::fs::create_dir_all(capture);
+    let payload = serde_json::to_vec_pretty(&json!({"serial": serial, "package": package, "apk_sha256": apk_sha256})).unwrap_or_default();
+    let _ = std::fs::write(capture.join(STUDY_INSTALL_FILE), payload);
 }
 
 /// Read the study's persisted completion outcome from `study-outcome.json` inside `dir`:
@@ -451,7 +534,15 @@ pub(super) fn walk_original(io: &mut dyn Study, s: &Setup) -> Result<Option<Stri
     // Clean room does not request replacing an already-installed app, and separately requires an
     // install-correlated package identity verified by `adb_app_install` (matching the on-device
     // installed APK's digest) so an unrelated concurrent install is never attributed to the target.
-    let install = json!({"serial": serial, "apk_path": s.target.display().to_string(), "replace": s.deep});
+    // On a Clean Room retry on the same serial, pass the previously verified package so
+    // `adb_app_install` can re-confirm the identical on-device APK SHA-256 without replacing it.
+    let mut install = json!({"serial": serial, "apk_path": s.target.display().to_string(), "replace": s.deep});
+    if !s.deep
+        && let Some(prev_pkg) = prior_study_install(&s.capture, &serial)
+        && let Value::Object(map) = &mut install
+    {
+        map.insert("verify_existing_package".into(), json!(prev_pkg));
+    }
     let installed = match soft(io.call("adb_app_install", install))? {
         Ok(r) => r,
         Err(e) => return skip(io, &format!("The original couldn't be installed on {serial} ({}), so it wasn't walked.", e.message)),
@@ -459,7 +550,10 @@ pub(super) fn walk_original(io: &mut dyn Study, s: &Setup) -> Result<Option<Stri
     let package = match known {
         Some(p) => p,
         None => match installed.get("installed_package").and_then(Value::as_str).filter(|p| !p.is_empty()) {
-            Some(p) => p.to_string(),
+            Some(p) => {
+                record_study_install(&s.capture, &serial, p, installed.get("apk_sha256").and_then(Value::as_str));
+                p.to_string()
+            }
             None => {
                 return skip(
                     io,
@@ -470,7 +564,15 @@ pub(super) fn walk_original(io: &mut dyn Study, s: &Setup) -> Result<Option<Stri
             }
         },
     };
-    let mut result = walk_launched(io, s, &serial, &package, &walk, &new)?;
+    let mut result = match walk_launched(io, s, &serial, &package, &walk, &new) {
+        Ok(r) => r,
+        Err(e) if e.code == ErrorCode::Cancelled => {
+            // Bounded post-pause cleanup so the original app isn't left active on screen after Pause.
+            let _ = io.force_stop_cleanup(&serial, &package);
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
     // Leave it installed but not on screen, so the install check starts the rebuild on its own.
     // Report non-cancel cleanup failures in both the feed and notes while keeping the recorded walk.
     if let Err(e) = soft(io.call("adb_app_force_stop", json!({"serial": serial, "package": package})))? {
@@ -608,9 +710,10 @@ fn walk_launched(io: &mut dyn Study, s: &Setup, serial: &str, package: &str, wal
     let ended_because = ending(&end);
     let new_complete =
         matches!(end, End::Planner(Why::AllTried)) && new_doc.as_ref().is_some_and(|doc| doc.get("complete").and_then(Value::as_bool) == Some(true));
-    // Persist the study's completion outcome before promotion while leaving `walkthrough.json`'s
-    // recorder `complete` flag untouched for `adb_walkthrough_record`'s append contract.
-    if let Err(e) = write_study_outcome(new, new_complete, &ended_because) {
+    let walk_id = next_walk_id();
+    // Persist the study's completion outcome and unique `walk_id` before promotion while leaving
+    // `walkthrough.json`'s recorder `complete` flag untouched for `adb_walkthrough_record`'s append contract.
+    if let Err(e) = write_study_outcome(new, &walk_id, new_complete, &ended_because) {
         return skip(
             io,
             &format!("Couldn't record the study's walk outcome in capture/{NEW_WALK}/ ({:?}: {e}); the earlier walk was left as it is.", e.kind()),
@@ -618,7 +721,7 @@ fn walk_launched(io: &mut dyn Study, s: &Setup, serial: &str, package: &str, wal
     }
     let backup = walk.with_file_name(format!("{ORIGINAL_WALK}.prev"));
     let intent = walk.with_file_name(PROMOTION_INTENT_FILE);
-    let cleanup_note = match promote_walk(walk, new, &backup, &intent, new_complete, &ended_because) {
+    let cleanup_note = match promote_walk(walk, new, &backup, &intent, &walk_id, new_complete, &ended_because) {
         Ok(cleanup_err) => cleanup_err,
         Err(err) => return skip(io, &err.message),
     };
@@ -1015,18 +1118,26 @@ mod tests {
         // protected and promotion returns a structured UncommittedBackupPresent error.
         std::fs::create_dir_all(&backup).unwrap();
         std::fs::create_dir_all(&new).unwrap();
-        let err = promote_walk(&walk, &new, &backup, &intent, true, "done").unwrap_err();
+        let err = promote_walk(&walk, &new, &backup, &intent, "walk-new", true, "done").unwrap_err();
         assert_eq!(err.kind, BackupErrorKind::UncommittedBackupPresent);
         assert!(backup.exists(), "unmarked backup must never be deleted");
 
+        // Case 2b: Intent exists for `walk-other`, NOT matching `walk`: neither `walk` nor `.prev`
+        // may be deleted (protects against crash before second rename or person replacement).
+        write_promotion_intent(&intent, "walk-other").unwrap();
+        let mismatch = prepare_walk_backup(&walk, &backup, &intent).unwrap_err();
+        assert_eq!(mismatch.kind, BackupErrorKind::UncommittedBackupPresent);
+        assert!(walk.exists() && backup.exists(), "mismatched intent must preserve both walk and .prev");
+
         // Case 3: Simulated crash immediately after both renames (`walk` -> `.prev` and
-        // `new` -> `walk`) before cleanup runs: because promotion intent was durably written
-        // BEFORE moving either directory, `prepare_walk_backup` finishes cleanup on restart and
-        // unblocks future promotion.
-        write_promotion_intent(&intent).unwrap();
+        // `new` -> `walk`) before cleanup runs: `walk/study-outcome.json` matches `intent`'s
+        // `walk_id`, so `prepare_walk_backup` finishes cleanup on restart and unblocks promotion.
+        write_study_outcome(&walk, "walk-promoted", true, "done").unwrap();
+        write_promotion_intent(&intent, "walk-promoted").unwrap();
         prepare_walk_backup(&walk, &backup, &intent).unwrap();
         assert!(!backup.exists() && !intent.exists());
-        let cleanup_err = promote_walk(&walk, &new, &backup, &intent, true, "done").unwrap();
+        write_study_outcome(&new, "walk-next", true, "done").unwrap();
+        let cleanup_err = promote_walk(&walk, &new, &backup, &intent, "walk-next", true, "done").unwrap();
         assert!(cleanup_err.is_none());
         assert!(walk.exists() && !new.exists() && !backup.exists() && !intent.exists());
 
@@ -1037,7 +1148,7 @@ mod tests {
         std::fs::write(walk.join("walkthrough.json"), br#"{"name":"my custom walk"}"#).unwrap();
         std::fs::create_dir_all(&new).unwrap();
         std::fs::write(new.join("walkthrough.json"), br#"{"by":"study"}"#).unwrap();
-        let person_err = promote_walk(&walk, &new, &backup, &intent, true, "done").unwrap_err();
+        let person_err = promote_walk(&walk, &new, &backup, &intent, "walk-person-test", true, "done").unwrap_err();
         assert_eq!(person_err.kind, BackupErrorKind::PersonWalkPresent);
         assert_eq!(std::fs::read_to_string(walk.join("walkthrough.json")).unwrap(), r#"{"name":"my custom walk"}"#);
         assert!(!backup.exists() && !new.exists());
@@ -1081,5 +1192,53 @@ mod tests {
         let mut cancelled = FailForceStop { inner: phone(), cancel: true };
         let err = walk_original(&mut cancelled, &s).unwrap_err();
         assert_eq!(err.code, ErrorCode::Cancelled);
+    }
+
+    #[test]
+    fn clean_room_retry_passes_verify_existing_package_and_pause_triggers_force_stop_cleanup() {
+        let d = tempfile::tempdir().unwrap();
+        let apk = d.path().join("notes.apk");
+        std::fs::write(&apk, b"apk").unwrap();
+        let s = Setup { target: apk, capture: d.path().join("capture"), deep: false, runtime_study: true };
+
+        // First run succeeds and records `.study-install.json`.
+        let mut first = phone();
+        walk_original(&mut first, &s).unwrap().unwrap();
+        assert_eq!(prior_study_install(&s.capture, "emulator-5554").as_deref(), Some(APP));
+
+        // Second Clean Room run passes `verify_existing_package: APP` with `replace: false`,
+        // and pausing mid-walk still calls `force_stop_cleanup` before returning Cancelled.
+        struct PauseMidWalk {
+            inner: Phone,
+            cleanup_called: RefCell<Vec<(String, String)>>,
+        }
+        impl Study for PauseMidWalk {
+            fn call(&self, tool: &str, params: Value) -> Result<Value, ToolError> {
+                if tool == "adb_walkthrough_record" && params["append"] == true {
+                    return Err(ToolError::cancelled());
+                }
+                self.inner.call(tool, params)
+            }
+            fn force_stop_cleanup(&self, serial: &str, package: &str) -> Result<(), ToolError> {
+                self.cleanup_called.borrow_mut().push((serial.to_string(), package.to_string()));
+                Ok(())
+            }
+            fn say(&mut self, text: &str) -> Result<(), ToolError> {
+                self.inner.say(text)
+            }
+            fn stop(&self) -> Result<(), ToolError> {
+                Ok(())
+            }
+            fn wait(&self, _d: Duration) -> Result<(), ToolError> {
+                Ok(())
+            }
+        }
+        let mut paused = PauseMidWalk { inner: phone(), cleanup_called: RefCell::new(Vec::new()) };
+        let err = walk_original(&mut paused, &s).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled);
+        let install_call = paused.inner.calls.borrow().iter().find(|(t, _)| t == "adb_app_install").unwrap().1.clone();
+        assert_eq!(install_call["replace"], false);
+        assert_eq!(install_call["verify_existing_package"], APP);
+        assert_eq!(paused.cleanup_called.borrow().as_slice(), &[("emulator-5554".to_string(), APP.to_string())]);
     }
 }

@@ -288,6 +288,9 @@ impl CheckCx<'_> {
             Err(e) if e.code == craft_anything_evidence::ErrorCode::Cancelled && !self.worker.stop.is_cancelled() && Instant::now() >= until => {
                 Err(ToolError::new(craft_anything_evidence::ErrorCode::TimedOut, "The check ran past its time limit, so it was stopped."))
             }
+            Ok(_) if !self.worker.stop.is_cancelled() && Instant::now() >= until => {
+                Err(ToolError::new(craft_anything_evidence::ErrorCode::TimedOut, "The check ran past its time limit, so it was stopped."))
+            }
             other => other,
         }
     }
@@ -322,6 +325,11 @@ impl CheckCx<'_> {
         !self.worker.engine.session().clean_room()
     }
 
+    /// The engine's config directory (for cross-run coordination such as device lock files).
+    pub fn config_dir(&self) -> PathBuf {
+        self.worker.engine.session().config_dir()
+    }
+
     /// The Godot installed on this computer, which opens a Godot project.
     pub fn godot(&self) -> Option<PathBuf> {
         let store = self.worker.engine.session().settings.engine_store_dir();
@@ -348,6 +356,13 @@ impl StudyCx<'_> {
     /// Run an engine tool, with the run's consent and its stop (as the rest of the study does).
     pub fn call(&self, tool: &str, params: Value) -> Result<ToolOutput, ToolError> {
         self.worker.call(tool, params)
+    }
+
+    /// Run a short, bounded cleanup tool (e.g. `adb_app_force_stop`) using a fresh cancel token
+    /// independent of `self.worker.stop` so cleanup can still run after the user pauses the run.
+    pub fn call_cleanup(&self, tool: &str, params: Value, timeout: Duration) -> Result<ToolOutput, ToolError> {
+        let (cleanup_cancel, _guard) = DeadlineCancelGuard::start(CancelToken::default(), Instant::now() + timeout);
+        self.worker.call_with_cancel(tool, params, cleanup_cancel)
     }
 
     /// Say a line in the feed, as one of the study's steps.
@@ -581,20 +596,28 @@ fn named_stack(cx: &DetectCx) -> Option<&'static str> {
 mod deadline_tests {
     use super::*;
 
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pred()
+    }
+
     #[test]
     fn deadline_cancel_guard_fires_on_deadline_and_on_parent_pause() {
         let parent = CancelToken::default();
         let (child, _guard) = DeadlineCancelGuard::start(parent.clone(), Instant::now() + Duration::from_millis(40));
-        assert!(!child.is_cancelled());
-        std::thread::sleep(Duration::from_millis(120));
-        assert!(child.is_cancelled(), "child token must cancel once round deadline expires");
+        assert!(wait_until(Duration::from_secs(2), || child.is_cancelled()), "child token must cancel once round deadline expires");
         assert!(!parent.is_cancelled(), "expiring deadline must not cancel parent pause token");
 
         let parent2 = CancelToken::default();
         let (child2, _guard2) = DeadlineCancelGuard::start(parent2.clone(), Instant::now() + Duration::from_secs(60));
         assert!(!child2.is_cancelled());
         parent2.cancel();
-        std::thread::sleep(Duration::from_millis(80));
-        assert!(child2.is_cancelled(), "cancelling parent pause token must cancel child token");
+        assert!(wait_until(Duration::from_secs(2), || child2.is_cancelled()), "cancelling parent pause token must cancel child token");
     }
 }

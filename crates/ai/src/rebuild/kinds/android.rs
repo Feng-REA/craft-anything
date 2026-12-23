@@ -209,7 +209,11 @@ struct Tally {
     /// Of those, with complete, readable controls that matched (`changed == false` and both
     /// `controls_compared` and `controls_complete` are `true`).
     same_controls: usize,
-    /// Of those, with the same controls in the same places (`layout_changed != true`).
+    /// Of those, whose layout was actually compared and matched (`layout_compared == true` and
+    /// `layout_changed == false`).
+    same_layout: usize,
+    /// Of those, with the same controls and no observed layout movement (`layout_changed != true`),
+    /// including screens compared without layout (which are also listed in `unknowns`).
     alike: usize,
     /// Screens with the same controls whose layout couldn't be compared (`layout_compared == false`).
     layout_unknown: usize,
@@ -232,6 +236,9 @@ fn tally(changes: &[Value]) -> Tally {
             continue;
         }
         t.same_controls = t.same_controls.saturating_add(1);
+        if c.get("layout_compared").and_then(Value::as_bool) == Some(true) && c.get("layout_changed").and_then(Value::as_bool) == Some(false) {
+            t.same_layout = t.same_layout.saturating_add(1);
+        }
         if c.get("layout_changed").and_then(Value::as_bool) != Some(true) {
             t.alike = t.alike.saturating_add(1);
         }
@@ -341,12 +348,90 @@ fn differences(changes: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// Sidecar under `checks/` tracking `(serial, package) -> apk_sha256` pairs that this workspace's
+/// `InstallCheck` itself installed cleanly, establishing authority to call `adb_app_clear_data`.
+const DISPOSABLE_INSTALLS_FILE: &str = ".disposable-installs.json";
+/// Maximum time `InstallCheck` waits for another run holding the same device serial's lock.
+const DEVICE_LOCK_WAIT: Duration = Duration::from_secs(15);
+
+/// Exclusive cross-run reservation for one Android device serial, held from `InstallCheck`
+/// through `ScreenCheck` so concurrent rebuild runs cannot interleave installs, clears, or taps.
+#[derive(Debug)]
+struct DeviceReservation {
+    _file: std::fs::File,
+}
+
+fn device_lock_filename(serial: &str) -> String {
+    let clean: String = serial.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(48).collect();
+    // FNV-1a 64-bit hash suffix guarantees distinct serials never collide after sanitization.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in serial.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("android-device-{clean}-{h:016x}.lock")
+}
+
+/// Acquire an exclusive advisory lock for `serial` under `locks_dir`, polling with `stop` checks
+/// so cancellation or round deadlines unwind promptly. Returns `Ok(None)` if the device stays
+/// busy past [`DEVICE_LOCK_WAIT`].
+fn acquire_device_reservation(locks_dir: &Path, serial: &str, stop: &CheckStop) -> Result<Option<Arc<DeviceReservation>>, ToolError> {
+    std::fs::create_dir_all(locks_dir).map_err(|e| ToolError::io(locks_dir.display(), e))?;
+    let path = locks_dir.join(device_lock_filename(serial));
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| ToolError::io(path.display(), e))?;
+    let wait_until = Instant::now() + DEVICE_LOCK_WAIT;
+    loop {
+        stop.check()?;
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(Arc::new(DeviceReservation { _file: file }))),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= wait_until {
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(ToolError::io(path.display(), e)),
+        }
+    }
+}
+
+fn disposable_key(serial: &str, package: &str) -> String {
+    format!("{serial}\u{0}{package}")
+}
+
+fn read_disposable_installs(checks_dir: &Path) -> serde_json::Map<String, Value> {
+    std::fs::read(checks_dir.join(DISPOSABLE_INSTALLS_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Whether `pre_sha256` on `(serial, package)` matches the APK digest that this workspace's own
+/// `InstallCheck` previously installed (meaning clearing app data won't wipe someone else's app).
+fn was_our_disposable_install(checks_dir: &Path, serial: &str, package: &str, pre_sha256: &str) -> bool {
+    read_disposable_installs(checks_dir).get(&disposable_key(serial, package)).and_then(Value::as_str) == Some(pre_sha256)
+}
+
+/// Record `(serial, package) -> sha256` as a disposable test installation owned by this workspace.
+fn record_disposable_install(checks_dir: &Path, serial: &str, package: &str, sha256: &str) {
+    let _ = std::fs::create_dir_all(checks_dir);
+    let mut map = read_disposable_installs(checks_dir);
+    map.insert(disposable_key(serial, package), json!(sha256));
+    if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(map)) {
+        let _ = std::fs::write(checks_dir.join(DISPOSABLE_INSTALLS_FILE), bytes);
+    }
+}
+
 /// The exact `(serial, package)` that [`InstallCheck`] installed and verified on screen, passed
-/// directly to [`ScreenCheck`] so it never resets or replays on a different device.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// directly to [`ScreenCheck`] along with its exclusive device reservation and disposable-reset
+/// authority so `ScreenCheck` never resets another app's data or races another run on the device.
+#[derive(Clone, Debug)]
 struct InstalledTarget {
     serial: String,
     package: String,
+    disposable: bool,
+    _reservation: Arc<DeviceReservation>,
 }
 
 /// Choose a fresh, non-existent staging directory under `round_dir` for a replay attempt so
@@ -438,15 +523,32 @@ impl Check for ScreenCheck {
             r.unknowns.push(note);
             r
         };
-        let Some(InstalledTarget { serial, package }) = self.installed.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+        let Some(target) = self.installed.lock().unwrap_or_else(PoisonError::into_inner).take() else {
             return Ok(unknown("The screens weren't compared: the install check did not record which device and package were installed.".into()));
         };
-        // Clear and stop ONLY the exact installation that passed InstallCheck. If that device is
-        // no longer reachable, report unknown rather than selecting another device.
+        let InstalledTarget { serial, package, disposable, _reservation } = target;
+        if !disposable {
+            return Ok(unknown(format!(
+                "The screens weren't compared: {package} was already installed on {serial} before this check installed it, so clearing its app data was refused to avoid wiping existing data."
+            )));
+        }
+        let walk = cx.ws.capture_dir().join(ORIGINAL_WALK);
+        // Validate walkthrough format, version, secrets, and step commands BEFORE mutating app
+        // data on the device so an unreplayable walk never wipes the installed app's state.
+        if let Err(e) = craft_anything_engine::tools::adb_walkthrough_tools::preflight_replay(&walk, &[], true) {
+            return Ok(unknown(format!("The recorded walk couldn't be replayed on the rebuild: {}", e.message)));
+        }
+        // Clear and stop ONLY the exact disposable installation that passed InstallCheck.
         if let Err(e) = cx.call("adb_app_clear_data", json!({"serial": serial, "package": package})) {
+            if matches!(e.code, ErrorCode::Cancelled | ErrorCode::TimedOut) {
+                return Err(e);
+            }
             return Ok(unknown(format!("The screens weren't compared: could not reset {package} on {serial} before replay: {}", e.message)));
         }
         if let Err(e) = cx.call("adb_app_launch", json!({"serial": serial, "package": package})) {
+            if matches!(e.code, ErrorCode::Cancelled | ErrorCode::TimedOut) {
+                return Err(e);
+            }
             return Ok(CheckResult::new(id, round, false, format!("{package} didn't start on {serial} for the screen check: {}", e.message)));
         }
         let until = Instant::now() + SETTLE;
@@ -457,13 +559,13 @@ impl Check for ScreenCheck {
         let round_dir = cx.ws.checks_dir().join(format!("round-{round}"));
         let final_out = round_dir.join("screens");
         let staged = fresh_replay_dir(&round_dir)?;
-        let walk = cx.ws.capture_dir().join(ORIGINAL_WALK);
         let params = json!({
             "serial": serial,
             "walkthrough": walk.display().to_string(),
             "output_directory": staged.display().to_string(),
             "other_app": true,
             "allow_incomplete": true,
+            "expected_package": package,
         });
         let replay = match cx.call("adb_walkthrough_replay", params) {
             Ok(o) => o.to_json().get("result").cloned().unwrap_or(Value::Null),
@@ -496,7 +598,7 @@ impl Check for ScreenCheck {
 fn screen_result(id: &str, round: u32, changes: &[Value], stopped_early: bool, baseline_incomplete: bool) -> CheckResult {
     let t = tally(changes);
     let diffs = differences(changes);
-    let counts = format!("same controls on {} of {} screen(s), same layout on {} of {}", t.same_controls, t.compared, t.alike, t.compared);
+    let counts = format!("same controls on {} of {} screen(s), same layout on {} of {}", t.same_controls, t.compared, t.same_layout, t.compared);
     let note = if diffs.is_empty() {
         format!("The rebuild went through the original's walk: {counts}.")
     } else {
@@ -577,6 +679,7 @@ impl Check for InstallCheck {
         };
         let devices = match cx.call("adb_devices_find", json!({"for_check": true})) {
             Ok(out) => out.to_json().get("result").cloned().unwrap_or(Value::Null),
+            Err(e) if matches!(e.code, ErrorCode::Cancelled | ErrorCode::TimedOut) => return Err(e),
             Err(e) => return Ok(unknown(format!("The build wasn't tried on a device: {}", e.message))),
         };
         // A check never asks which device: the engine's rule for checks names one, or the virtual
@@ -586,16 +689,33 @@ impl Check for InstallCheck {
             Pick::Start(avd) => (avd, None),
             Pick::None(why) => return Ok(unknown(format!("The build wasn't tried on a device: {why}"))),
         };
+        let locks_dir = cx.config_dir().join("locks");
+        let mut reservation: Option<Arc<DeviceReservation>> = None;
+        if let Some(s) = pre_launch_serial.as_deref() {
+            let Some(res) = acquire_device_reservation(&locks_dir, s, &cx.stop())? else {
+                return Ok(unknown(format!("The build wasn't tried on {s}: another check or run is using that device right now.")));
+            };
+            reservation = Some(res);
+        }
         // Record the latest crash-buffer timestamp already on the device before launching so
         // pre-existing crashes from earlier runs are never reported as this launch's crash.
-        let crash_baseline_ts = pre_launch_serial.as_deref().and_then(|s| {
-            let v = cx.call("adb_log_read", json!({"serial": s, "buffer": "crash", "count": 400})).ok()?.to_json();
-            v.pointer("/result/lines")?.as_array()?.iter().filter_map(|x| x.get("timestamp").and_then(Value::as_str)).next_back().map(str::to_string)
-        });
+        let crash_baseline_ts = match pre_launch_serial.as_deref() {
+            Some(s) => match cx.call("adb_log_read", json!({"serial": s, "buffer": "crash", "count": 400})) {
+                Ok(out) => out
+                    .to_json()
+                    .pointer("/result/lines")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.iter().filter_map(|x| x.get("timestamp").and_then(Value::as_str)).next_back())
+                    .map(str::to_string),
+                Err(e) if matches!(e.code, ErrorCode::Cancelled | ErrorCode::TimedOut) => return Err(e),
+                Err(_) => None,
+            },
+            None => None,
+        };
         // Install and start it as Play does. A virtual device is started without a window and left
         // running, so the person can try the app on it (Play then gives it a window).
         let played = cx.call("project_play", json!({"project": cx.ws.root.display().to_string(), "on": "android", "device": device, "no_window": true}));
-        let (serial, package) = match played {
+        let (serial, package, pre_install_sha, installed_sha) = match played {
             Ok(out) => {
                 let v = out.to_json();
                 let Some(s) = v.pointer("/result/serial").and_then(Value::as_str).map(str::to_string) else {
@@ -604,8 +724,11 @@ impl Check for InstallCheck {
                 let Some(p) = v.pointer("/result/package").and_then(Value::as_str).map(str::to_string) else {
                     return Ok(unknown("project_play succeeded without reporting which package it launched.".into()));
                 };
-                (s, p)
+                let pre = v.pointer("/result/pre_install_apk_sha256").and_then(Value::as_str).map(str::to_string);
+                let post = v.pointer("/result/installed_apk_sha256").and_then(Value::as_str).map(str::to_string);
+                (s, p, pre, post)
             }
+            Err(e) if matches!(e.code, ErrorCode::Cancelled | ErrorCode::TimedOut) => return Err(e),
             Err(e) => {
                 let Some(claims) = play_failure(&e) else {
                     return Ok(unknown(format!("The build wasn't tried on a device: {}", e.message)));
@@ -621,6 +744,24 @@ impl Check for InstallCheck {
                 return Ok(r);
             }
         };
+        // If `project_play` started an emulator (so its serial wasn't known beforehand) or used a
+        // different serial, reserve it now before waiting, verifying on-screen, and replaying.
+        let reservation = match reservation {
+            Some(res) if pre_launch_serial.as_deref() == Some(serial.as_str()) => res,
+            _ => match acquire_device_reservation(&locks_dir, &serial, &cx.stop())? {
+                Some(res) => res,
+                None => return Ok(unknown(format!("The build wasn't verified on {serial}: another check or run is using that device right now."))),
+            },
+        };
+        // Only grant `ScreenCheck` authority to call `adb_app_clear_data` when this package was
+        // absent before `project_play` OR already matched an APK digest installed by this workspace.
+        let disposable = match pre_install_sha.as_deref() {
+            None => true,
+            Some(pre) => was_our_disposable_install(&cx.ws.checks_dir(), &serial, &package, pre),
+        };
+        if disposable && let Some(sha) = installed_sha.as_deref() {
+            record_disposable_install(&cx.ws.checks_dir(), &serial, &package, sha);
+        }
         let mut claims = vec![Claim::new("The APK installs", true, "")];
         // Wait in short steps so a pause or the round's limit still stops it.
         let until = Instant::now() + SETTLE;
@@ -631,6 +772,7 @@ impl Check for InstallCheck {
         let screen = cx.call("adb_ui_show", json!({"serial": serial, "limit": 1})).map(|o| o.to_json().get("result").cloned().unwrap_or(Value::Null));
         let screen_state = match &screen {
             Ok(v) => eval_install_screen(v, &package),
+            Err(e) if matches!(e.code, ErrorCode::Cancelled | ErrorCode::TimedOut) => return Err(e.clone()),
             Err(e) => return Ok(unknown(format!("{package} started, but the screen couldn't be read to see whether it stayed up: {}", e.message))),
         };
         let (up, on_screen) = match screen_state {
@@ -644,7 +786,8 @@ impl Check for InstallCheck {
             InstallScreen::NotUp(pkgs) => (false, pkgs),
         };
         if up {
-            *self.installed.lock().unwrap_or_else(PoisonError::into_inner) = Some(InstalledTarget { serial: serial.clone(), package: package.clone() });
+            *self.installed.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(InstalledTarget { serial: serial.clone(), package: package.clone(), disposable, _reservation: reservation });
         }
         claims.push(Claim::new(
             "The app is still on screen after it starts",
@@ -659,11 +802,11 @@ impl Check for InstallCheck {
             format!("{package} installed on {serial}, started and stayed on screen.")
         } else {
             // The crash log names why, when this mode may read it.
-            let trace = cx
-                .call("adb_log_read", json!({"serial": serial, "buffer": "crash", "count": 400}))
-                .ok()
-                .map(|o| crash_lines_since(&o.to_json().get("result").cloned().unwrap_or(Value::Null), &package, crash_baseline_ts.as_deref()))
-                .unwrap_or_default();
+            let trace = match cx.call("adb_log_read", json!({"serial": serial, "buffer": "crash", "count": 400})) {
+                Ok(o) => crash_lines_since(&o.to_json().get("result").cloned().unwrap_or(Value::Null), &package, crash_baseline_ts.as_deref()),
+                Err(e) if matches!(e.code, ErrorCode::Cancelled | ErrorCode::TimedOut) => return Err(e),
+                Err(_) => Vec::new(),
+            };
             if trace.is_empty() {
                 format!(
                     "{package} installed on {serial} and started, but it wasn't on screen {} s later (it crashed or closed). No crash log was read.",
@@ -750,7 +893,7 @@ mod tests {
             json!({"index": 2, "original": true, "changed": false, "controls_compared": true, "controls_complete": true, "layout_compared": false, "layout_changed": null, "moved": []}),
             json!({"index": 3, "original": true, "changed": true, "controls_compared": true, "controls_complete": true, "removed": ["Button \"Help\""], "layout_compared": true, "layout_changed": false}),
         ];
-        assert_eq!(tally(&changes), Tally { compared: 4, same_controls: 3, alike: 2, layout_unknown: 1, controls_unknown: 0 });
+        assert_eq!(tally(&changes), Tally { compared: 4, same_controls: 3, same_layout: 1, alike: 2, layout_unknown: 1, controls_unknown: 0 });
         assert!((likeness(&changes) - 50.0).abs() < 1e-9, "a moved control is not alike; an unknown layout counts on controls");
         let d = differences(&changes);
         assert_eq!(d.len(), 2, "{d:?}");
@@ -768,7 +911,7 @@ mod tests {
         }
 
         let r = screen_result("android-screens", 2, &changes, false, false);
-        assert!(r.note.contains("same controls on 3 of 4 screen(s), same layout on 2 of 4"), "{}", r.note);
+        assert!(r.note.contains("same controls on 3 of 4 screen(s), same layout on 1 of 4"), "{}", r.note);
         assert_eq!(r.unknowns.len(), 1, "a screen compared without its layout is said: {:?}", r.unknowns);
         assert!(r.unknowns[0].starts_with("1 screen(s) were compared without their layout"));
         let alike = screen_result("android-screens", 2, &changes[..1], true, false);
@@ -785,7 +928,7 @@ mod tests {
             json!({"index": 1, "original": true, "changed": false, "controls_compared": false, "controls_complete": false, "layout_compared": false, "layout_changed": null}),
             json!({"index": 2, "original": true, "changed": false, "controls_compared": true, "controls_complete": false, "layout_compared": false, "layout_changed": null}),
         ];
-        assert_eq!(tally(&unreadable), Tally { compared: 3, same_controls: 1, alike: 1, layout_unknown: 0, controls_unknown: 2 });
+        assert_eq!(tally(&unreadable), Tally { compared: 3, same_controls: 1, same_layout: 1, alike: 1, layout_unknown: 0, controls_unknown: 2 });
         let ur = screen_result("android-screens", 2, &unreadable, false, false);
         assert!(ur.note.contains("same controls on 1 of 3 screen(s), same layout on 1 of 3"), "{}", ur.note);
         assert!((ur.similarity.unwrap() - (100.0 / 3.0)).abs() < 1e-6);
@@ -844,5 +987,25 @@ mod tests {
 
         std::fs::write(d.path().join("walkthrough.json"), br#"{"complete": true, "stopped": null}"#).unwrap();
         assert!(!super::super::android_study::walk_manifest_incomplete(d.path()));
+    }
+
+    #[test]
+    fn disposable_install_authority_and_device_reservation_enforce_exclusivity() {
+        let d = tempfile::tempdir().unwrap();
+        let checks = d.path().join("checks");
+        assert!(!was_our_disposable_install(&checks, "emulator-5554", "com.me.app", "abc123"));
+        record_disposable_install(&checks, "emulator-5554", "com.me.app", "abc123");
+        assert!(was_our_disposable_install(&checks, "emulator-5554", "com.me.app", "abc123"));
+        assert!(!was_our_disposable_install(&checks, "emulator-5554", "com.me.app", "different"));
+
+        let locks = d.path().join("locks");
+        let stop = CheckStop::default();
+        let first = acquire_device_reservation(&locks, "emulator-5554", &stop).unwrap().expect("first reservation succeeds");
+        let cancelled = CancelToken::default();
+        cancelled.cancel();
+        let err = acquire_device_reservation(&locks, "emulator-5554", &CheckStop::from(&cancelled)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled);
+        drop(first);
+        assert!(acquire_device_reservation(&locks, "emulator-5554", &stop).unwrap().is_some(), "lock releases cleanly on drop");
     }
 }
