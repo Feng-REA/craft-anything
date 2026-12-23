@@ -1,7 +1,7 @@
 //! Whole-program analysis: function discovery, basic blocks and control flow, jump tables,
 //! cross-references, strings and their uses, import thunks, and the call graph.
 
-use crate::decode::{ArmConsts, Flow, Insn, Kind, Mode, Op};
+use crate::decode::{ArmConsts, Flow, Insn, Kind, Mode, Op, canonical_reg};
 use crate::image::Image;
 use crate::{Control, DisasmError};
 use craft_anything_formats::hex_addr;
@@ -972,12 +972,19 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                             sc.thunk_of = Some(si.name.clone());
                         }
                         sc.calls.push(CallSite { site: a, target: None, import: Some(si.name.clone()), indirect: true });
-                    } else if let Some(mut jt) = jump_table(img, &recent, &ins) {
+                    } else if let Some((mut jt, whole)) = image_base_table(img, &recent, &ins)
+                        // Real cases are code of their own, so more references than instructions come from a made-up file.
+                        .filter(|_| sc.xrefs.len() < ctx.limits.max_insns_per_function)
+                        .or_else(|| Some((jump_table(img, &recent, &ins)?, false)))
+                    {
                         // A switch stays inside its own function: entries outside the known
-                        // function starts around the jump were read past the table's end.
-                        let lo = known.range(..=a).next_back().copied().unwrap_or(entry).min(entry);
-                        let hi = known.range(a.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
-                        jt.targets.retain(|&t| t >= lo && t < hi);
+                        // function starts around the jump were read past the table's end. With a
+                        // check in front every entry is a case, wherever the compiler put it.
+                        if !whole {
+                            let lo = known.range(..=a).next_back().copied().unwrap_or(entry).min(entry);
+                            let hi = known.range(a.saturating_add(1)..).next().copied().unwrap_or(u64::MAX);
+                            jt.targets.retain(|&t| t >= lo && t < hi);
+                        }
                         for &t in &jt.targets {
                             sc.xrefs.push(Xref { from: a, to: t, kind: XrefKind::Jump });
                             // A table entry on another function's entry is a tail (or the table was
@@ -1064,6 +1071,73 @@ fn jump_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<JumpTa
         return None;
     }
     read_table(img, jmp.addr, table, 4, bound, move |v| table.wrapping_add(v as u32 as i32 as i64 as u64))
+}
+
+/// A `switch` as Visual C++ writes it for x64: `mov ecx, [rdx + rax*4 + T]; add rcx, rdx; jmp rcx`. `rdx` holds the image
+/// base, and T and the entries count from there. When many values share a case, a table of bytes in front of it says
+/// which entry each value takes: `movzx eax, byte [rdx + rax + I]`. Also says whether these are all the cases that the
+/// code in front lets through.
+fn image_base_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<(JumpTable, bool)> {
+    if img.mode != Some(Mode::X64) || img.bin.format != Format::Pe {
+        return None;
+    }
+    let base = img.bin.image_base;
+    let at = |rva: i64| u64::try_from(rva).ok().and_then(|r| base.checked_add(r));
+    let reg = |i: &Insn, n: usize| if let Some(Op::Reg(r)) = i.ops.get(n) { Some(canonical_reg(r)) } else { None };
+    let writes = |i: &Insn, r: &str| i.writes.iter().any(|w| w == r);
+    // The last instruction before the `end`th that writes a register.
+    let writer = |r: &str, end: usize| (0..end).rev().find_map(|n| recent.get(n).filter(|i| writes(i, r)).map(|i| (n, i)));
+    // How many values of a register reach the `end`th instruction, by the `cmp` and `ja` or the mask in front of it.
+    let values = |mut r: String, end: usize| {
+        let mut above = false;
+        for i in recent.iter().take(end).rev() {
+            let own = reg(i, 0).as_ref() == Some(&r);
+            match (i.mnemonic.as_str(), i.ops.get(1)) {
+                (op @ ("cmp" | "and"), Some(Op::Imm(n @ 0..4096))) if own && (above || op == "and") => return usize::try_from(n + 1).ok(),
+                ("mov" | "movzx" | "movsx" | "movsxd", Some(Op::Reg(from))) if own => r = canonical_reg(from),
+                ("cdqe", _) => {}
+                _ if writes(i, &r) => return None,
+                // The branch goes by the flags of the last instruction in front of it that sets them.
+                _ => above = i.cond.as_ref().map_or(above && !i.sets_flags, |c| *c == crate::decode::Cond::Above),
+            }
+        }
+        None
+    };
+
+    // Whether a register can hold the image base at the `end`th instruction: often it's set far in front.
+    let is_base =
+        |r: &str, end: usize| writer(r, end).is_none_or(|(_, i)| matches!(i.ops.get(1), Some(Op::Mem(m)) if i.kind == Kind::Lea && m.addr == Some(base)));
+
+    let to = reg(jmp, 0)?;
+    let (add, sum) = writer(&to, recent.len()).filter(|(_, i)| i.kind == Kind::Add)?;
+    let other = reg(sum, 1)?;
+    // One of the two is the entry, the other holds the image base.
+    let (load, entry) = [(&to, &other), (&other, &to)].into_iter().filter(|(_, b)| is_base(b, add)).find_map(|(r, _)| {
+        let (n, i) = writer(r, add)?;
+        match i.ops.get(1) {
+            Some(Op::Mem(m)) if i.mnemonic == "mov" && m.size == 4 && m.scale == 4 && m.base.as_ref().is_some_and(|b| is_base(&canonical_reg(b), n)) => {
+                Some((n, m))
+            }
+            _ => None,
+        }
+    })?;
+    let index = canonical_reg(entry.index.as_deref()?);
+    let count = values(index.clone(), load).or_else(|| {
+        let (n, i) = writer(&index, load)?;
+        let Some(Op::Mem(m)) = i.ops.get(1).filter(|_| i.mnemonic == "movzx") else { return None };
+        let (one, two) = (canonical_reg(m.base.as_deref()?), canonical_reg(m.index.as_deref()?));
+        let known = [(&one, &two), (&two, &one)].into_iter().filter(|(b, _)| is_base(b, n)).find_map(|(_, value)| values(value.clone(), n))?;
+        let bytes = img.read(at(m.disp)?, known).filter(|b| m.size == 1 && b.len() == known)?;
+        bytes.iter().max().map(|b| usize::from(*b) + 1)
+    });
+    let table = at(entry.disp)?;
+    let (entries, _) = img.read(table, count.unwrap_or(256).min(1024) * 4)?.as_chunks::<4>();
+    let case = |e: &[u8; 4]| Some(base.wrapping_add(u64::from(u32::from_le_bytes(*e)))).filter(|&t| img.is_exec(t));
+    let mut targets: Vec<u64> = entries.iter().map_while(case).collect();
+    let whole = count == Some(targets.len());
+    targets.sort_unstable();
+    targets.dedup();
+    (!targets.is_empty()).then_some((JumpTable { site: jmp.addr, table, entry_size: 4, targets }, whole))
 }
 
 fn read_table(img: &Image, site: u64, table: u64, size: u8, bound: usize, decode: impl Fn(u64) -> u64) -> Option<JumpTable> {
@@ -1620,6 +1694,76 @@ mod tests {
         let p = Program::analyze(&raw, &Limits::default(), &NoControl).unwrap();
         let at = |a: u64| p.strings.iter().find(|s| s.addr == a).map(|s| s.text.as_str());
         assert_eq!((at(0x1010), at(0x1015)), (Some("Hello"), Some("World")), "{:?}", p.strings);
+    }
+
+    /// The targets of the `switch` that `code` ends with, at 0x1000 in a program for Windows whose
+    /// image base is 0x10000. The cases are `ret`s from 0x1080 on, the default is the one at 0x108f.
+    /// `entries` are at 0x1100, `bytes` at 0x1180, and another function starts at 0x10c0.
+    fn image_base_switch(code: &[u8], entries: &[u32], bytes: &[u8]) -> Vec<u64> {
+        let mut text = vec![0xcc; 0x200];
+        text[..code.len()].copy_from_slice(code);
+        text[0x80..0xe0].fill(0xc3);
+        for (i, t) in entries.iter().enumerate() {
+            text[0x100 + i * 4..0x104 + i * 4].copy_from_slice(&t.to_le_bytes());
+        }
+        text[0x180..0x180 + bytes.len()].copy_from_slice(bytes);
+        let mut bin = craft_anything_formats::Binary::raw(craft_anything_formats::Arch::X86_64, 0x11000, text.len() as u64, 0);
+        (bin.format, bin.image_base, bin.function_starts) = (Format::Pe, 0x10000, vec![0x110c0]);
+        let p = Program::analyze(&Image::from_binary(Arc::from(text), bin), &Limits::default(), &NoControl).unwrap();
+        let f = p.functions.get(&0x11000).unwrap();
+        let targets: Vec<u64> = f.jump_tables.iter().flat_map(|t| &t.targets).map(|t| t - 0x10000).collect();
+        assert!(targets.iter().all(|t| f.contains(t + 0x10000)), "{:?}", f.blocks);
+        targets
+    }
+
+    /// `ja` to the default, the image base in `rdx`, and the jump: what the switches below share.
+    const JA: [u8; 6] = [0x0f, 0x87, 0x86, 0, 0, 0];
+    const JUMP: [u8; 12] = [0x8b, 0x8c, 0x82, 0x00, 0x11, 0, 0, 0x48, 0x01, 0xd1, 0xff, 0xe1];
+
+    #[test]
+    fn a_visual_cpp_switch_has_the_cases_its_code_lets_through() {
+        // Entries of the next table follow, so one read too many shows.
+        let entries: Vec<u32> = (0x1080..0x1088).collect();
+        let cases = |n: u64| (0x1080..0x1080 + n).collect::<Vec<_>>();
+        let image_base = |at: u8| [0x48, 0x8d, 0x15, 0xf9 - at, 0xef, 0xff, 0xff];
+        let switch = |code: &[&[u8]]| image_base_switch(&code.concat(), &entries, &[1, 0, 1, 0, 7]);
+
+        // cmp ecx, 2; ja; movsxd rax, ecx
+        assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &[0x48, 0x63, 0xc1], &image_base(12), &JUMP]), cases(3));
+        // The same, then cmp ecx, 1; je; mov eax, ecx: one value more is tested, not the range.
+        let one = [0x83, 0xf9, 1, 0x0f, 0x84, 0x7d, 0, 0, 0, 0x89, 0xc8];
+        assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &one, &image_base(20), &JUMP]), cases(3));
+        // cmp ecx, 3; ja; movsxd rax, ecx; movzx eax, byte [rdx + rax + 0x1180]: 1, 0, 1, 0
+        let look_up = [0x0f, 0xb6, 0x84, 0x02, 0x80, 0x11, 0, 0];
+        assert_eq!(switch(&[&[0x83, 0xf9, 3], &JA, &[0x48, 0x63, 0xc1], &image_base(12), &look_up, &JUMP]), cases(2));
+        // The same and cmp eax, 2; ja behind it: the program looks the number up itself, in a table of its own.
+        assert_eq!(switch(&[&[0x83, 0xf9, 3], &JA, &[0x48, 0x63, 0xc1], &image_base(12), &look_up, &[0x83, 0xf8, 2, 0x77, 0x6d], &JUMP]), cases(3));
+        // cmp ecx, 1; cmp edx, 7; ja: that is about another value, so every entry that leads somewhere counts.
+        assert_eq!(switch(&[&[0x83, 0xf9, 1, 0x83, 0xfa, 7], &JA, &[0x48, 0x63, 0xc1], &image_base(15), &JUMP]), cases(8));
+        // cmp ecx, 2; ja; and the distance added to r8, which holds the image base too. If it holds the address of the
+        // table instead, it's another kind of table.
+        let other = |to: [u8; 4]| [&JUMP[..7], &[0x4c, 0x8d, 0x05], &to, &[0x4c, 0x01, 0xc1, 0xff, 0xe1]].concat();
+        let two = |to| switch(&[&[0x83, 0xf9, 2], &JA, &[0x48, 0x63, 0xc1], &image_base(12), &other(to)]);
+        assert_eq!(two([0xdf, 0xef, 0xff, 0xff]), cases(3));
+        assert_eq!(two([0xdf, 0, 0, 0]), cases(0));
+        // and ecx, 1; mov eax, [rdx + rcx*4 + 0x1100]; add rdx, rax; jmp rdx
+        let mask = [0x8b, 0x84, 0x8a, 0x00, 0x11, 0, 0, 0x48, 0x01, 0xc2, 0xff, 0xe2];
+        assert_eq!(switch(&[&[0x83, 0xe1, 1], &image_base(3), &mask]), cases(2));
+    }
+
+    #[test]
+    fn a_case_behind_the_next_function_counts_when_the_number_of_cases_is_known() {
+        let entries = [0x1080, 0x1081, 0x10d0, 0];
+        let load = [0x48, 0x63, 0xc1, 0x48, 0x8d, 0x15, 0xed, 0xef, 0xff, 0xff];
+        // cmp ecx, 2; ja
+        let known = [&[0x83, 0xf9, 2], &JA[..], &load, &JUMP].concat();
+        assert_eq!(image_base_switch(&known, &entries, &[]), [0x1080, 0x1081, 0x10d0]);
+        // cmp ecx, 3; ja: the fourth entry leads nowhere, so this isn't the whole table.
+        let short = [&[0x83, 0xf9, 3], &JA[..], &load, &JUMP].concat();
+        assert_eq!(image_base_switch(&short, &entries, &[]), [0x1080, 0x1081]);
+        // Nine bytes of `nop` instead: the table may as well have been read past its end.
+        let unknown = [&[0x90; 9][..], &load, &JUMP].concat();
+        assert_eq!(image_base_switch(&unknown, &entries, &[]), [0x1080, 0x1081]);
     }
 
     #[test]
