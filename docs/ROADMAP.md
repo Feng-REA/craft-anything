@@ -993,11 +993,11 @@ been run live.
 - [ ] Before pictures reach a builder, bound a request's pictures as a whole (how many and their
       total size: `MAX_IMAGE_BYTES` bounds each one alone) and keep to each provider's own limits
       on a picture's size and dimensions (review of #1175)
-- [ ] Test pictures with real PNG, JPEG, WebP and GIF files that decode, sent to a provider that
-      takes them: today's fixtures are magic bytes, so they test the type and the wire format, not
-      the picture. Test several live and resumed pictures interleaved with text too, since the
-      content array keeps their order. The 1,600-token estimate per picture isn't every model's
-      cost (review of #1175)
+- [x] Test several real PNG, JPEG, WebP and GIF pictures, live and resumed, interleaved with text:
+      the fixtures were magic bytes, so they tested the type and the wire format, not the picture.
+      Checked against a local stand-in for each API (#3140)
+- [ ] Send real PNG, JPEG, WebP and GIF pictures to a provider that takes them. The 1,600-token
+      estimate per picture isn't every model's cost (review of #1175)
 
 ### R5.5 API-key builds fail in words people can use
 Owner: open · Status: todo
@@ -1488,6 +1488,10 @@ Owner: maintainers · Status: in progress
       read its per-install records and the rebuilt launcher's list, not only `LauncherInstalled.dat`
       — claimed: justinjohn0306, branch `bugfix/2980-new-epic-launcher`
 - [x] Turn off web and capture tools by default in restricted MCP mode (#856, #855).
+- [x] Tell a coding agent of every answer that repeats text from the target that it is data, not
+      instructions: 87 tools more say it, among them the lists of texts, archives, web recordings
+      and packets, and so does a saved record when it is read again.
+      — claimed: haranishi, branch bugfix/r1.6-say-what-comes-from-the-target
 - [x] Find a Unity Editor that was added to Unity Hub with "Locate" (#1077): read the Hub's own
       list of editors (`editors-v2.json`, `editors.json`), on macOS and Linux too. Unit-tested with
       both layouts of the list
@@ -2114,9 +2118,19 @@ Owner: open · Status: in progress
       on Windows (`windows_program`): Rust, Node.js, Python, Go and Make were run for real, on a Mac
       only. Also a person's own Unity project: it's opened in batch mode, which should exit with
       an error when its scripts don't compile (not run: no Unity on that machine)
-- [ ] A person's own tests that already failed before their request fail the check too, so the
-      builder is sent to fix them. If that proves a nuisance, run them once before the first turn
-      and hold it only to what it broke
+- [x] A person's own tests that already failed before their request no longer fail the check, so
+      the builder isn't sent to fix them (#3118): before its first turn on a request about a
+      person's own project, their tests run once (`baseline_own_tests`, on by default, at most 10
+      minutes) and the failing ones are kept in `inbox/own-tests-baseline.json`. After that, a test that
+      failed already is reported and not held against the build; a test that fails now and
+      didn't still is. Rust's `cargo test`, Go's `go test` and pytest name their failures; for
+      any other toolchain, and for a failure the output doesn't account for (tests that no longer
+      compile, a crash), every failure counts as before and the note says the tests were failing
+      already. Rust's tests now run with `--no-fail-fast` and Python's with `--maxfail=0`, so every test program reports and a project's own `-x` can't hide the rest
+      — claimed: Osamaali313, branch feature/r2.7-baseline-own-tests
+- [ ] Read which tests fail for the other toolchains, so a person's own failing tests are told
+      apart there too: Node.js (Jest, Vitest, Mocha and TAP each print them their own way),
+      .NET, Maven and Gradle (#3118)
 - [x] New projects build through the shared `[[toolchain]]` catalogue. Python root entrypoints,
       Go's root `main.go`, and one root `.csproj` also launch for screenshots, self-tests and Play;
       existing packaged programs, Rust, Electron and game-engine paths keep priority — PR #950
@@ -2920,8 +2934,11 @@ Gaps found while using the app for real projects.
       `ControlSize`; frames with four different sides (prompt box, sidebar, workbench rails)
       still write their padding where it is used; the macOS disk image's background is still
       drawn in DM Sans and JetBrains Mono; dropdowns have no name for screen readers, only
-      their value; fields and dropdowns have no 3:1 border at rest (WCAG 1.4.11), by choice,
-      which wants a second look; a compact field is about a point taller than a button
+      their value; a compact field is about a point taller than a button
+- [x] Text fields, dropdowns and the prompt box have an edge of at least 3:1 against the page, cards,
+      side panels and raised surfaces, at rest, under the pointer and with keyboard focus (WCAG
+      1.4.11): the edge at rest was 1.3:1 to 1.5:1, by choice, and a focused dropdown's was under
+      3:1 in the dark theme (#3129)
 - [x] Theme gets a System choice, the new default, that follows the system's light or dark
       appearance and changes with it (the switches' slide to a new choice landed with #1862)
       — claimed: jgt87, branch feature/r2.9-sliding-switch-system-theme — PR #1234
@@ -3287,6 +3304,10 @@ Owner: open · Status: in progress
 Owner: open · Status: in progress
 - [x] Bound native value-flow decoding and incoming parameter nodes by the requested graph node budget, and mark omitted code as partial.
       — claimed: Afloat16, branch bugfix/r3.11-value-flow-budget-20261110
+- [x] Go on after an ARM instruction the built-in disassembler does not know, list it as `.inst
+      0x…`, and say in the tools' answers about functions how many there are and where the first is.
+      Padding and data behind a function stay out of it. x86 functions still end there, and say so.
+      — claimed: haranishi, branch bugfix/r3.11-undecoded-instructions-said
 - [x] Filter ARM32 and Thumb stack-pointer (`r13`) and program-counter (`r15`) bookkeeping out of `dataflow::def_use` without hiding general-purpose `r13`/`r15` on x86-64, and clobber only canonical full-width scratch registers (`rax`, `rcx`, `rdx`) on 32-/16-bit x86 calls.
       — claimed: Plastic-time, branch bugfix/r3.11-dataflow-mode-registers
 - [x] Resolve AArch64 address evidence only from known operands, with the right arithmetic width and retained writeback effects.
@@ -3356,6 +3377,11 @@ Owner: open · Status: in progress
       and the type names of its largest assembly (5,394) checked against another tool's reading of
       the same file
       — claimed: MarkusHalle, branch feature/r3.11-il2cpp-v39
+- [x] `game_archives_list` looked eight folders deep, and left out folders and files it could not
+      read, in a list said to be complete. It now walks the folder as the other tools do and names
+      what it could not read, with partial coverage. `game_unity_code_names_show` no longer says
+      that a folder has no metadata file when it could not look everywhere in it
+      — claimed: haranishi, branch bugfix/r3.11-game-folders-not-looked-at
 - [x] Bun: take each module's stored source map and bytecode out as files.
       — claimed: Afloat16, branch feature/r3.11-bun-module-payloads
 - [x] A standalone `.pyz`: a PyInstaller PYZ archive given on its own is its own packed reader
@@ -3426,8 +3452,17 @@ Owner: open · Status: in progress
       sections that share bytes), and a file that declares more sections than were read isn't hashed
       — claimed: scks1, branch bugfix/r3.11-authenticode-section-hash
       Real signed files: 69 still match on Linux (STATUS); none has gaps between sections
+- [x] A function of a 64-bit Windows program that the compiler split into parts was listed as
+      several, each with only its own code: the exception table's entries that go on with a function
+      no longer start one.
+      — claimed: haranishi, branch bugfix/r3.11-windows-functions-in-parts
 - [x] Preserve source registers and link-register writes for AArch64 returns and authenticated control transfers.
       — claimed: Afloat16, branch bugfix/r3.11-a64-control-registers-20261110
+- [x] Follow the switches of arm64 programs. Only x86 tables were read, so the code of the cases was
+      missing from its function, or stood in made-up ones. The tables that clang, Visual C++ and GCC
+      write are read now, with as many entries as the check in front of the jump lets through; a
+      jump whose check is not found is still counted as unresolved.
+      — claimed: haranishi, branch bugfix/r3.11-arm64-switches
 - [x] AArch64 move-wide immediates lose their value: `movk w9, #0x9249, lsl #16` lifts to
       `w9 = 0x92490000;`, dropping the low half set just before, and `mov w0, #-1` (MOVN) to
       `w0 = 0;`. Keep MOVK's other bits and invert MOVN's immediate
@@ -4092,6 +4127,11 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-macho-load-command-framing-20261105
 - [x] Resolve Mach-O UNIXTHREAD entry points from a complete state record for the image CPU, including later state records.
       — claimed: Afloat16, branch bugfix/r3.12-macho-thread-state-20261109
+- [x] A Mach-O library with more than one option, or a delayed one, is no longer a plain `load`. The
+      linker of macOS 15 and later writes it as an ordinary load command with flags:
+      `apple_macho_show` lists them in `options`, and every tool that shows the library's `kind`
+      says when it is re-exported, weak or upward.
+      — claimed: haranishi, branch bugfix/r3.12-macho-library-use-flags
 - [x] Prevent Mach-O zero-fill sections from exposing unrelated file bytes during section lookup.
       — claimed: Afloat16, branch bugfix/r3.12-macho-zerofill-section-data
 - [x] Keep native address translations and reads inside both the mapped range and its file-backed bytes.
