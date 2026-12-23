@@ -786,7 +786,14 @@ impl Server {
             let s = self.engine.session();
             for e in s.ledger() {
                 let title = if e.summary.is_empty() { e.operation.clone() } else { e.summary.clone() };
-                all.push(json!({"uri": format!("evidence://{}", e.id), "name": e.id, "title": title, "mimeType": "application/json"}));
+                let mut entry = json!({"uri": format!("evidence://{}", e.id), "name": e.id, "title": title, "mimeType": "application/json"});
+                // The summary can repeat text of the target.
+                if e.carries_target_content
+                    && let Some(entry) = entry.as_object_mut()
+                {
+                    entry.insert("_meta".into(), json!({"provenance": {"from_target": true}}));
+                }
+                all.push(entry);
             }
         }
         let total = all.len();

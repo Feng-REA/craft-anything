@@ -315,7 +315,9 @@ impl Session {
     // ---- evidence ----
 
     /// Record evidence in the ledger (and the project store, when a project is open).
-    pub fn record(&mut self, ev: Evidence) -> Result<(), ToolError> {
+    pub fn record(&mut self, mut ev: Evidence) -> Result<(), ToolError> {
+        // A copy saved before its tool said that it repeats text of the target doesn't take the mark away.
+        ev.carries_target_content |= self.ledger.get(&ev.id).is_some_and(|known| known.carries_target_content);
         if let Some(project) = &self.project {
             project.store_evidence(&ev)?;
         }
@@ -517,6 +519,16 @@ mod tests {
 
     fn ledger_ids(session: &Session) -> Vec<String> {
         session.ledger().map(|e| e.id.clone()).collect()
+    }
+
+    /// An older copy of a record, from a bundle for instance, may not say that it repeats text of the target.
+    #[test]
+    fn a_record_keeps_the_mark_of_text_from_the_target() {
+        let mut session = crate::testing::session();
+        let old = evidence("a");
+        session.record(Evidence { carries_target_content: true, ..old.clone() }).unwrap();
+        session.record(old.clone()).unwrap();
+        assert!(session.evidence(&old.id).unwrap().carries_target_content);
     }
 
     /// A session that opens a second project must not carry the first project's ledger or open
