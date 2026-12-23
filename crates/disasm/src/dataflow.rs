@@ -176,7 +176,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
         f.calls.iter().filter(|call| node_of.contains_key(&call.site) && prog.call_is_noreturn(call)).map(|call| call.site).collect();
     // An instruction the decoder doesn't know may write any register that is read anywhere.
     let unknown: BTreeSet<usize> = blocks.iter().flatten().filter(|i| i.kind == Kind::Undecoded).filter_map(|i| node_of.get(&i.addr).copied()).collect();
-    let read: BTreeSet<&String> = blocks.iter().flatten().flat_map(|i| &i.reads).filter(|r| !ignored(mode, r)).collect();
+    let read: BTreeSet<&String> = blocks.iter().flatten().flat_map(|i| &i.reads).filter(|r| !self::ignored(mode, r)).collect();
     let record_writes = |cur: &mut Defs, i: &Insn, id: usize| {
         if unknown.contains(&id) {
             for r in &read {
@@ -227,6 +227,11 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
                         inp.entry(r.clone()).or_default().extend(ds.iter().copied());
                     }
                 }
+            }
+            // Where paths meet, one unknown instruction stands for all of them too.
+            for ds in inp.values_mut().filter(|_| !unknown.is_empty()) {
+                let last = ds.iter().rev().find(|d| unknown.contains(d)).copied();
+                ds.retain(|d| Some(*d) == last || !unknown.contains(d));
             }
             let o = transfer(&inp, blocks.get(b).map(Vec::as_slice).unwrap_or(&[]));
             if outs.get(b) != Some(&o) {

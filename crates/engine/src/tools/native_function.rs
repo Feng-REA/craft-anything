@@ -6,7 +6,7 @@ use super::native_common::{ev, function_coverage, hex, name_of, native, params_j
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::native as an;
 use craft_anything_disasm::pseudo::lift;
-use craft_anything_disasm::{Flow, Kind, XrefKind};
+use craft_anything_disasm::{Flow, Function, Insn, Kind, Program, XrefKind};
 use craft_anything_evidence::{Confidence, Coverage, Limitation, Location, ToolError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -578,6 +578,15 @@ fn native_function_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     Ok(ToolOutput::evidence(b.build()?))
 }
 
+/// Says that the instruction at `a` couldn't be read. `insn` is what stands for it in the function around it, `f`.
+/// Where a function stopped at `a`, nothing does, and the place belongs to no function.
+fn unread_at(prog: &Program, f: Option<&Function>, insn: Option<&Insn>, a: u64) -> Option<Limitation> {
+    match f.filter(|_| insn.is_some_and(|i| i.kind == Kind::Undecoded)) {
+        Some(f) => an::undecoded_instructions([f]),
+        None => an::undecoded_instructions(prog.functions.values().filter(|f| f.first_undecoded == Some(a))),
+    }
+}
+
 fn native_instruction_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: AddrParams = parse_params(params)?;
     select_document(ctx, &p.document)?;
@@ -585,6 +594,7 @@ fn native_instruction_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     let st = native(ctx)?;
     let t = ctx.session.active()?;
     let f = st.prog.function_containing(a);
+    let mut unread = None;
     let (result, summary, conf) = if st.img.is_exec(a) {
         // Decode with the AArch64 constant tracker primed from the block start.
         let insn = match f.and_then(|f| f.block_at(a)) {
@@ -605,6 +615,7 @@ fn native_instruction_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             }
             _ => st.img.decode(a, true),
         };
+        unread = unread_at(&st.prog, f, insn.as_ref(), a);
         match insn.filter(|i| i.kind != Kind::Undecoded) {
             Some(i) => {
                 let mut v = insn_json(&st, t, &i);
@@ -628,12 +639,11 @@ fn native_instruction_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             Confidence::Observed,
         )
     };
-    let unknown = f.filter(|_| result["kind"] == "invalid").and_then(|f| an::undecoded_instructions([f]));
     let e = ev(ctx, "native_instruction_show", params_json(&p))?
         .result(result)
         .summary(summary)
         .confidence(conf)
-        .limitations(unknown)
+        .limitations(unread)
         .location(Location::address(a))
         .build()?;
     Ok(ToolOutput::evidence(e))
@@ -678,8 +688,8 @@ fn native_call_site_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
         ),
         (_, _, Some(_)) if insn.as_ref().is_some_and(|i| i.kind != Kind::Undecoded) => ("not_a_call", vec![], vec![]),
         // The function goes on behind it, so it's code.
-        (_, _, Some(_)) if f.is_some() => ("unresolved", vec![], an::undecoded_instructions(f).into_iter().collect()),
-        _ => ("not_code", vec![], vec![]),
+        (_, _, Some(_)) if f.is_some() => ("unresolved", vec![], unread_at(&st.prog, f, insn.as_ref(), a).into_iter().collect()),
+        _ => ("not_code", vec![], unread_at(&st.prog, f, insn.as_ref(), a).into_iter().collect()),
     };
     if f.is_none() && status != "not_code" {
         lims.push(Limitation::new("outside_function", "the site isn't inside a discovered function"));
@@ -966,10 +976,25 @@ mod tests {
         // On arm64 the function goes on behind such an instruction, and one can ask about it alone.
         let (mut arm64, layout64) = tk::elf64(tk::ElfArch::Aarch64, true);
         let unknown = usize::try_from(tk::ELF_TEXT_OFF + tk::a64::HELPER).unwrap() + 4;
-        arm64[unknown..unknown + 4].copy_from_slice(&0x04a1_0000u32.to_le_bytes());
+        // The second one is between the functions.
+        for at in [unknown, unknown - 0x14] {
+            arm64[at..at + 4].copy_from_slice(&0x04a1_0000u32.to_le_bytes());
+        }
         let (e64, place) = (engine_with("arm64", &arm64), json!({"address": format!("{:#x}", layout64.code_va + tk::a64::HELPER + 4)}));
         assert!(says(&e64, "native_instruction_show", &place).0.is_some() && says(&e64, "native_call_site_resolve", &place).0.is_some());
         assert_eq!(call(&e64, "native_call_site_resolve", place)["result"]["status"], "unresolved");
+        let arm64_at = |offset: u64| json!({"address": format!("{:#x}", layout64.code_va + offset)});
+        assert_eq!(says(&e64, "native_instruction_show", &arm64_at(tk::a64::HELPER + 5)).0, None);
+        // There the cursor goes on by the byte, as at every place that isn't an instruction.
+        let next = call(&e64, "native_cursor_forward", arm64_at(0x30));
+        assert_eq!((&next["result"]["address"], &next["result"]["unit"]), (&arm64_at(0x31)["address"], &json!("byte")));
+        // An x86 function stops there: the place that its limitation names says why, and the ones beside it don't.
+        for (offset, named) in [(0x44, true), (0x45, false)] {
+            let place = json!({"address": format!("{:#x}", layout.code_va + offset)});
+            for tool in ["native_instruction_show", "native_call_site_resolve"] {
+                assert_eq!(says(&e, tool, &place).0.is_some(), named, "{tool} {offset:#x}");
+            }
+        }
         // Several functions at once: the number and the place are of those asked for.
         cut[at - 0x44 + 15] = 0x06;
         let e = engine_with("two", &cut);
