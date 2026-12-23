@@ -963,8 +963,10 @@ fn scan_plt(img: &Image, mode: Mode, slots: &BTreeMap<u64, SlotInfo>, stubs: &mu
 /// Any other number in such code is only a number, even when the image has code at that address.
 /// `None` when numbers have to be taken for addresses.
 fn address_fields(bin: &craft_anything_formats::Binary) -> Option<BTreeSet<u64>> {
+    // A core file holds a program where it was loaded, with the addresses in place.
+    let stays = bin.kind == "core" || bin.kind == "executable" && bin.mitigations.pie != Some(true);
     // PE relocations aren't in `relocations`, and 32-bit PE code does hold addresses as numbers.
-    let moved = matches!(bin.format, Format::Elf | Format::MachO) && (bin.kind != "executable" || bin.mitigations.pie == Some(true));
+    let moved = matches!(bin.format, Format::Elf | Format::MachO) && !stays;
     (moved && bin.relocations.len() == bin.relocation_count).then(|| bin.relocations.iter().map(|r| r.addr).collect())
 }
 
@@ -1259,9 +1261,9 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                         }
                     } else {
                         sc.unresolved += 1;
-                        // The block the distances count from is one of the cases.
+                        // The block the distances count from is one of the cases, unless it is another function.
                         for (base, read) in bases {
-                            if !read && base >= lo && base < hi && !sc.insns.contains_key(&base) {
+                            if !read && base >= lo && base < hi && !known.contains(&base) && !sc.insns.contains_key(&base) {
                                 sc.leaders.insert(base);
                                 work.push(base);
                             }

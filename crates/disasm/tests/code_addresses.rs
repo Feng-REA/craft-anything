@@ -39,6 +39,7 @@ fn a_number_is_an_address_only_where_the_image_can_hold_one() {
         (Arch::X86_64, Format::Elf, "executable", true, false),
         (Arch::X86_64, Format::Elf, "shared-library", false, false),
         (Arch::X86_64, Format::MachO, "shared-library", false, false),
+        (Arch::X86_64, Format::Elf, "core", false, true),
         // 32-bit Windows code holds addresses as numbers, also in a program that can be moved.
         (Arch::X86, Format::Pe, "executable", true, true),
     ] {
@@ -90,6 +91,17 @@ fn a_switch_case_belongs_to_its_function() {
         assert_eq!(found(&program), [0, 0x20], "{arch:?}");
         assert_eq!(program.function_containing(START + 0x10).map(|f| f.entry), Some(START), "{arch:?}");
     }
+    // jmp 0x40. At 0x40: lea rcx, [rip - 0x27]; lea rax, [rcx + rax*4]; jmp rax. It counts from another function, the
+    // `ret` at 0x20, which keeps its code.
+    let mut code = vec![0xcc; 0x40];
+    code[..2].copy_from_slice(&[0xeb, 0x3e]);
+    code[0x20] = 0xc3;
+    code.extend([0x48, 0x8d, 0x0d, 0xd9, 0xff, 0xff, 0xff, 0x48, 0x8d, 0x04, 0x81, 0xff, 0xe0]);
+    let mut image = image(Arch::X86_64, Format::Elf, "shared-library", false, &code);
+    image.bin.function_starts = vec![START, START + 0x20];
+    let program = analyze(&image);
+    let owner = |at: u64| program.function_containing(START + at).map(|f| f.entry - START);
+    assert_eq!((owner(0x20), owner(0x40), program.functions[&START].contains(START + 0x20)), (Some(0x20), Some(0), false));
 }
 
 #[test]
