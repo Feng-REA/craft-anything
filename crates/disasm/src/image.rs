@@ -160,7 +160,17 @@ impl Image {
         // One that reaches from the first into the second is for neither.
         let both = |f: &Fixup| behind.is_some() && operand(f) && immediate(f);
         let unknown: Vec<_> = fixups.iter().filter(|f| f.holds == Holds::Unknown || f.addr < start || f.end() > end || both(f)).collect();
-        if !unknown.is_empty() {
+        // The assembler fills in a branch only inside of its section. Any other needs a relocation: without
+        // one it leads to whatever our addresses put there.
+        let astray = match insn.flow {
+            Flow::Call { target } | Flow::Jump { target } | Flow::Cond { target } if fixups.is_empty() => {
+                self.bin.section_at(start).is_some_and(|s| target.wrapping_sub(s.addr) >= s.size)
+            }
+            _ => false,
+        };
+        if astray {
+            hide_addresses(insn, false, true);
+        } else if !unknown.is_empty() {
             hide_addresses(insn, unknown.iter().any(|f| operand(f)), unknown.iter().any(|f| immediate(f)));
         }
         if let Some((_, near)) = x86 {

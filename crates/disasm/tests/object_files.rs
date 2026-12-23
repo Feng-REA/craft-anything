@@ -225,7 +225,19 @@ fn an_address_we_cannot_tell_is_left_out() {
     let start = analyze(with_beta(&beta, &[], &[])).1.function_by_name("beta").unwrap().entry as u32;
     assert!(start as usize > near.len());
     let (_, p) = analyze(with_beta(&beta, &[], &[ext, alpha, Relocation { section: 0, at: start + 15, ..ext }]));
-    assert_eq!(callees(&p), [ext_callee, (Some("alpha".to_string()), false, false)]);
+    assert_eq!(callees(&p), [ext_callee.clone(), (Some("alpha".to_string()), false, false)]);
+
+    // Only a relocation leads to another section, not a distance that happens to: call alpha; jmp alpha.
+    for branch in [0xe8, 0xe9] {
+        let mut code = beta.clone();
+        code[14] = branch;
+        code[15..19].copy_from_slice(&ALPHA.wrapping_sub(start + 19).to_le_bytes());
+        let (img, p) = analyze(with_beta(&code, &[], &[ext]));
+        assert_eq!(callees(&p), [ext_callee.clone(), (None, false, false)], "{branch:x}");
+        let beta = p.function_by_name("beta").unwrap();
+        assert!(p.instructions(&img, beta, true).iter().any(|i| i.addr == beta.entry + 14 && i.text().ends_with(" unresolved")));
+        assert!(says_what_is_missing(&p), "{branch:x}");
+    }
 
     // A place behind the start of `ext` that is added to a register, with a number where the address goes:
     // mov eax, [rdi + rsi * 4 + 16]; shl dword ptr [rdi + 16], 1; add dword ptr [rdi + 16], 5; ldr w0, [x8, 16].

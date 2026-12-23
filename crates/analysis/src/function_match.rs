@@ -294,11 +294,15 @@ fn print_function(img: &Image, prog: &Program, f: &Function, plain: &mut Plain) 
                     masked.extend_from_slice(&ib);
                 }
             } else {
-                // What a linker puts in isn't the function's own.
-                for field in img.bin.fixups_in(a, ib.len()) {
+                // What a linker puts in isn't the function's own. The rest of that instruction is, also
+                // when it happens to look like the address.
+                let fields = img.bin.fixups_in(a, ib.len());
+                for field in fields {
                     ib.iter_mut().zip(a..).filter(|(_, at)| (field.addr..field.end()).contains(at)).for_each(|(byte, _)| *byte = 0);
                 }
-                mask_x86(&insn, f, &mut ib);
+                if fields.is_empty() {
+                    mask_x86(&insn, f, &mut ib);
+                }
                 masked.extend_from_slice(&ib);
             }
             a = insn.end();
