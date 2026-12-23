@@ -204,10 +204,10 @@ fn android_frameworks_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     let f = android_frameworks::detect(files.iter().copied(), classes.iter().map(String::as_str), &type_refs);
     lims.push(Limitation::new(
         "signals_from_names",
-        "Read from file and class names only: renamed files or classes obfuscated past their package names hide a framework, and Kotlin Multiplatform's shared code leaves no marker of its own.",
+        "Read from file names, DEX class descriptors, and resource-type names only: renamed files or classes obfuscated past their package names hide a framework, and Kotlin Multiplatform's shared code leaves no marker of its own.",
     ));
-    if pkg.dexes.is_empty() {
-        lims.push(Limitation::new("no_dex", "No DEX file was read, so only file names were looked at (a split APK keeps code in its base)."));
+    if dexes.is_empty() {
+        lims.push(Limitation::new("no_dex", "No DEX file was parsed, so only file and resource names were looked at (a split APK keeps code in its base)."));
     }
     let name_of = |id: &'static str| -> &'static str { f.found.iter().find(|x| x.framework == id).map(|x| x.name).unwrap_or(id) };
     let summary = match f.primary {
@@ -387,6 +387,11 @@ struct Pkg {
     module: Option<String>,
     /// What this read leaves out of a bundle or set, as a typed limitation (code, text).
     scope: Option<(&'static str, String)>,
+    /// True when `input.bytes` holds a base APK extracted from an outer split-set ZIP.
+    split_base_extracted: bool,
+    /// When base-APK discovery in a split set stopped early or hit unreadable candidates, carried
+    /// into downstream missing-manifest/table/DEX errors.
+    base_scan_issue: Option<String>,
 }
 
 fn is_root_dex(name: &str) -> bool {
@@ -395,7 +400,16 @@ fn is_root_dex(name: &str) -> bool {
 
 fn load_pkg(ctx: &Ctx<'_>, path: Option<&str>, want_dex: bool) -> Result<Pkg, ToolError> {
     let input = static_input::load(ctx, path, MAX_APK)?;
-    let mut pkg = Pkg { zip: None, dexes: Vec::new(), warnings: Vec::new(), input, module: None, scope: None };
+    let mut pkg = Pkg {
+        zip: None,
+        dexes: Vec::new(),
+        warnings: Vec::new(),
+        input,
+        module: None,
+        scope: None,
+        split_base_extracted: false,
+        base_scan_issue: None,
+    };
     if dex::is_dex(&pkg.input.bytes) {
         pkg.dexes.push((pkg.input.name.clone(), pkg.input.bytes.to_vec()));
         return Ok(pkg);
@@ -418,25 +432,34 @@ fn load_pkg(ctx: &Ctx<'_>, path: Option<&str>, want_dex: bool) -> Result<Pkg, To
         match base_of_set(&pkg.input.bytes, &z, &ctx.cancel)? {
             SetBase::Found(name, base) => {
                 // A split APK set (.apks, .xapk): read its base APK, the one whose manifest names no split.
-                pkg.warnings.push(format!("read the base APK {name} of this split APK set; other splits (resources, native code, features) are not read here"));
+                let note = format!("read the base APK {name} of this split APK set; other splits (resources, native code, features) are not read here");
+                pkg.scope = Some(("split_base_apk_only", note.clone()));
+                pkg.warnings.push(note);
+                pkg.split_base_extracted = true;
                 pkg.input.bytes = base.into();
                 z = zip::parse(&pkg.input.bytes, 500_000)
                     .map_err(|e| ToolError::new(ErrorCode::NotSupported, format!("Couldn't read the base APK's ZIP directory: {e}")))?;
             }
             SetBase::Truncated(total) => {
-                pkg.warnings.push(format!(
+                let note = format!(
                     "stopped scanning for a base APK after the first {MAX_SET_APKS} of {total} APK entries in the archive; a base APK may still exist beyond the limit"
-                ));
+                );
+                pkg.base_scan_issue = Some(note.clone());
+                pkg.warnings.push(note);
             }
             SetBase::BudgetExhausted { inspected, total } => {
-                pkg.warnings.push(format!(
+                let note = format!(
                     "stopped scanning for a base APK after inspecting {inspected} of {total} APK entries because the cumulative decompression budget ({MAX_SET_DECOMPRESS_TOTAL} bytes) was reached; a base APK may still exist"
-                ));
+                );
+                pkg.base_scan_issue = Some(note.clone());
+                pkg.warnings.push(note);
             }
             SetBase::Incomplete { unreadable, total } => {
-                pkg.warnings.push(format!(
+                let note = format!(
                     "could not inspect {unreadable} of {total} APK candidate(s) while searching for a base APK (unreadable entry or truncated manifest); a base APK may still exist"
-                ));
+                );
+                pkg.base_scan_issue = Some(note.clone());
+                pkg.warnings.push(note);
             }
             SetBase::NotFound => {}
         }
@@ -489,12 +512,18 @@ fn base_of_set(bytes: &[u8], z: &zip::ZipArchive, cancel: &crate::CancelToken) -
 
 fn base_of_set_with_budget(bytes: &[u8], z: &zip::ZipArchive, cancel: &crate::CancelToken, budget: u64) -> Result<SetBase, ToolError> {
     let mut apks: Vec<&zip::ZipEntry> = z.entries.iter().filter(|e| !e.is_dir && e.name.to_ascii_lowercase().ends_with(".apk")).collect();
-    // Prioritize likely base filenames BEFORE applying the candidate cap so `splits/base-master.apk`
-    // is not crowded out by hundreds of configuration split APKs.
+    // Rank exact base names (`base.apk`, `base-master.apk`) first, other `*-master.apk` feature
+    // masters second, and remaining split APKs last before applying `MAX_SET_APKS`.
     apks.sort_by_key(|e| {
         let n = e.name.to_ascii_lowercase();
         let file = n.rsplit('/').next().unwrap_or(n.as_str());
-        !(file == "base.apk" || file == "base-master.apk" || file.ends_with("-master.apk"))
+        if file == "base.apk" || file == "base-master.apk" {
+            0u8
+        } else if file.ends_with("-master.apk") {
+            1u8
+        } else {
+            2u8
+        }
     });
     let total = apks.len();
     let truncated = total > MAX_SET_APKS;
@@ -502,10 +531,15 @@ fn base_of_set_with_budget(bytes: &[u8], z: &zip::ZipArchive, cancel: &crate::Ca
     let mut remaining = budget;
     let mut inspected = 0usize;
     let mut unreadable = 0usize;
+    let mut budget_skipped = 0usize;
     for e in apks {
         cancel.check()?;
-        if remaining == 0 || e.uncompressed_size > remaining {
+        if remaining == 0 {
             return Ok(SetBase::BudgetExhausted { inspected, total });
+        }
+        if e.uncompressed_size > remaining {
+            budget_skipped += 1;
+            continue;
         }
         let inner = match zip::read_entry(bytes, e, remaining) {
             Ok(b) => {
@@ -555,11 +589,17 @@ fn base_of_set_with_budget(bytes: &[u8], z: &zip::ZipArchive, cancel: &crate::Ca
                 }
             }
         }
-        if saw_manifest && !is_split {
+        if !saw_manifest {
+            unreadable += 1;
+            continue;
+        }
+        if !is_split {
             return Ok(SetBase::Found(e.name.clone(), inner));
         }
     }
-    Ok(if truncated {
+    Ok(if budget_skipped > 0 {
+        SetBase::BudgetExhausted { inspected, total }
+    } else if truncated {
         SetBase::Truncated(total)
     } else if unreadable > 0 {
         SetBase::Incomplete { unreadable, total }
@@ -600,8 +640,21 @@ fn parse_dexes(pkg: &Pkg) -> (Vec<(&str, dex::Dex<'_>)>, Vec<String>) {
     (out, warnings)
 }
 
+/// Ensure a parsed manifest XML actually has a `<manifest>` root element.
+fn require_manifest_root(doc: &axml::Document) -> Result<(), craft_anything_formats::FormatError> {
+    let has_root = doc.nodes.iter().any(|n| matches!(n, axml::Node::Start { depth: 0, name, .. } if name == "manifest"));
+    if has_root { Ok(()) } else { Err(craft_anything_formats::FormatError::Malformed("AndroidManifest.xml has no <manifest> root element".into())) }
+}
+
+fn with_scan_issue(msg: String, pkg: &Pkg) -> String {
+    match &pkg.base_scan_issue {
+        Some(issue) => format!("{msg} ({issue})"),
+        None => msg,
+    }
+}
+
 fn no_dex_error(pkg: &Pkg) -> ToolError {
-    ToolError::new(ErrorCode::NotSupported, format!("{} has no readable classes*.dex", pkg.input.name))
+    ToolError::new(ErrorCode::NotSupported, with_scan_issue(format!("{} has no readable classes*.dex", pkg.input.name), pkg))
         .with_remediation("Check the APK is complete; split APKs keep code in the base APK.")
 }
 
@@ -662,7 +715,10 @@ fn android_package_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     // Manifest
     let mut manifest_coverage = Coverage { status: CoverageStatus::Partial, ..Coverage::default() };
     let (manifest, manifest_xml) = match member(&pkg, "AndroidManifest.xml") {
-        Some(Ok(b)) => match parse_xml(&pkg, &b) {
+        Some(Ok(b)) => match parse_xml(&pkg, &b).and_then(|doc| {
+            require_manifest_root(&doc)?;
+            Ok(doc)
+        }) {
             Ok(doc) => {
                 if !doc.truncated {
                     manifest_coverage.status = CoverageStatus::Complete;
@@ -902,11 +958,16 @@ fn android_components_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         Some(Ok(b)) => b,
         Some(Err(e)) => return Err(ToolError::new(ErrorCode::NotSupported, format!("Couldn't read AndroidManifest.xml: {e}"))),
         None => {
-            return Err(ToolError::new(ErrorCode::NotFound, format!("{} has no AndroidManifest.xml", pkg.input.name))
+            return Err(ToolError::new(ErrorCode::NotFound, with_scan_issue(format!("{} has no AndroidManifest.xml", pkg.input.name), &pkg))
                 .with_remediation("Check it's an APK; run core_target_triage to see what it is."));
         }
     };
-    let doc = parse_xml(&pkg, &bytes).map_err(|e| format_err(e, "a compiled AndroidManifest.xml"))?;
+    let doc = parse_xml(&pkg, &bytes)
+        .and_then(|doc| {
+            require_manifest_root(&doc)?;
+            Ok(doc)
+        })
+        .map_err(|e| format_err(e, "a compiled AndroidManifest.xml"))?;
     let m = axml::manifest(&doc);
     let rows: Vec<Value> = m
         .components
@@ -1278,7 +1339,21 @@ fn android_method_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         slice.iter().filter_map(|r| Some(format!("{}: {}", r.get("offset")?.as_str()?, r.get("text")?.as_str()?))).collect::<Vec<_>>().join("\n");
     let mut env = Environment::builtin(ctx.session.clean_room());
     let java = if p.java_source {
-        let (v, lim) = jadx_source(ctx, &pkg.input.path, &dex::java_name(&class_desc));
+        // For generic ZIP split sets where we extracted the base APK into memory, pass a
+        // disposable `.apk` file to JADX (its generic ZIP loader does not inspect nested APKs).
+        let staged_apk = if pkg.split_base_extracted && !pkg.input.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")) {
+            use std::io::Write as _;
+            tempfile::Builder::new().prefix("craft-jadx-").suffix(".apk").tempfile().ok().and_then(|mut f| {
+                f.write_all(&pkg.input.bytes).ok()?;
+                f.flush().ok()?;
+                Some(f)
+            })
+        } else {
+            None
+        };
+        let jadx_path = staged_apk.as_ref().map_or(pkg.input.path.as_path(), |f| f.path());
+        let (v, lim) = jadx_source(ctx, jadx_path, &dex::java_name(&class_desc));
+        drop(staged_apk);
         if v.get("status").and_then(Value::as_str) == Some("ok") {
             env = Environment {
                 clean_room: false,
@@ -1390,7 +1465,16 @@ fn android_resources_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let input = static_input::load(ctx, p.path.as_deref(), MAX_APK)?;
     let is_arsc = input.bytes.get(..2) == Some(&[0x02, 0x00]);
     let pkg = if is_arsc {
-        Pkg { input, zip: None, dexes: Vec::new(), warnings: Vec::new(), module: None, scope: None }
+        Pkg {
+            input,
+            zip: None,
+            dexes: Vec::new(),
+            warnings: Vec::new(),
+            module: None,
+            scope: None,
+            split_base_extracted: false,
+            base_scan_issue: None,
+        }
     } else {
         load_pkg(ctx, p.path.as_deref(), false)?
     };
@@ -1402,7 +1486,7 @@ fn android_resources_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
             Some(Ok(b)) => b,
             Some(Err(e)) => return Err(ToolError::new(ErrorCode::NotSupported, format!("{table_file} could not be read: {e}"))),
             None => {
-                return Err(ToolError::unsupported(format!("{} has no {table_file}", pkg.input.name))
+                return Err(ToolError::unsupported(with_scan_issue(format!("{} has no {table_file}", pkg.input.name), &pkg))
                     .with_remediation("Some APKs (feature splits, resource-less libraries) carry no compiled resources."));
             }
         }
@@ -1470,6 +1554,8 @@ fn android_resources_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     if !not_found.is_empty() {
         let msg = if pkg.module.is_some() {
             format!("The inspected base module has no resources for {} (other App Bundle modules were not read).", not_found.join(", "))
+        } else if pkg.scope.as_ref().is_some_and(|(code, _)| *code == "split_base_apk_only") {
+            format!("The inspected base APK has no resources for {} (other split APKs were not read).", not_found.join(", "))
         } else {
             format!("The app has no resources for {}.", not_found.join(", "))
         };
@@ -2114,6 +2200,41 @@ mod tests {
         assert!(!codes.contains(&"locales_not_found"), "{codes:?}");
         assert_eq!(r["result"]["locales_not_found"], json!([]));
         assert_eq!(r["result"]["locales_unconfirmed"], json!(["fr"]));
+    }
+
+    #[test]
+    fn base_discovery_ranks_exact_base_skips_oversized_and_reports_incomplete_and_split_scope() {
+        use super::{MAX_APK, SetBase, base_of_set_with_budget};
+        use craft_anything_formats::zip;
+        use craft_anything_testkit::electron::zip_stored;
+        let base_apk = fx::notes_apk();
+        // Oversized feature master precedes a smaller base APK: skipping oversized candidate still finds base.
+        let huge_feature = vec![0u8; base_apk.len() + 4096];
+        let set_bytes = zip_stored(&[("splits/feature-master.apk", &huge_feature), ("splits/other.apk", &base_apk)]);
+        let z = zip::parse(&set_bytes, 1000).unwrap();
+        let found = base_of_set_with_budget(&set_bytes, &z, &crate::CancelToken::default(), base_apk.len() as u64).unwrap();
+        assert!(matches!(found, SetBase::Found(ref name, _) if name == "splits/other.apk"), "{found:?}");
+
+        // Candidate with binary XML lacking a `<manifest>` root counts as Incomplete, not NotFound.
+        let non_manifest_xml = fx::axml(&[fx::AxNode::Start("resources", vec![]), fx::AxNode::End("resources")]);
+        let bad_apk = zip_stored(&[("AndroidManifest.xml", &non_manifest_xml)]);
+        let bad_set = zip_stored(&[("splits/a.apk", &bad_apk)]);
+        let z_bad = zip::parse(&bad_set, 1000).unwrap();
+        let inc = base_of_set_with_budget(&bad_set, &z_bad, &crate::CancelToken::default(), MAX_APK).unwrap();
+        assert!(matches!(inc, SetBase::Incomplete { unreadable: 1, total: 1 }), "{inc:?}");
+
+        // Incomplete base scan carries its reason into downstream missing-manifest errors.
+        let bad_path = craft_anything_testkit::temp_file("bad_set.apks", &bad_set);
+        let e = Engine::new(crate::testing::session());
+        let err = e.call("android_components_list", json!({"path": bad_path}), crate::CallOptions::new(crate::Caller::Mcp)).unwrap_err();
+        assert!(err.message.contains("could not inspect 1 of 1"), "{}", err.message);
+
+        // Split-set missing locale qualifies its wording to the inspected base APK.
+        let good_set = zip_stored(&[("splits/base-master.apk", &base_apk)]);
+        let good_path = craft_anything_testkit::temp_file("good_set.apks", &good_set);
+        let res = call(&e, "android_resources_read", json!({"path": good_path, "locale": "ja"}));
+        let not_found_lim = res["limitations"].as_array().unwrap().iter().find(|l| l["code"] == "locales_not_found").unwrap();
+        assert!(not_found_lim["message"].as_str().unwrap().contains("inspected base APK"), "{not_found_lim}");
     }
 
     #[test]

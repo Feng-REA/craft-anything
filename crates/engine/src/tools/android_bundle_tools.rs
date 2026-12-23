@@ -11,7 +11,7 @@ use craft_anything_formats::{aapt_proto, axml, zip};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 pub const BUNDLE_TOOL: &str = "android_bundle_show";
 
@@ -19,6 +19,8 @@ pub const BUNDLE_TOOL: &str = "android_bundle_show";
 const MAX_FILE: u64 = 4 << 30;
 /// Biggest APK inside a set, decompressed.
 const MAX_INNER: u64 = 1 << 30;
+/// Most total bytes decompressed across all nested APKs in one split-set inspection.
+const MAX_SET_DECOMPRESS_TOTAL: u64 = 1 << 30;
 /// Biggest manifest read.
 const MAX_MANIFEST: u64 = 16 << 20;
 /// Most APKs or modules read from one file.
@@ -32,7 +34,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Read an app shipped as several pieces, as one app: a split APK set (.apks, .xapk or any ZIP holding APKs) or an Android App Bundle (.aab). For each APK or bundle module: whether it is the base, a feature split or a configuration split (and what it configures: ABI, screen density, language), its manifest's package, version, SDK levels and components (a bundle's manifests are protocol buffers, read with a built-in reader), its DEX files and native ABIs. Says when the parts disagree on package or version. A single APK is read as a set of one; use android_package_show for its signing and full manifest.",
             "See every piece of an Android app that comes in several files, and which piece is which.",
             Toolset::Android,
-            Effects::EVIDENCE,
+            Effects::EVIDENCE | Effects::CARRIES_TARGET_CONTENT,
             Requires::Nothing,
             schema_of::<BundleParams>,
             android_bundle_show,
@@ -43,7 +45,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Say what a file Android's runtime made from an app's code is: a .vdex (the format version; for 027, Android 12 and later, its sections, how many DEX files it covers and whether their bytecode is inside it; for 019 and 021 its header and DEX section sizes), an .odex/.oat (an ELF with machine code compiled from the DEX: its OAT version, and for the OAT versions whose layout is known the instruction set, the DEX files it was compiled from with their checksums, paged with offset/limit, and every setting dex2oat recorded, such as the compiler filter and class path) or an .art image (its version only). Says what can't be read: compiled machine code is not turned back into Java or Kotlin, and for an OAT version outside the known layouts only its settings are found, by key.",
             "See what an .odex, .vdex or .art file from an Android device holds, and what can't be read from it.",
             Toolset::Android,
-            Effects::EVIDENCE,
+            Effects::EVIDENCE | Effects::CARRIES_TARGET_CONTENT,
             Requires::Nothing,
             schema_of::<OdexParams>,
             android_odex_show,
@@ -97,7 +99,11 @@ fn android_odex_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
                 ));
             }
             let bytecode_text = if *embedded_dex_known {
-                format!("{embedded_dex} with their bytecode inside.")
+                if *embedded_dex_truncated {
+                    format!("at least {embedded_dex} with their bytecode inside (scan limit reached).")
+                } else {
+                    format!("{embedded_dex} with their bytecode inside.")
+                }
             } else if *embedded_dex > 0 {
                 format!("at least {embedded_dex} DEX header(s) found (bytecode status incomplete).")
             } else {
@@ -154,9 +160,10 @@ fn android_odex_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
                     ),
                 )),
             }
+            let dex_list_incomplete = header.as_ref().is_some_and(|h| dex_list.len() != h.dex_file_count as usize);
             let (page, mut cov) = page(dex_list, p.offset, p.limit.unwrap_or(DEX_PAGE));
-            if !dex_list.is_empty() {
-                if !*header_confirmed || *embedded_dex_truncated {
+            if !dex_list.is_empty() || dex_list_incomplete {
+                if !*header_confirmed || *embedded_dex_truncated || dex_list_incomplete {
                     cov.status = CoverageStatus::Partial;
                 }
                 coverage = cov;
@@ -167,7 +174,13 @@ fn android_odex_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
             }
             let isa = header.as_ref().map_or_else(String::new, |h| format!(" for {}", h.instruction_set));
             let listed = match (header, dex_list.first()) {
-                (Some(h), Some(first)) => format!(" {} DEX file(s) listed, the first {};", h.dex_file_count, first.location),
+                (Some(h), Some(first)) if dex_list.len() == h.dex_file_count as usize => {
+                    format!(" {} DEX file(s) listed, the first {};", h.dex_file_count, first.location)
+                }
+                (Some(h), Some(first)) => {
+                    format!(" {} of {} advertised DEX file(s) recovered, the first {};", dex_list.len(), h.dex_file_count, first.location)
+                }
+                (Some(h), None) if h.dex_file_count > 0 => format!(" 0 of {} advertised DEX file(s) recovered;", h.dex_file_count),
                 (Some(h), None) => format!(" {} DEX file(s) counted;", h.dex_file_count),
                 _ => String::new(),
             };
@@ -220,26 +233,36 @@ struct BundleParams {
     path: Option<String>,
 }
 
-/// What a manifest says about the part it belongs to.
-fn part_facts(doc: &axml::Document) -> Value {
+/// What a manifest says about the part it belongs to. Requires a `<manifest>` root element and
+/// infers configuration qualifiers only after the final part role is known (configuration splits only).
+fn part_facts(doc: &axml::Document, is_aab_non_base: bool) -> Result<Value, String> {
+    let root = doc
+        .nodes
+        .iter()
+        .find_map(|n| match n {
+            axml::Node::Start { depth: 0, name, attributes, .. } if name == "manifest" => Some(attributes.as_slice()),
+            _ => None,
+        })
+        .ok_or_else(|| "missing <manifest> root element".to_string())?;
     let m = axml::manifest(doc);
-    let root = doc.nodes.iter().find_map(|n| match n {
-        axml::Node::Start { name, attributes, .. } if name == "manifest" => Some(attributes.as_slice()),
-        _ => None,
-    });
-    let get = |name: &str| root.and_then(|a| a.iter().find(|x| x.name == name)).map(|x| x.value.clone());
+    let get = |name: &str| root.iter().find(|x| x.name == name).map(|x| x.value.clone());
     let split = get("split").filter(|s| !s.is_empty());
     let feature = get("isFeatureSplit").as_deref() == Some("true");
-    let kind = match (&split, feature) {
+    let mut kind = match (&split, feature) {
         (None, _) => "base",
         (Some(_), true) => "feature",
         (Some(_), false) => "config",
     };
-    json!({
+    // In a bundle every module is a split of one app; only `base` is the base.
+    if is_aab_non_base && kind == "base" {
+        kind = "feature";
+    }
+    let config_qualifier = (kind == "config").then(|| split.as_deref().map(configures)).flatten();
+    Ok(json!({
         "kind": kind,
         "split": split,
         "config_for": get("configForSplit").filter(|s| !s.is_empty()),
-        "configures": split.as_deref().map(configures),
+        "configures": config_qualifier,
         "package": m.package,
         "version_code": m.version_code,
         "version_name": m.version_name,
@@ -250,7 +273,7 @@ fn part_facts(doc: &axml::Document) -> Value {
         "exported_components": m.components.iter().filter(|c| c.exported).count(),
         "permissions": m.uses_permissions.len(),
         "manifest_truncated": doc.truncated,
-    })
+    }))
 }
 
 /// What a configuration split's name says it holds.
@@ -300,6 +323,51 @@ fn code_of(z: &zip::ZipArchive, prefix: &str, dex_dir: &str) -> (usize, Vec<Stri
     (dex, abis.into_iter().collect(), abis_truncated)
 }
 
+/// Per-module inventory accumulated in a single pass over an App Bundle's ZIP directory.
+#[derive(Default)]
+struct ModuleIndex<'a> {
+    manifests: Vec<&'a zip::ZipEntry>,
+    dex_files: usize,
+    abis: BTreeSet<String>,
+    abis_truncated: bool,
+    assets: usize,
+}
+
+/// Build an O(N) per-module inventory of an App Bundle's ZIP directory in one pass.
+fn index_aab_modules(z: &zip::ZipArchive) -> (Vec<&str>, HashMap<&str, ModuleIndex<'_>>) {
+    let mut order: Vec<&str> = Vec::new();
+    let mut map: HashMap<&str, ModuleIndex<'_>> = HashMap::new();
+    for e in &z.entries {
+        let Some((module, rest)) = e.name.split_once('/') else {
+            continue;
+        };
+        if module.is_empty() {
+            continue;
+        }
+        let slot = map.entry(module).or_default();
+        if rest == "manifest/AndroidManifest.xml" {
+            if slot.manifests.is_empty() {
+                order.push(module);
+            }
+            slot.manifests.push(e);
+        } else if rest.strip_prefix("dex/").is_some_and(|r| r.ends_with(".dex") && !r.contains('/')) {
+            slot.dex_files += 1;
+        } else if let Some(abi) = rest.strip_prefix("lib/").and_then(|r| r.split_once('/')).map(|(abi, _)| abi)
+            && !abi.is_empty()
+            && !slot.abis.contains(abi)
+        {
+            if slot.abis.len() >= MAX_ABIS {
+                slot.abis_truncated = true;
+            } else {
+                slot.abis.insert(abi.to_string());
+            }
+        } else if rest.starts_with("assets/") {
+            slot.assets += 1;
+        }
+    }
+    (order, map)
+}
+
 /// One APK inside a set: its manifest facts and code.
 fn read_apk(bytes: &[u8], file: &str) -> Value {
     let z = match zip::parse(bytes, 500_000) {
@@ -308,12 +376,18 @@ fn read_apk(bytes: &[u8], file: &str) -> Value {
     };
     let (dex, abis, abis_truncated) = code_of(&z, "", "");
     let Some(m) = z.entries.iter().find(|e| e.name == "AndroidManifest.xml") else {
-        return json!({"file": file, "error": "no AndroidManifest.xml", "dex_files": dex, "abis": abis, "abis_truncated": abis_truncated});
+        let mut v = json!({"file": file, "error": "no AndroidManifest.xml", "dex_files": dex, "abis": abis, "abis_truncated": abis_truncated});
+        if z.truncated && let Value::Object(o) = &mut v {
+            o.insert("zip_truncated".into(), json!(true));
+        }
+        return v;
     };
-    let doc = zip::read_entry(bytes, m, MAX_MANIFEST).map_err(|e| e.to_string()).and_then(|b| axml::parse(&b).map_err(|e| e.to_string()));
+    let doc = zip::read_entry(bytes, m, MAX_MANIFEST)
+        .map_err(|e| e.to_string())
+        .and_then(|b| axml::parse(&b).map_err(|e| e.to_string()))
+        .and_then(|doc| part_facts(&doc, false));
     match doc {
-        Ok(doc) => {
-            let mut v = part_facts(&doc);
+        Ok(mut v) => {
             if let Value::Object(o) = &mut v {
                 o.insert("file".into(), json!(file));
                 o.insert("dex_files".into(), json!(dex));
@@ -321,11 +395,73 @@ fn read_apk(bytes: &[u8], file: &str) -> Value {
                 if abis_truncated {
                     o.insert("abis_truncated".into(), json!(true));
                 }
+                if z.truncated {
+                    o.insert("zip_truncated".into(), json!(true));
+                }
             }
             v
         }
-        Err(e) => json!({"file": file, "error": format!("manifest: {e}"), "dex_files": dex, "abis": abis, "abis_truncated": abis_truncated}),
+        Err(e) => {
+            let mut v = json!({"file": file, "error": format!("manifest: {e}"), "dex_files": dex, "abis": abis, "abis_truncated": abis_truncated});
+            if z.truncated && let Value::Object(o) = &mut v {
+                o.insert("zip_truncated".into(), json!(true));
+            }
+            v
+        }
     }
+}
+
+/// Inspect a split APK set's nested `.apk` entries under a shared total decompression budget.
+fn inspect_apk_set(
+    bytes: &[u8],
+    apks: &[&zip::ZipEntry],
+    total_budget: u64,
+    cancel: &crate::CancelToken,
+    mut report: impl FnMut(f32, String),
+) -> Result<(Vec<Value>, bool, bool), ToolError> {
+    let mut parts = Vec::new();
+    let mut truncated = false;
+    let mut budget_exhausted = false;
+    let mut remaining = total_budget;
+    for (i, e) in apks.iter().enumerate() {
+        cancel.check()?;
+        if i >= MAX_PARTS {
+            truncated = true;
+            break;
+        }
+        if remaining == 0 {
+            budget_exhausted = true;
+            break;
+        }
+        report(i as f32 / apks.len().max(1) as f32, format!("Reading {}", e.name));
+        let limit = remaining.min(MAX_INNER);
+        match zip::read_entry(bytes, e, limit) {
+            Ok(b) => {
+                remaining = remaining.saturating_sub(b.len() as u64);
+                parts.push(read_apk(&b, &e.name));
+            }
+            Err(zip::ZipError::TooLarge(_)) => {
+                // Account for the decompression work up to `limit` and stop when the shared
+                // allowance is exhausted.
+                remaining = remaining.saturating_sub(limit);
+                parts.push(json!({"file": e.name, "error": format!("exceeds remaining decompression budget ({limit} bytes)")}));
+                if remaining == 0 {
+                    budget_exhausted = true;
+                    break;
+                }
+            }
+            Err(err) => {
+                let attempted = e.uncompressed_size.min(limit).max(1);
+                remaining = remaining.saturating_sub(attempted);
+                parts.push(json!({"file": e.name, "error": err.to_string()}));
+                if remaining == 0 {
+                    budget_exhausted = true;
+                    break;
+                }
+            }
+        }
+    }
+    Ok((parts, truncated, budget_exhausted))
 }
 
 fn android_bundle_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -338,42 +474,48 @@ fn android_bundle_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let mut lims = Vec::new();
     let mut parts = Vec::new();
     let mut truncated = false;
+    let mut budget_exhausted = false;
+    let mut duplicate_modules = Vec::new();
 
-    let modules: Vec<&str> =
-        z.entries.iter().filter_map(|e| e.name.strip_suffix("/manifest/AndroidManifest.xml")).filter(|m| !m.is_empty() && !m.contains('/')).collect();
-    let format = if !modules.is_empty() {
-        for (i, module) in modules.iter().enumerate() {
+    // Give a root APK manifest precedence over module-shaped archive members, matching
+    // `android_tools::load_pkg`.
+    let has_root_manifest = z.entries.iter().any(|e| e.name == "AndroidManifest.xml");
+    let (module_order, module_index) = if has_root_manifest { (Vec::new(), HashMap::new()) } else { index_aab_modules(&z) };
+    let format = if !has_root_manifest && !module_order.is_empty() {
+        for (i, module) in module_order.iter().enumerate() {
             ctx.cancel.check()?;
             if i >= MAX_PARTS {
                 truncated = true;
                 break;
             }
-            let name = format!("{module}/manifest/AndroidManifest.xml");
-            let prefix = format!("{module}/");
-            let (dex, abis, abis_truncated) = code_of(&z, &prefix, "dex/");
-            let doc = z
-                .entries
-                .iter()
-                .find(|e| e.name == name)
-                .ok_or_else(|| "missing".to_string())
-                .and_then(|e| zip::read_entry(&input.bytes, e, MAX_MANIFEST).map_err(|e| e.to_string()))
-                .and_then(|b| aapt_proto::parse(&b).map_err(|e| e.to_string()));
-            let mut v = match doc {
-                Ok(doc) => part_facts(&doc),
-                Err(e) => json!({"error": format!("manifest: {e}")}),
+            let Some(info) = module_index.get(module) else {
+                continue;
+            };
+            let abis: Vec<String> = info.abis.iter().cloned().collect();
+            let mut v = if info.manifests.len() > 1 {
+                duplicate_modules.push((*module).to_string());
+                json!({"error": format!("duplicate manifest paths ({}) for module {module}; refusing ambiguous manifest", info.manifests.len())})
+            } else {
+                let doc = info
+                    .manifests
+                    .first()
+                    .ok_or_else(|| "missing".to_string())
+                    .and_then(|e| zip::read_entry(&input.bytes, e, MAX_MANIFEST).map_err(|e| e.to_string()))
+                    .and_then(|b| aapt_proto::parse(&b).map_err(|e| e.to_string()))
+                    .and_then(|doc| part_facts(&doc, *module != "base"));
+                match doc {
+                    Ok(v) => v,
+                    Err(e) => json!({"error": format!("manifest: {e}")}),
+                }
             };
             if let Value::Object(o) = &mut v {
                 o.insert("module".into(), json!(module));
-                o.insert("dex_files".into(), json!(dex));
+                o.insert("dex_files".into(), json!(info.dex_files));
                 o.insert("abis".into(), json!(abis));
-                if abis_truncated {
+                if info.abis_truncated {
                     o.insert("abis_truncated".into(), json!(true));
                 }
-                o.insert("assets".into(), json!(z.entries.iter().filter(|e| e.name.starts_with(&format!("{prefix}assets/"))).count()));
-                // In a bundle every module is a split of one app; only `base` is the base.
-                if *module != "base" && o.get("kind").and_then(Value::as_str) == Some("base") {
-                    o.insert("kind".into(), json!("feature"));
-                }
+                o.insert("assets".into(), json!(info.assets));
             }
             parts.push(v);
         }
@@ -382,9 +524,7 @@ fn android_bundle_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
             "A bundle is what a store turns into APKs; the APKs a device gets (and their signatures) are made from it later, so signing isn't read here.",
         ));
         "aab"
-    } else if z.entries.iter().any(|e| e.name == "AndroidManifest.xml") {
-        // Check for a root manifest before scanning for nested `.apk` files so a standalone APK
-        // that happens to bundle a plugin APK under `assets/` is still reported as itself.
+    } else if has_root_manifest {
         parts.push(read_apk(&input.bytes, &input.name));
         "apk"
     } else {
@@ -393,28 +533,42 @@ fn android_bundle_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
             return Err(ToolError::unsupported(format!("{} holds no APKs and no bundle modules", input.name))
                 .with_remediation("Pass an .apks, .xapk, .aab or .apk file."));
         }
-        for (i, e) in apks.iter().enumerate() {
-            ctx.cancel.check()?;
-            if i >= MAX_PARTS {
-                truncated = true;
-                break;
-            }
-            ctx.report(Some(i as f32 / apks.len() as f32), format!("Reading {}", e.name));
-            match zip::read_entry(&input.bytes, e, MAX_INNER) {
-                Ok(b) => parts.push(read_apk(&b, &e.name)),
-                Err(err) => parts.push(json!({"file": e.name, "error": err.to_string()})),
-            }
-        }
+        let (set_parts, set_trunc, set_budget) =
+            inspect_apk_set(&input.bytes, &apks, MAX_SET_DECOMPRESS_TOTAL, &ctx.cancel, |frac, msg| ctx.report(Some(frac), msg))?;
+        parts = set_parts;
+        truncated = set_trunc;
+        budget_exhausted = set_budget;
         "apk-set"
     };
+    if z.truncated {
+        lims.push(Limitation::new("zip_truncated", "The outer ZIP directory hit the entry limit; some parts or files may not be listed."));
+    }
     if truncated {
         lims.push(Limitation::new("truncated", format!("Only the first {MAX_PARTS} parts were read.")));
     }
-    if parts.iter().any(|p| p.get("abis_truncated").and_then(Value::as_bool) == Some(true)) {
+    if budget_exhausted {
+        lims.push(Limitation::new(
+            "decompression_budget_exhausted",
+            format!("Stopped reading nested APKs after exhausting the {MAX_SET_DECOMPRESS_TOTAL}-byte total decompression budget; remaining parts were skipped."),
+        ));
+    }
+    if !duplicate_modules.is_empty() {
+        lims.push(Limitation::new(
+            "duplicate_module_manifest",
+            format!("Duplicate manifest ZIP entries were found for module(s): {}; those modules were marked unreadable.", duplicate_modules.join(", ")),
+        ));
+    }
+    let abis_truncated = parts.iter().any(|p| p.get("abis_truncated").and_then(Value::as_bool) == Some(true));
+    if abis_truncated {
         lims.push(Limitation::new(
             "abis_truncated",
             format!("At least one part had more than {MAX_ABIS} distinct native ABIs; only the first {MAX_ABIS} were kept."),
         ));
+    }
+    let manifest_truncated = parts.iter().any(|p| p.get("manifest_truncated").and_then(Value::as_bool) == Some(true));
+    let inner_zip_truncated = parts.iter().any(|p| p.get("zip_truncated").and_then(Value::as_bool) == Some(true));
+    if inner_zip_truncated {
+        lims.push(Limitation::new("inner_zip_truncated", "At least one nested APK's ZIP directory hit the entry limit; its inventory may be incomplete."));
     }
 
     let base = parts.iter().find(|p| p["kind"].as_str() == Some("base"));
@@ -458,12 +612,13 @@ fn android_bundle_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         if failed > 0 { format!(", {failed} unreadable") } else { String::new() }
     );
     let mut coverage = Coverage::complete(parts.len() as u64);
-    if truncated || failed > 0 {
+    if truncated || budget_exhausted || failed > 0 || z.truncated || abis_truncated || manifest_truncated || inner_zip_truncated {
         coverage.status = CoverageStatus::Partial;
     }
     let e = builder(ctx, BUNDLE_TOOL, input.subject.clone(), json!({"path": p.path}))
         .authority(Authority::OriginalFiles)
         .location(Location::new("path", input.path.display().to_string()))
+        .target_content(true)
         .result(json!({
             "format": format,
             "package": package,
@@ -674,5 +829,50 @@ mod tests {
         assert!(v["result"]["parts"][0]["error"].is_string());
         let codes: Vec<&str> = v["limitations"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
         assert!(codes.contains(&"no_base") && codes.contains(&"parts_unreadable"), "{codes:?}");
+    }
+
+    #[test]
+    fn bundle_edge_cases_precedence_duplicates_budget_configures_and_target_content() {
+        // 1. Feature split named "foo" does not get `configures: "language"`.
+        let split = |s| fx::AxAttr { name: "split", res_id: None, val: fx::AxVal::Str(s) };
+        let base = apk("com.example.app", vec![], &[]);
+        let feat_foo = apk("com.example.app", vec![split("foo"), fx::a("isFeatureSplit", 0x0101_055b, fx::AxVal::Bool(true))], &[]);
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("feat.apks");
+        std::fs::write(&f, zip_stored(&[("base.apk", &base), ("foo.apk", &feat_foo)])).unwrap();
+        let v = call(&engine(), BUNDLE_TOOL, json!({"path": f}));
+        assert_eq!(v["carries_target_content"].as_bool(), Some(true));
+        let foo_part = v["result"]["parts"].as_array().unwrap().iter().find(|p| p["file"] == "foo.apk").unwrap();
+        assert_eq!(foo_part["kind"], "feature");
+        assert!(foo_part["configures"].is_null(), "feature splits must not carry config qualifiers: {foo_part}");
+
+        // 2. Root AndroidManifest.xml takes precedence over a decoy base/manifest/AndroidManifest.xml.
+        let decoy_apk = apk("com.example.real", vec![], &[("base/manifest/AndroidManifest.xml", b"decoy")]);
+        let f2 = d.path().join("hybrid.apk");
+        std::fs::write(&f2, &decoy_apk).unwrap();
+        let v2 = call(&engine(), BUNDLE_TOOL, json!({"path": f2}));
+        assert_eq!(v2["result"]["format"], "apk");
+        assert_eq!(v2["result"]["package"], "com.example.real");
+
+        // 3. Duplicate AAB module manifest entries report ambiguity instead of counting twice.
+        let dup_aab = zip_stored(&[
+            ("base/manifest/AndroidManifest.xml", b"bad1"),
+            ("base/manifest/AndroidManifest.xml", b"bad2"),
+        ]);
+        let f3 = d.path().join("dup.aab");
+        std::fs::write(&f3, &dup_aab).unwrap();
+        let v3 = call(&engine(), BUNDLE_TOOL, json!({"path": f3}));
+        assert_eq!(v3["result"]["parts"].as_array().unwrap().len(), 1);
+        assert!(v3["result"]["parts"][0]["error"].as_str().unwrap().contains("duplicate"));
+        assert_eq!(v3["coverage"]["status"], "partial");
+
+        // 4. Shared split-set decompression budget stops once exhausted and reports partial coverage.
+        let big_set = zip_stored(&[("a.apk", &base), ("b.apk", &feat_foo)]);
+        let z = zip::parse(&big_set, 1000).unwrap();
+        let entries: Vec<&zip::ZipEntry> = z.entries.iter().collect();
+        let (parts, _trunc, exhausted) =
+            inspect_apk_set(&big_set, &entries, base.len() as u64, &crate::CancelToken::default(), |_, _| {}).unwrap();
+        assert!(exhausted, "second APK must exhaust the shared budget");
+        assert_eq!(parts.len(), 1);
     }
 }
