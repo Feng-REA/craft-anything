@@ -141,14 +141,16 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
             let desktop = std::env::current_exe()
                 .map_err(|e| ToolError::io("CLI location", e))?
                 .with_file_name(format!("craft-anything{}", std::env::consts::EXE_SUFFIX));
-            let approved = std::process::Command::new(desktop)
+            // No answer in time, like any other failure, is not consent.
+            let approved = craft_anything_platform::process::Process::new(desktop)
                 .arg("--confirm-repository-import")
                 .arg(&snapshot.repo)
                 .arg(&snapshot.commit)
                 .arg(snapshot.count.to_string())
                 .arg(&selected.config.name)
-                .status()
-                .is_ok_and(|status| status.code() == Some(rebuild::repository::APPROVED_EXIT));
+                .timeout(std::time::Duration::from_secs(600))
+                .run()
+                .is_ok_and(|out| out.code == Some(rebuild::repository::APPROVED_EXIT));
             if !approved {
                 return Err(ToolError::invalid(
                     "Repository import declined or dialog unavailable. Install the matching desktop app beside the CLI and zenity on Linux. No project was created.",
