@@ -318,6 +318,10 @@ impl Session {
     pub fn record(&mut self, mut ev: Evidence) -> Result<(), ToolError> {
         self.keep_mark(&mut ev);
         if let Some(project) = &self.project {
+            // Of a large project not every record is loaded: then only the saved one has the mark.
+            if !ev.carries_target_content && !self.ledger.contains_key(&ev.id) {
+                ev.carries_target_content = project.load_evidence(&ev.id).is_ok_and(|saved| saved.carries_target_content);
+            }
             project.store_evidence(&ev)?;
         }
         // Of a record that is on disk already, store_evidence only adds the mark of text from the
@@ -532,6 +536,15 @@ mod tests {
         let mut session = crate::testing::session();
         let old = evidence("a");
         session.record(Evidence { carries_target_content: true, ..old.clone() }).unwrap();
+        session.record(old.clone()).unwrap();
+        assert!(session.evidence(&old.id).unwrap().carries_target_content);
+
+        // Nor of a record that is saved but not loaded, as in a project with too many of them.
+        let project = Project::create(&crate::testing::temp_dir().join("large.cany"), "large", Purpose::Education).unwrap();
+        project.store_evidence(&Evidence { carries_target_content: true, ..old.clone() }).unwrap();
+        let mut session = crate::testing::session();
+        session.open_project(project).unwrap();
+        session.clear_ledger();
         session.record(old.clone()).unwrap();
         assert!(session.evidence(&old.id).unwrap().carries_target_content);
 
