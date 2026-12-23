@@ -247,10 +247,10 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "adb_app_install",
             "Install an app",
-            "Install an APK on the device with `adb install` (replace=true adds -r). apk_path is an absolute host file. Changes the device.",
+            "Install an APK on the device with `adb install` (replace=true adds -r). apk_path is an absolute host file. Stages a private temporary copy of the APK before installing. Changes the device.",
             "Install an app onto the phone from an installer file.",
             Adb,
-            device_write,
+            device_write | Effects::WRITES_FILESYSTEM,
             eng,
             schema_of::<InstallParams>,
             adb_app_install,
@@ -496,6 +496,10 @@ struct InstallParams {
     /// Reinstall keeping data (adb install -r).
     #[serde(default = "default_true")]
     replace: bool,
+    /// When `replace` is false and this package is already installed on the device with an
+    /// identical base APK SHA-256, confirm it without reinstalling or modifying app data.
+    #[serde(default)]
+    verify_existing_package: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
@@ -1238,11 +1242,11 @@ pub(crate) fn force_stop(adb: &Adb, serial: &str, package: &str) -> Result<(), T
     Ok(())
 }
 
-/// Private temporary copy of an APK staged for installation so `install_apk` and SHA-256
-/// correlation always read the exact same bytes even if the caller's path changes concurrently.
-struct StagedApk {
-    path: std::path::PathBuf,
-    sha256: String,
+/// Private temporary copy of an APK staged for installation so `install_apk`, manifest parsing,
+/// and SHA-256 correlation always read the exact same bytes even if the caller's path changes concurrently.
+pub(crate) struct StagedApk {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) sha256: String,
 }
 
 impl Drop for StagedApk {
@@ -1253,7 +1257,7 @@ impl Drop for StagedApk {
 
 /// Copy `src` into a fresh file inside `dir` while computing the SHA-256 of the copied bytes,
 /// checking `cancel` between chunks so cancellation stops staging and removes the partial copy.
-fn stage_apk_copy(src: &std::path::Path, dir: &std::path::Path, cancel: &crate::CancelToken) -> Result<StagedApk, ToolError> {
+pub(crate) fn stage_apk_copy(src: &std::path::Path, dir: &std::path::Path, cancel: &crate::CancelToken) -> Result<StagedApk, ToolError> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1326,23 +1330,29 @@ fn list_third_party_packages(adb: &Adb, serial: &str) -> Option<std::collections
     Some(out.stdout_text().lines().filter_map(|l| l.trim().strip_prefix("package:").map(str::trim)).filter(|p| !p.is_empty()).map(str::to_string).collect())
 }
 
+/// SHA-256 of the base APK currently installed for `pkg` on `serial`, or `None` when not
+/// installed or when the device cannot verify it.
+pub(crate) fn installed_apk_sha256(adb: &Adb, serial: &str, pkg: &str) -> Option<String> {
+    let pkg = adb::validate_package(pkg).ok()?;
+    let path_out = adb.shell(serial, &format!("pm path {pkg}")).ok()?;
+    if !path_out.success {
+        return None;
+    }
+    let dev_apk = parse_pm_path_apk(&path_out.stdout_text())?;
+    let sum_out = adb.shell(serial, &format!("sha256sum {dev_apk}")).ok()?;
+    if !sum_out.success {
+        return None;
+    }
+    parse_sha256sum_hex(&sum_out.stdout_text())
+}
+
 /// Verify which newly installed package on `serial` actually matches the opaque SHA-256 of the
 /// local APK file just installed, using only `pm path` and `sha256sum` on the device. Returns
 /// `None` if no candidate matches or if the device cannot verify it.
 fn correlate_installed_package(adb: &Adb, serial: &str, apk_sha256: &str, candidates: &[String]) -> Option<String> {
     let mut matched: Option<String> = None;
     for pkg in candidates.iter().take(8) {
-        let Ok(pkg) = adb::validate_package(pkg) else { continue };
-        let Ok(path_out) = adb.shell(serial, &format!("pm path {pkg}")) else { continue };
-        if !path_out.success {
-            continue;
-        }
-        let Some(dev_apk) = parse_pm_path_apk(&path_out.stdout_text()) else { continue };
-        let Ok(sum_out) = adb.shell(serial, &format!("sha256sum {dev_apk}")) else { continue };
-        if !sum_out.success {
-            continue;
-        }
-        if parse_sha256sum_hex(&sum_out.stdout_text()).as_deref() == Some(apk_sha256) {
+        if installed_apk_sha256(adb, serial, pkg).as_deref() == Some(apk_sha256) {
             if matched.is_some() {
                 return None;
             }
@@ -1355,12 +1365,39 @@ fn correlate_installed_package(adb: &Adb, serial: &str, apk_sha256: &str, candid
 fn adb_app_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: InstallParams = parse_params(params)?;
     let serial = serial_of(&p.serial)?;
+    let verify_pkg = p.verify_existing_package.as_deref().map(adb::validate_package).transpose()?.map(str::to_string);
     let apk = super::artifact_tools::abs_path(&p.apk_path, "apk_path")?;
     if !apk.is_file() {
         return Err(ToolError::invalid(format!("{} is not a file", apk.display())));
     }
     let adb = adb_for(ctx)?;
     let staged = stage_apk_copy(&apk, &ctx.session.config_dir().join("tmp"), &ctx.cancel)?;
+    let apk_sha256 = staged.sha256.clone();
+    if !p.replace
+        && let Some(expected_pkg) = &verify_pkg
+        && installed_apk_sha256(&adb, serial, expected_pkg).as_deref() == Some(apk_sha256.as_str())
+    {
+        drop(staged);
+        let apk_s = apk.to_string_lossy().into_owned();
+        let e = dev_ev(
+            ctx,
+            "adb_app_install",
+            serial,
+            json!({"serial": serial, "apk_path": apk_s, "replace": p.replace, "verify_existing_package": expected_pkg}),
+        )
+        .result(json!({
+            "apk_path": apk,
+            "apk_sha256": apk_sha256,
+            "replace": p.replace,
+            "installed_package": expected_pkg,
+            "already_installed_verified": true,
+            "output": "already installed with matching SHA-256",
+        }))
+        .summary(format!("Confirmed {} is already installed as {expected_pkg}.", apk.display()))
+        .coverage(Coverage::complete(1))
+        .build()?;
+        return done(e);
+    }
     let before = list_third_party_packages(&adb, serial);
     let combined = install_apk(&adb, serial, &staged.path, p.replace)?;
     // Establish an install-correlated package identity permitted in Clean Room mode: match any
@@ -1372,12 +1409,19 @@ fn adb_app_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
         if added.is_empty() {
             return None;
         }
-        correlate_installed_package(&adb, serial, &staged.sha256, &added)
+        correlate_installed_package(&adb, serial, &apk_sha256, &added)
     });
     drop(staged);
     let apk_s = apk.to_string_lossy().into_owned();
     let e = dev_ev(ctx, "adb_app_install", serial, json!({"serial": serial, "apk_path": apk_s, "replace": p.replace}))
-        .result(json!({"apk_path": apk, "replace": p.replace, "installed_package": installed_package, "output": combined}))
+        .result(json!({
+            "apk_path": apk,
+            "apk_sha256": apk_sha256,
+            "replace": p.replace,
+            "installed_package": installed_package,
+            "already_installed_verified": false,
+            "output": combined,
+        }))
         .summary(format!("Installed {}.", apk.display()))
         .limitation(Limitation::new("device_changed", "This installed an app onto the device."))
         .coverage(Coverage::complete(1))

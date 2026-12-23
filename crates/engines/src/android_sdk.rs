@@ -125,8 +125,11 @@ pub struct Sdk {
     pub ndks: Vec<Package>,
     pub cmdline_tools: Vec<Package>,
     pub system_images: Vec<SystemImage>,
-    /// A folder had more than [`MAX_ENTRIES`] entries, so a list above may be short.
+    /// A folder had more than [`MAX_ENTRIES`] entries or a properties file exceeded [`MAX_FILE`]/[`MAX_LINES`], so a list or field above may be incomplete.
     pub truncated: bool,
+    /// Set when reading one or more SDK directories or entries failed, so the inventory may be incomplete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_error: Option<String>,
 }
 
 /// A virtual device, as its `.ini` and `config.ini` describe it. A field the files don't state is
@@ -179,17 +182,46 @@ pub fn find(places: &Places) -> Option<Sdk> {
     places.candidates().into_iter().find(|(p, _)| is_sdk(p)).map(|(p, source)| read(&p, source))
 }
 
-/// Read what an SDK folder holds. Missing parts are empty, not errors.
+/// Read what an SDK folder holds. Missing parts are empty, not errors; directory read failures are
+/// recorded in [`Sdk::read_error`] so callers can distinguish absent folders from unreadable ones.
 pub fn read(root: &Path, source: RootSource) -> Sdk {
     let mut truncated = false;
-    let single = |name: &str| {
-        let path = root.join(name);
-        path.is_dir().then(|| Package { name: name.to_string(), revision: revision(&path), path })
+    let mut read_error: Option<String> = None;
+    let mut note_err = |err: Option<String>| {
+        if read_error.is_none() {
+            read_error = err;
+        }
     };
+    let mut single = |name: &str| {
+        let path = root.join(name);
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_dir() => {
+                let (rev, rev_cut) = revision(&path);
+                truncated |= rev_cut;
+                Some(Package { name: name.to_string(), revision: rev, path })
+            }
+            Ok(_) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                note_err(Some(format!("{}: {e}", path.display())));
+                None
+            }
+        }
+    };
+    let platform_tools = single("platform-tools");
+    let emulator = single("emulator");
     let mut packages = |name: &str| {
-        let (dirs, cut) = subdirs(&root.join(name));
+        let (dirs, cut, err) = subdirs(&root.join(name));
         truncated |= cut;
-        let mut list: Vec<Package> = dirs.into_iter().map(|(name, path)| Package { name, revision: revision(&path), path }).collect();
+        note_err(err);
+        let mut list: Vec<Package> = dirs
+            .into_iter()
+            .map(|(name, path)| {
+                let (rev, rev_cut) = revision(&path);
+                truncated |= rev_cut;
+                Package { name, revision: rev, path }
+            })
+            .collect();
         list.sort_by(|a, b| version_key(&a.name).cmp(&version_key(&b.name)).then_with(|| a.name.cmp(&b.name)));
         list
     };
@@ -201,28 +233,33 @@ pub fn read(root: &Path, source: RootSource) -> Sdk {
     // Bound total directory entries inspected across all three levels of `system-images` so a
     // wide tree with few valid images cannot cause quadratic/cubic `read_dir` work.
     let mut scan_budget = MAX_ENTRIES.saturating_mul(8);
-    let (platform_dirs, cut) = subdirs_budgeted(&root.join("system-images"), &mut scan_budget);
+    let (platform_dirs, cut, err) = subdirs_budgeted(&root.join("system-images"), &mut scan_budget);
     truncated |= cut;
+    note_err(err);
     'scan: for (platform, platform_path) in platform_dirs {
         if scan_budget == 0 {
             truncated = true;
             break 'scan;
         }
-        let (tags, cut) = subdirs_budgeted(&platform_path, &mut scan_budget);
+        let (tags, cut, err) = subdirs_budgeted(&platform_path, &mut scan_budget);
         truncated |= cut;
+        note_err(err);
         for (tag, tag_path) in tags {
             if scan_budget == 0 {
                 truncated = true;
                 break 'scan;
             }
-            let (abis, cut) = subdirs_budgeted(&tag_path, &mut scan_budget);
+            let (abis, cut, err) = subdirs_budgeted(&tag_path, &mut scan_budget);
             truncated |= cut;
+            note_err(err);
             for (abi, path) in abis {
                 if system_images.len() >= MAX_ENTRIES {
                     truncated = true;
                     break 'scan;
                 }
-                system_images.push(SystemImage { platform: platform.clone(), tag: tag.clone(), abi, revision: revision(&path), path });
+                let (rev, rev_cut) = revision(&path);
+                truncated |= rev_cut;
+                system_images.push(SystemImage { platform: platform.clone(), tag: tag.clone(), abi, revision: rev, path });
             }
         }
     }
@@ -232,14 +269,15 @@ pub fn read(root: &Path, source: RootSource) -> Sdk {
     Sdk {
         root: root.to_path_buf(),
         source,
-        platform_tools: single("platform-tools"),
-        emulator: single("emulator"),
+        platform_tools,
+        emulator,
         build_tools,
         platforms,
         ndks,
         cmdline_tools,
         system_images,
         truncated,
+        read_error,
     }
 }
 
@@ -343,14 +381,16 @@ pub fn read_avds(home: &Path) -> Avds {
         let Some(name) = path.file_stem().and_then(|s| s.to_str()).filter(|_| is_ini && path.is_file()) else {
             continue;
         };
-        devices.push(read_avd(home, name, &path));
+        let (avd, prop_cut) = read_avd(home, name, &path);
+        truncated |= prop_cut;
+        devices.push(avd);
     }
     devices.sort_by(|a, b| a.name.cmp(&b.name));
     Avds { home: home.to_path_buf(), devices, truncated, read_error }
 }
 
-fn read_avd(home: &Path, name: &str, ini: &Path) -> Avd {
-    let pointer = properties(ini);
+fn read_avd(home: &Path, name: &str, ini: &Path) -> (Avd, bool) {
+    let (pointer, ini_cut) = properties(ini);
     let get = |props: &[(String, String)], key: &str| props.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).filter(|v| !v.is_empty());
     // `path` is absolute; `path.rel` is relative to the folder above the avd home. A device copied
     // from another computer keeps a stale `path`, so the folder beside the .ini is tried last.
@@ -363,86 +403,126 @@ fn read_avd(home: &Path, name: &str, ini: &Path) -> Avd {
     .flatten()
     .find(|p| p.is_dir());
     let config_file = folder.as_ref().map(|f| f.join("config.ini")).filter(|c| c.is_file());
-    let config = config_file.as_deref().map(properties).unwrap_or_default();
+    let (config, cfg_cut) = config_file.as_deref().map(properties).unwrap_or_default();
     let number = |key: &str| get(&config, key).and_then(|v| v.trim_end_matches(['M', 'm']).parse::<u32>().ok());
     let system_image = get(&config, "image.sysdir.1").map(|v| v.replace('\\', "/").trim_end_matches('/').to_string());
-    Avd {
-        name: name.to_string(),
-        usable: config_file.is_some(),
-        path: folder,
-        target: get(&pointer, "target").or_else(|| system_image.as_deref().and_then(|s| s.split('/').nth(1)).map(str::to_string)),
-        abi: get(&config, "abi.type"),
-        tag: get(&config, "tag.id"),
-        device: get(&config, "hw.device.name"),
-        width: number("hw.lcd.width"),
-        height: number("hw.lcd.height"),
-        density: number("hw.lcd.density"),
-        ram_mb: number("hw.ramSize"),
-        system_image,
-    }
+    (
+        Avd {
+            name: name.to_string(),
+            usable: config_file.is_some(),
+            path: folder,
+            target: get(&pointer, "target").or_else(|| system_image.as_deref().and_then(|s| s.split('/').nth(1)).map(str::to_string)),
+            abi: get(&config, "abi.type"),
+            tag: get(&config, "tag.id"),
+            device: get(&config, "hw.device.name"),
+            width: number("hw.lcd.width"),
+            height: number("hw.lcd.height"),
+            density: number("hw.lcd.density"),
+            ram_mb: number("hw.ramSize"),
+            system_image,
+        },
+        ini_cut || cfg_cut,
+    )
 }
 
-/// `Pkg.Revision` from a package's `source.properties`.
-fn revision(package: &Path) -> Option<String> {
-    properties(&package.join("source.properties")).into_iter().find(|(k, _)| k == "Pkg.Revision").map(|(_, v)| v).filter(|v| !v.is_empty())
+/// `Pkg.Revision` from a package's `source.properties`, plus whether the file hit the read cap.
+fn revision(package: &Path) -> (Option<String>, bool) {
+    let (props, cut) = properties(&package.join("source.properties"));
+    let rev = props.into_iter().find(|(k, _)| k == "Pkg.Revision").map(|(_, v)| v).filter(|v| !v.is_empty());
+    (rev, cut)
 }
 
-/// The `key=value` lines of a small properties or `.ini` file; comments, sections and anything
-/// past the caps are left out. Non-regular files (such as Unix named pipes) and unreadable files
-/// are rejected before opening so synchronous inspection can never block.
-fn properties(file: &Path) -> Vec<(String, String)> {
+/// The `key=value` lines of a small properties or `.ini` file, and whether reading hit
+/// [`MAX_FILE`] or [`MAX_LINES`]. When a file exceeds [`MAX_FILE`], any partial trailing line is
+/// dropped so a cut value is never returned as complete. Non-regular files (such as Unix named
+/// pipes) and unreadable files are rejected before opening so synchronous inspection can never block.
+fn properties(file: &Path) -> (Vec<(String, String)>, bool) {
     let Ok(meta) = std::fs::metadata(file) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     if !meta.is_file() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let Ok(f) = std::fs::File::open(file) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut bytes = Vec::new();
-    if f.take(MAX_FILE).read_to_end(&mut bytes).is_err() {
-        return Vec::new();
+    if f.take(MAX_FILE.saturating_add(1)).read_to_end(&mut bytes).is_err() {
+        return (Vec::new(), false);
     }
-    String::from_utf8_lossy(&bytes)
-        .lines()
-        .take(MAX_LINES)
-        .filter_map(|line| {
-            let line = line.trim().trim_start_matches('\u{feff}');
-            if line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
-                return None;
-            }
-            let (k, v) = line.split_once('=')?;
-            Some((k.trim().to_string(), v.trim().to_string()))
-        })
-        .collect()
+    let mut truncated = false;
+    if bytes.len() as u64 > MAX_FILE {
+        truncated = true;
+        bytes.truncate(MAX_FILE as usize);
+        match bytes.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => bytes.truncate(pos),
+            None => bytes.clear(),
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        if idx >= MAX_LINES {
+            truncated = true;
+            break;
+        }
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            out.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    (out, truncated)
 }
 
-/// The sub-folders of a folder as (name, path), and whether the listing was cut at the cap.
-fn subdirs(dir: &Path) -> (Vec<(String, PathBuf)>, bool) {
+/// The sub-folders of a folder as (name, path), whether the listing was cut at the cap, and any
+/// directory/entry read failure distinct from the optional folder being absent.
+fn subdirs(dir: &Path) -> (Vec<(String, PathBuf)>, bool, Option<String>) {
     let mut budget = MAX_ENTRIES;
     subdirs_budgeted(dir, &mut budget)
 }
 
 /// Like [`subdirs`], also bounded by a shared `budget` across nested directory walks.
-fn subdirs_budgeted(dir: &Path, budget: &mut usize) -> (Vec<(String, PathBuf)>, bool) {
+fn subdirs_budgeted(dir: &Path, budget: &mut usize) -> (Vec<(String, PathBuf)>, bool, Option<String>) {
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return (out, false);
+    let mut read_error: Option<String> = None;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (out, false, None),
+        Err(e) => return (out, false, Some(format!("{}: {e}", dir.display()))),
     };
-    for (seen, entry) in entries.flatten().enumerate() {
+    for (seen, entry) in entries.enumerate() {
         if seen >= MAX_ENTRIES || *budget == 0 {
-            return (out, true);
+            return (out, true, read_error);
         }
         *budget -= 1;
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                if read_error.is_none() {
+                    read_error = Some(format!("{}: {e}", dir.display()));
+                }
+                continue;
+            }
+        };
         let path = entry.path();
-        if let Some(name) = entry.file_name().to_str()
-            && path.is_dir()
-        {
-            out.push((name.to_string(), path));
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_dir() => out.push((name, path)),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                if read_error.is_none() {
+                    read_error = Some(format!("{}: {e}", path.display()));
+                }
+            }
         }
     }
-    (out, false)
+    (out, false, read_error)
 }
 
 /// The numbers in a name, for ordering versions: `android-36.1` → [36, 1], `9.0.0` → [9, 0, 0],
@@ -663,5 +743,26 @@ mod tests {
         let sdk = read(t.path(), RootSource::Given);
         assert!(sdk.build_tools_found().iter().all(|(_, f)| f.is_none()));
         assert!(read(&t.path().join("absent"), RootSource::Given).build_tool(BuildTool::Zipalign).is_none());
+    }
+
+    #[test]
+    fn oversized_properties_drop_trailing_partial_line_and_directory_errors_surface() {
+        let t = tempfile::tempdir().unwrap();
+        let pt = t.path().join("platform-tools");
+        fs::create_dir_all(&pt).unwrap();
+        // Put a valid prefix line, pad right across MAX_FILE so `Pkg.Revision=` is split mid-value.
+        let mut body = String::from("Pkg.Desc=ok\n");
+        while body.len() + 20 < MAX_FILE as usize {
+            body.push_str("# padding line 0123456789abcdef\n");
+        }
+        body.push_str("Pkg.Revision=99.88.77\n");
+        assert!(body.len() as u64 > MAX_FILE);
+        fs::write(pt.join("source.properties"), &body).unwrap();
+        // Place a regular file where `build-tools` is expected so `read_dir` fails with a non-NotFound error.
+        fs::write(t.path().join("build-tools"), b"not-a-dir").unwrap();
+        let sdk = read(t.path(), RootSource::Given);
+        assert!(sdk.truncated, "oversized source.properties must set sdk.truncated");
+        assert_eq!(sdk.platform_tools.as_ref().and_then(|p| p.revision.as_deref()), None, "truncated trailing line must be dropped");
+        assert!(sdk.read_error.is_some(), "non-NotFound directory read failure must be recorded in sdk.read_error");
     }
 }

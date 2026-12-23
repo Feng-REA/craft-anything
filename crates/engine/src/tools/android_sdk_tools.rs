@@ -116,7 +116,14 @@ fn engines_android_sdk_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     }
     let truncated = sdk.as_ref().is_some_and(|s| s.truncated) || avds.as_ref().is_some_and(|a| a.truncated);
     if truncated {
-        lims.push(Limitation::new("truncated", format!("A folder had more than {} entries; the lists may be short.", android_sdk::MAX_ENTRIES)));
+        lims.push(Limitation::new(
+            "truncated",
+            format!("A folder exceeded {} entries or a properties file exceeded its read cap; the lists or revisions may be incomplete.", android_sdk::MAX_ENTRIES),
+        ));
+    }
+    let sdk_unreadable = sdk.as_ref().and_then(|s| s.read_error.as_deref());
+    if let Some(err) = sdk_unreadable {
+        lims.push(Limitation::new("sdk_dir_unreadable", format!("Could not read part of the Android SDK folder completely: {err}")));
     }
     let avd_unreadable = avds.as_ref().and_then(|a| a.read_error.as_deref());
     if let Some(err) = avd_unreadable {
@@ -128,12 +135,14 @@ fn engines_android_sdk_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
 
     let build_tools = android_build_tools(ctx.session, sdk.as_ref());
     let devices = avds.as_ref().map(|a| a.devices.len()).unwrap_or(0);
-    let usable = avds.as_ref().map(|a| a.devices.iter().filter(|d| d.usable).count()).unwrap_or(0);
     // What building and running an app each need, decided on actual required files (not empty dirs).
     let has_platform_jar = sdk.as_ref().is_some_and(|s| s.platforms.iter().any(|p| p.path.join("android.jar").is_file()));
     let has_build_tools = BuildTool::ALL.iter().all(|t| sdk.as_ref().and_then(|s| s.build_tool(*t)).is_some());
     let can_build = has_platform_jar && has_build_tools;
-    let can_emulate = sdk.as_ref().and_then(craft_anything_engines::emulator::program).is_some() && usable > 0;
+    let has_bootable_avd = sdk.as_ref().zip(avds.as_ref()).is_some_and(|(s, a)| {
+        a.devices.iter().any(|d| d.usable && d.system_image.as_deref().is_some_and(|rel| avd_system_image_present(s, rel)))
+    });
+    let can_emulate = sdk.as_ref().and_then(craft_anything_engines::emulator::program).is_some() && has_bootable_avd;
     let summary = match &sdk {
         Some(s) => format!(
             "Android SDK at {}: {} build tools, {} platform(s), {} NDK(s), {} system image(s){}; {} virtual device(s).",
@@ -168,7 +177,7 @@ fn engines_android_sdk_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         language_id: None,
     };
     let mut coverage = Coverage::complete(examined as u64);
-    if truncated || avd_unreadable.is_some() {
+    if truncated || sdk_unreadable.is_some() || avd_unreadable.is_some() {
         coverage.status = CoverageStatus::Partial;
     }
     let e = EvidenceBuilder::new(SDK_CHECK_TOOL, Subject { kind: "engine".into(), sha256: None, name: Some("android-sdk".into()) }, env)
@@ -190,6 +199,17 @@ fn engines_android_sdk_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         .coverage(coverage)
         .build()?;
     Ok(ToolOutput::evidence(e))
+}
+
+/// Whether `rel` (an AVD's `image.sysdir.1` value) is a safe relative path whose directory exists
+/// inside `sdk.root`.
+fn avd_system_image_present(sdk: &Sdk, rel: &str) -> bool {
+    use std::path::Component;
+    let p = std::path::Path::new(rel);
+    if rel.is_empty() || p.is_absolute() || p.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return false;
+    }
+    sdk.root.join(p).is_dir()
 }
 
 #[cfg(test)]
@@ -222,7 +242,7 @@ mod tests {
         fs::create_dir_all(t.path().join("Phone.avd")).unwrap();
         fs::write(
             t.path().join("Phone.avd").join("config.ini"),
-            "abi.type=x86_64\nhw.lcd.width=1080\nhw.lcd.height=2400\nhw.lcd.density=420\nhw.ramSize=2048\n",
+            "abi.type=x86_64\nhw.lcd.width=1080\nhw.lcd.height=2400\nhw.lcd.density=420\nhw.ramSize=2048\nimage.sysdir.1=system-images/android-37.0/google_apis/x86_64/\n",
         )
         .unwrap();
         t
@@ -348,5 +368,33 @@ mod tests {
         let codes: Vec<&str> = v["limitations"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
         assert!(codes.contains(&"truncated"), "{codes:?}");
         assert_eq!(v["coverage"]["status"], "partial", "truncated SDK/AVD check must report partial coverage: {v}");
+    }
+
+    #[test]
+    fn can_emulate_requires_installed_system_image_and_sdk_read_error_marks_partial() {
+        let sdk = sdk();
+        let emu_exe = if cfg!(windows) { "emulator.exe" } else { "emulator" };
+        fs::write(sdk.path().join("emulator").join(emu_exe), b"stand-in").unwrap();
+
+        // AVD pointing at a missing system image must not report can_emulate=true.
+        let avds_missing_img = tempfile::tempdir().unwrap();
+        fs::write(avds_missing_img.path().join("Phone.ini"), "target=android-99\n").unwrap();
+        fs::create_dir_all(avds_missing_img.path().join("Phone.avd")).unwrap();
+        fs::write(
+            avds_missing_img.path().join("Phone.avd").join("config.ini"),
+            "abi.type=x86_64\nimage.sysdir.1=system-images/android-99/google_apis/x86_64/\n",
+        )
+        .unwrap();
+        let e = Engine::new(crate::testing::session());
+        let v = call(&e, SDK_CHECK_TOOL, json!({"sdk_root": sdk.path(), "avd_home": avds_missing_img.path()}));
+        assert_eq!(v["result"]["can_emulate"], false, "missing system image must keep can_emulate false");
+
+        // Unreadable SDK package folder surfaces sdk_dir_unreadable and partial coverage.
+        fs::remove_dir_all(sdk.path().join("build-tools")).unwrap();
+        fs::write(sdk.path().join("build-tools"), b"not-a-dir").unwrap();
+        let v2 = call(&e, SDK_CHECK_TOOL, json!({"sdk_root": sdk.path(), "avd_home": avds_missing_img.path()}));
+        let codes: Vec<&str> = v2["limitations"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
+        assert!(codes.contains(&"sdk_dir_unreadable"), "{codes:?}");
+        assert_eq!(v2["coverage"]["status"], "partial");
     }
 }

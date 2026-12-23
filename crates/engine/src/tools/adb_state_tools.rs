@@ -80,7 +80,17 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "The device's activity listing exceeded the output capture limit; the foreground activity may be missing.",
         ));
     }
+    let activity_recognized = !stack.tasks.is_empty()
+        || stack.resumed.is_some()
+        || text.contains("ACTIVITY MANAGER ACTIVITIES")
+        || text.contains("Display #")
+        || text.contains("Task{")
+        || text.contains("mResumedActivity")
+        || text.contains("topResumedActivity");
     if stack.tasks.is_empty() {
+        if !activity_recognized {
+            partial = true;
+        }
         lims.push(Limitation::new(
             "no_tasks_read",
             "No task was read from the device's listing; its format may differ from the Android versions this reads (checked on Android 17).",
@@ -93,7 +103,7 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             format!("Lists were cut at {} tasks of {} activities.", android_state::MAX_TASKS, android_state::MAX_ACTIVITIES),
         ));
     }
-    let activity_incomplete = !out.success || activity_timed_out || out.stdout_truncated || stack.truncated;
+    let activity_incomplete = !out.success || activity_timed_out || out.stdout_truncated || stack.truncated || !activity_recognized;
 
     let package = asked.clone().or_else(|| stack.resumed.as_ref().map(|r| r.package.clone()));
     let mut app = Value::Null;
@@ -109,6 +119,7 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
                 }
                 (r, p)
             }
+            Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
             Err(err) => {
                 partial = true;
                 lims.push(Limitation::new("pidof_failed", format!("Could not check whether {pkg} is running: {}", err.message)));
@@ -140,6 +151,7 @@ fn adb_app_state_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
                     (perms, Some(found), false)
                 }
             }
+            Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
             Err(err) => {
                 lims.push(Limitation::new("package_dump_failed", format!("Could not read the package listing for {pkg}: {}", err.message)));
                 (android_state::Permissions::default(), None, true)

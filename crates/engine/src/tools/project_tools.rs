@@ -939,8 +939,20 @@ fn project_play(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
             }
             player
         }
-        // Nothing found: this computer's player says what's missing, as Play always has.
-        None => found_player.unwrap_or(&crate::play::Computer),
+        // When automatic detection finds no desktop or Android build, check if the Android APK scan
+        // was inconclusive (truncated or unreadable) so we surface that error instead of falling
+        // back to Computer's generic "nothing built" error.
+        None => match found_player {
+            Some(p) => p,
+            None => {
+                let apk_scan = crate::outputs::find_debug_apk(&app);
+                if apk_scan.truncated || apk_scan.read_failed {
+                    &crate::play::Android as &dyn crate::play::Player
+                } else {
+                    &crate::play::Computer as &dyn crate::play::Player
+                }
+            }
+        },
     };
     let req = crate::play::PlayRequest { another: p.another, device: p.device, no_window: p.no_window };
     let mut out = player.play(ctx, &ws, &req)?;

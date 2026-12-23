@@ -124,7 +124,10 @@ impl Player for Android {
             return Err(ToolError::new(ErrorCode::NotFound, "No debug APK was built yet in app/.")
                 .with_remediation("Build it with the stack's own build so it lands under build/outputs/…/debug/ (a rebuild does)."));
         };
-        let bytes = std::fs::read(&apk).map_err(|e| ToolError::io(apk.display(), e))?;
+        // Stage one private APK copy before reading its manifest so manifest parsing, digest
+        // reporting, and `install_apk` all operate on the exact same immutable bytes.
+        let staged = adb_tools::stage_apk_copy(&apk, &ctx.session.config_dir().join("tmp"), &ctx.cancel)?;
+        let bytes = std::fs::read(&staged.path).map_err(|e| ToolError::io(staged.path.display(), e))?;
         let Some(package) = crate::outputs::apk_package(&bytes) else {
             return Err(ToolError::new(ErrorCode::NotFound, format!("{} has no readable AndroidManifest.xml naming a package.", apk.display())));
         };
@@ -139,11 +142,15 @@ impl Player for Android {
         let mut started = false;
         let (serial, avd, how) = match chosen.choice {
             Choice::Use { serial, avd: Some(name), how } if !req.no_window && emulator_tools::started_headless(ctx, &serial, &name) => {
-                // Started by a check where nobody can see it: start it again with a window.
+                // Started by a check where nobody can see it: verify it is still our headless
+                // instance before stopping it so a successor reusing the serial is never killed.
                 ctx.report(None, format!("{name} is running without a window; starting it again with one…"));
-                emulator_tools::stop_emulator(ctx, &serial)?;
-                restarted = true;
-                (start_device(ctx, &name, false)?, Some(name), how)
+                if emulator_tools::stop_verified_headless(ctx, &serial, &name)? {
+                    restarted = true;
+                    (start_device(ctx, &name, false)?, Some(name), how)
+                } else {
+                    (serial, Some(name), how)
+                }
             }
             Choice::Use { serial, avd, how } => (serial, avd, how),
             Choice::Start { avd, how } => {
@@ -159,8 +166,11 @@ impl Player for Android {
         };
 
         let adb = adb_tools::adb_for(ctx)?;
+        let pre_install_apk_sha256 = adb_tools::installed_apk_sha256(&adb, &serial, &package);
+        let installed_apk_sha256 = staged.sha256.clone();
         ctx.report(None, format!("Installing {package} on {serial}…"));
-        let installed = adb_tools::install_apk(&adb, &serial, &apk, true)?;
+        let installed = adb_tools::install_apk(&adb, &serial, &staged.path, true)?;
+        drop(staged);
         adb_tools::launch_package(&adb, &serial, &package)?;
         Ok(serde_json::json!({
             "serial": serial,
@@ -172,6 +182,8 @@ impl Player for Android {
             "no_window": req.no_window,
             "package": package,
             "apk": apk.display().to_string(),
+            "pre_install_apk_sha256": pre_install_apk_sha256,
+            "installed_apk_sha256": installed_apk_sha256,
             "installed": true,
             "started": true,
             "install_output": installed,
@@ -326,5 +338,18 @@ mod tests {
         assert_eq!(e.code, ErrorCode::BadInput);
         assert!(e.message.contains("computer"), "{}", e.message);
         assert_eq!(e.details.unwrap()["players"][0], "computer");
+    }
+
+    #[test]
+    fn headless_emulators_registry_is_shared_between_app_and_run_engines() {
+        let app = crate::Engine::shared(crate::testing::session(), Vec::new());
+        let run = app.for_a_run(crate::testing::session);
+        let a = app.session().ext.get::<crate::tools::emulator_tools::HeadlessEmulators>().expect("app engine has headless registry");
+        let b = run.session().ext.get::<crate::tools::emulator_tools::HeadlessEmulators>().expect("run engine has headless registry");
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "for_a_run must share HeadlessEmulators with the app engine");
+        let _hold = app.session();
+        let run_busy = app.for_a_run(crate::testing::session);
+        let c = run_busy.session().ext.get::<crate::tools::emulator_tools::HeadlessEmulators>().expect("busy run engine has headless registry");
+        assert!(std::sync::Arc::ptr_eq(&a, &c), "busy for_a_run fallback must still share HeadlessEmulators");
     }
 }

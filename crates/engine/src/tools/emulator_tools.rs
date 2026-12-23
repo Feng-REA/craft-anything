@@ -256,9 +256,10 @@ struct HeadlessRecord {
     launched: Launched,
 }
 
-/// The emulators this session started without a window (and hasn't stopped), keyed by serial.
+/// The emulators this session (and its run engines) started without a window and hasn't stopped,
+/// keyed by serial.
 #[derive(Default)]
-struct HeadlessEmulators(Mutex<HashMap<String, HeadlessRecord>>);
+pub(crate) struct HeadlessEmulators(Mutex<HashMap<String, HeadlessRecord>>);
 
 fn headless(ctx: &mut Ctx<'_>) -> Arc<HeadlessEmulators> {
     match ctx.session.ext.get::<HeadlessEmulators>() {
@@ -322,6 +323,58 @@ pub(crate) fn started_headless(ctx: &mut Ctx<'_>, serial: &str, expected_avd: &s
         // treat it as ours while our exact launcher child is still alive.
         None => true,
     }
+}
+
+/// Verify that `serial` (running `expected_avd`) is still the exact headless emulator instance
+/// launched by this engine family and stop ONLY that instance. Returns `Ok(true)` if our verified
+/// headless instance was stopped, or `Ok(false)` if it had already exited or been replaced by a
+/// different instance (leaving any successor untouched).
+pub(crate) fn stop_verified_headless(ctx: &mut Ctx<'_>, serial: &str, expected_avd: &str) -> Result<bool, ToolError> {
+    if !started_headless(ctx, serial, expected_avd) {
+        return Ok(false);
+    }
+    let reg = headless(ctx);
+    let rec = {
+        let mut map = reg.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(r) = map.remove(serial) else {
+            return Ok(false);
+        };
+        if r.avd_name != expected_avd {
+            return Ok(false);
+        }
+        r
+    };
+    let adb = quick_adb(ctx).ok_or_else(adb_missing)?;
+    let started = Instant::now();
+    let deadline = started + STOP_WAIT;
+    match rec.boot_id {
+        Some(ref expected_id) => {
+            // Re-verify boot_id immediately before issuing `emu kill` so a successor reusing
+            // `serial` between `started_headless` and stop is never killed.
+            if emulator_boot_id(&adb, serial).as_deref() != Some(expected_id.as_str()) {
+                return Ok(false);
+            }
+            let _ = adb.targeted(serial, ["emu", "kill"]);
+            rec.launched.stop();
+        }
+        None => {
+            // Without a recorded boot_id, stop only our own launcher child handle directly rather
+            // than sending `emu kill` to whatever process may now own `serial`.
+            if rec.launched.ended().is_some() {
+                return Ok(false);
+            }
+            rec.launched.stop();
+        }
+    }
+    let gone = wait_until_gone(ctx, &adb, serial, deadline)?;
+    if !gone {
+        return Err(ToolError::new(
+            ErrorCode::ProgramFailed,
+            format!("{serial} was asked to shut down so it could reopen with a window, but adb still lists it after {} s.", STOP_WAIT.as_secs()),
+        )
+        .with_remediation("Close the emulator's window, or try again in a moment."));
+    }
+    Ok(true)
 }
 
 /// What adb and the SDK see now, for choosing a device: every attached device, the virtual device

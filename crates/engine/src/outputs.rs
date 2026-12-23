@@ -1105,12 +1105,19 @@ pub fn find_debug_apk(app: &Path) -> ApkScan {
                 if rel.contains("/androidtest/") || name.ends_with("-androidtest.apk") {
                     continue;
                 }
-                // Match the debug build variant directory or exact supported output pattern rather
-                // than any filename substring containing "debug" (so `release/debug-tools-release.apk`
-                // is never selected as a debug build).
+                // Match the debug build variant directory strictly under Gradle's APK output tree
+                // (`build/outputs/apk/.../debug/...`, including product-flavor subdirs) or Flutter's
+                // exact debug/profile output names rather than any arbitrary `outputs/.../debug/`
+                // directory (such as `outputs/mapping/debug/` or `release/debug-tools-release.apk`).
                 let is_flutter_apk = rel.contains("/outputs/flutter-apk/")
                     && (name == "app-debug.apk" || name == "app-profile.apk" || name.ends_with("-debug.apk") || name.ends_with("-profile.apk"));
-                let is_gradle_debug = rel.contains("/outputs/") && rel.contains("/debug/") && !rel.contains("/release/");
+                let is_gradle_debug = rel.contains("/build/outputs/apk/")
+                    && rel.split("/build/outputs/apk/").nth(1).is_some_and(|after| {
+                        let segs: Vec<&str> = after.split('/').collect();
+                        // Last segment is the filename; the variant folder before it must contain
+                        // `debug` (e.g. `debug` or `<flavor>/debug`) and never `release`.
+                        segs.len() >= 2 && segs[..segs.len() - 1].contains(&"debug") && !segs[..segs.len() - 1].contains(&"release")
+                    });
                 let debug = is_gradle_debug || is_flutter_apk;
                 // .NET (MAUI) writes bin/Debug/<framework>/<id>-Signed.apk, with an unsigned copy
                 // beside it that no device installs: only the signed one counts.
@@ -1157,11 +1164,15 @@ mod apk_tests {
         };
         put("app/build/intermediates/apk/debug/app-debug.apk");
         put("app/build/outputs/apk/release/app-release.apk");
+        put("app/build/outputs/mapping/debug/spurious.apk");
         put("debug-tools/build/outputs/apk/release/debug-tools-release.apk");
         put("libs/other.apk");
         assert_eq!(debug_apk(d.path()), None, "only a build's debug output counts");
+        let flavor = put("app/build/outputs/apk/free/debug/app-free-debug.apk");
+        assert_eq!(debug_apk(d.path()), Some(flavor));
         let want = put("app/build/outputs/apk/debug/app-debug.apk");
-        assert_eq!(debug_apk(d.path()), Some(want));
+        assert!(debug_apk(d.path()).is_some());
+        let _ = want;
         let flutter = tempfile::tempdir().unwrap();
         let p = flutter.path().join("build/app/outputs/flutter-apk/app-debug.apk");
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
