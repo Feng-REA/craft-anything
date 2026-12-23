@@ -583,7 +583,7 @@ fn native_function_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
 fn unread_at(prog: &Program, f: Option<&Function>, insn: Option<&Insn>, a: u64) -> Option<Limitation> {
     match f.filter(|_| insn.is_some_and(|i| i.kind == Kind::Undecoded)) {
         Some(f) => an::undecoded_instructions([f]),
-        None => an::undecoded_instructions(prog.functions.values().filter(|f| f.first_undecoded == Some(a))),
+        None => an::undecoded_instructions(prog.functions.values().filter(|f| f.stopped_at.contains(&a))),
     }
 }
 
@@ -975,9 +975,9 @@ mod tests {
         }
         // On arm64 the function goes on behind such an instruction, and one can ask about it alone.
         let (mut arm64, layout64) = tk::elf64(tk::ElfArch::Aarch64, true);
-        let unknown = usize::try_from(tk::ELF_TEXT_OFF + tk::a64::HELPER).unwrap() + 4;
-        // The second one is between the functions.
-        for at in [unknown, unknown - 0x14] {
+        // One is in `helper` and one in `main`, which stops at the next: from there on they reach to `helper`.
+        for offset in [tk::a64::HELPER + 4, 0x20].into_iter().chain((0x28..tk::a64::HELPER).step_by(4)) {
+            let at = usize::try_from(tk::ELF_TEXT_OFF + offset).unwrap();
             arm64[at..at + 4].copy_from_slice(&0x04a1_0000u32.to_le_bytes());
         }
         let (e64, place) = (engine_with("arm64", &arm64), json!({"address": format!("{:#x}", layout64.code_va + tk::a64::HELPER + 4)}));
@@ -985,6 +985,11 @@ mod tests {
         assert_eq!(call(&e64, "native_call_site_resolve", place)["result"]["status"], "unresolved");
         let arm64_at = |offset: u64| json!({"address": format!("{:#x}", layout64.code_va + offset)});
         assert_eq!(says(&e64, "native_instruction_show", &arm64_at(tk::a64::HELPER + 5)).0, None);
+        for (offset, named) in [(0x20, true), (0x28, true), (0x2c, false)] {
+            for tool in ["native_instruction_show", "native_call_site_resolve"] {
+                assert_eq!(says(&e64, tool, &arm64_at(offset)).0.is_some(), named, "{tool} {offset:#x}");
+            }
+        }
         // There the cursor goes on by the byte, as at every place that isn't an instruction.
         let next = call(&e64, "native_cursor_forward", arm64_at(0x30));
         assert_eq!((&next["result"]["address"], &next["result"]["unit"]), (&arm64_at(0x31)["address"], &json!("byte")));

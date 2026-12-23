@@ -129,6 +129,9 @@ pub struct Function {
     pub undecoded: u32,
     #[serde(with = "hex_addr::opt")]
     pub first_undecoded: Option<u64>,
+    /// Those of them where reading stopped: they aren't in the body.
+    #[serde(skip)]
+    pub stopped_at: Vec<u64>,
     #[serde(with = "hex_addr")]
     pub end: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1280,6 +1283,7 @@ fn build_function(entry: u64, src: &'static str, sc: Scan, xref_room: usize) -> 
         insn_count: sc.insns.len() as u32,
         undecoded: sc.undecoded.len() as u32,
         first_undecoded: sc.undecoded.first().copied(),
+        stopped_at: sc.undecoded.iter().filter(|a| !sc.insns.contains_key(a)).copied().collect(),
         blocks,
         calls: sc.calls,
         end,
