@@ -102,6 +102,9 @@ fn an_instruction_under_a_condition_keeps_what_it_does() {
     // The same with mov r1, #3 before the return: r1 no longer says it.
     let (_, _, text) = analyze(Mode::A32, a32(&[0xe350_0000, 0xe3b0_1001, 0xe3a0_1003, 0x012f_ff1e, 0xe3a0_0002, 0xe12f_ff1e]));
     assert!(text.contains("if (/* Eq */ flags) return r0;"), "{text}");
+    // cmp r0, #0; blx r3; bxeq lr; mov r0, #2; bx lr: the flags are those the function called leaves.
+    let (_, _, text) = analyze(Mode::A32, a32(&[0xe350_0000, 0xe12f_ff33, 0x012f_ff1e, 0xe3a0_0002, 0xe12f_ff1e]));
+    assert!(text.contains("if (/* Eq */ flags) return r0;"), "{text}");
     // cmp r0, #0; strne r0, [r1]; bx lr
     let code = a32(&[0xe350_0000, 0x1581_0000, 0xe12f_ff1e]);
     let mut bin = Binary::raw(Arch::Arm, BASE, code.len() as u64, 0);
@@ -223,13 +226,14 @@ fn a_branch_does_not_name_a_comparison_that_may_have_been_skipped() {
         let (_, _, text) = analyze(Mode::A32, a32(&[&[compare, 0x0a00_0001][..], &ends].concat()));
         assert!(text.contains(&format!("after {name} */ flags")), "{text}");
     }
-    // One that sets the flags stands between: movs r1, #1; muls r1, r2, r3; msr apsr_nzcvq, r0; adds r1, r1, r2.
+    // One that sets the flags stands between: movs r1, #1; muls r1, r2, r3; msr apsr_nzcvq, r0; adds r1, r1, r2; bl f.
     for (setter, branch, says) in [
         (0xe3b0_1001, 0x0a00_0001, "(r1 == 0)"),
         (0xe011_0392, 0x2a00_0001, "/* AboveEq after muls */"),
         (0xe011_0392, 0x5a00_0001, "(r1 >= 0)"),
         (0xe128_f000, 0x0a00_0001, "/* Eq after msr */"),
         (0xe091_1002, 0x2a00_0001, "/* AboveEq after adds */"),
+        (0xebff_fffd, 0x9a00_0001, "/* BelowEq */ flags"),
     ] {
         let (_, _, text) = analyze(Mode::A32, a32(&[&[0xe350_0000, setter, branch][..], &ends].concat()));
         let says_not = says.replace("==", "!=").replace(">=", "<");

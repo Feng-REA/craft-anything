@@ -809,6 +809,10 @@ impl Lifter<'_> {
                     defs.clear();
                     read_after_set.clear();
                     consts.clear();
+                    // Also the flags, and ARM's helpers that compare floating-point numbers answer in them.
+                    if arm {
+                        flag_src = None;
+                    }
                 }
                 (_, Flow::Return) => {
                     stmt = Some(if self.ret_reg.is_empty() { "return;".into() } else { format!("return {};", self.ret_reg) });
