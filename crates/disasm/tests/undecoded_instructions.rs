@@ -230,3 +230,19 @@ fn pseudo_c_moves_nothing_past_an_instruction_it_does_not_know() {
     let set = text.find("r0 = 5;").expect(&text);
     assert!(set < text.find("0xee000a10").expect(&text) && text.contains("f_10(r0)"), "{text}");
 }
+
+#[test]
+fn what_a_call_returns_is_kept_for_an_instruction_the_decoder_does_not_know() {
+    // bl f; vmov s0, r0; mov r0, #0; bx lr, then the same without the `vmov`, and arm64 with `add z0.s, z0.s, z1.s`
+    let call = |words: &[u32]| a32(&[words, &[0; 4], &[0xe12f_ff1e]].concat());
+    let cases = [
+        (Mode::A32, call(&[0xeb00_0006, 0xee00_0a10, 0xe3a0_0000, 0xe12f_ff1e]), 0x20, "r0 = f_20();"),
+        (Mode::A32, call(&[0xeb00_0005, 0xe3a0_0000, 0xe12f_ff1e]), 0x1c, "    f_1c();"),
+        (Mode::A64, call(&[0x9400_0008, 0x04a1_0000, 0xd280_0000, 0xd65f_03c0]), 0x20, "x0 = f_20();"),
+    ];
+    for (mode, code, callee, shown) in cases {
+        let (img, prog) = analyze(mode, code, &[callee]);
+        let text = pseudo::lift(&img, &prog, &prog.functions[&BASE], &|_| None).text;
+        assert!(text.contains(shown), "{text}");
+    }
+}

@@ -774,7 +774,8 @@ impl Lifter<'_> {
                         .take(6)
                         .take_while(|n| !matches!(n.flow, Flow::Call { .. } | Flow::IndirectCall { .. }))
                         .find_map(|n| {
-                            let r = n.reads.iter().any(|x| *x == self.ret_canon());
+                            // An instruction we can't read may use it.
+                            let r = n.kind == Kind::Undecoded || n.reads.iter().any(|x| *x == self.ret_canon());
                             let w = n.writes.iter().any(|x| *x == self.ret_canon());
                             if r {
                                 Some(true)
