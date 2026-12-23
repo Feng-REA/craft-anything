@@ -1042,6 +1042,27 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// Where `path` leads from the folder `at`, whether or not there is something: links are followed from
+/// the front, as the system does, so that `..` behind one goes up from where it leads.
+fn follow(mut at: PathBuf, path: &Path) -> Option<PathBuf> {
+    let parts = |p: &Path| -> Vec<_> { p.components().rev().map(|c| c.as_os_str().to_os_string()).collect() };
+    let mut rest = parts(path);
+    // Links can go round in circles. macOS opens no path of 1,024 bytes or more.
+    for _ in 0..1024 {
+        let Some(part) = rest.pop() else { return Some(at) };
+        if part == ".." {
+            at.pop();
+        } else if part != "." {
+            at.push(part);
+            if let Ok(to) = std::fs::read_link(&at) {
+                at.pop();
+                rest.extend(parts(&to));
+            }
+        }
+    }
+    None
+}
+
 fn is_system(path: &Path) -> bool {
     ["/usr/lib", "/System", "/Library/Apple"].iter().any(|folder| path.starts_with(folder))
 }
@@ -1078,6 +1099,8 @@ struct Resolver<'a> {
     bundle: PathBuf,
     bundle_canon: PathBuf,
     roots: Vec<PathBuf>,
+    /// The bundle and the roots, as given, and where that leads.
+    bases: Vec<(PathBuf, PathBuf)>,
     arch: Option<&'a str>,
     max_images: usize,
     bytes_read: u64,
@@ -1104,14 +1127,12 @@ impl Resolver<'_> {
         self.roots.iter().find_map(|r| canon.strip_prefix(std::fs::canonicalize(r).ok()?).ok().map(|rel| r.join(rel)))
     }
 
-    /// `path` below the root that holds it, which may have been given under another name of the same
-    /// folder: `/tmp` is `/private/tmp`.
-    fn in_root(&self, path: &Path) -> Option<PathBuf> {
-        if self.roots.iter().any(|r| path.starts_with(r)) {
-            return Some(path.to_path_buf());
-        }
-        let (folder, real) = path.ancestors().skip(1).find_map(|a| Some((a, std::fs::canonicalize(a).ok()?)))?;
-        self.inside(&real.join(path.strip_prefix(folder).ok()?))
+    /// Where `path` leads ([`follow`]): below the bundle or a root, as that was given, or else outside.
+    fn leads_to(&self, path: &Path) -> Option<Result<PathBuf, PathBuf>> {
+        let known = self.bases.iter().find_map(|(given, real)| Some((real.clone(), path.strip_prefix(given).ok()?)));
+        let (at, rest) = known.unwrap_or((PathBuf::new(), path));
+        let to = follow(at, rest)?;
+        Some(self.bases.iter().find_map(|(given, real)| Some(given.join(to.strip_prefix(real).ok()?))).ok_or(to))
     }
 
     /// Look for a file. It is found under its real path, which `@loader_path` in it starts from.
@@ -1122,24 +1143,12 @@ impl Resolver<'_> {
                 Some(real) => Probe::Found(real),
                 None => Probe::Escapes(c),
             },
-            Err(_) => self.leaves(cand).map_or(Probe::Absent, Probe::Escapes),
+            // A link on the way can lead out of the bundle to something that isn't on this computer.
+            Err(_) => match self.leads_to(cand) {
+                Some(Err(to)) => Probe::Escapes(to),
+                _ => Probe::Absent,
+            },
         }
-    }
-
-    /// Where a missing file is looked for when a link on the way to it leads out of the bundle. What
-    /// it leads to needn't be on this computer.
-    fn leaves(&self, cand: &Path) -> Option<PathBuf> {
-        let mut path = cand.to_path_buf();
-        // As many links as macOS follows, and far more folders than a bundle has inside each other.
-        for _ in 0..32 {
-            let Some(base) = std::iter::once(&self.bundle).chain(&self.roots).find(|b| path.starts_with(b)) else { return Some(path) };
-            // The outermost link first: what those behind it lead to depends on where it leads.
-            let links = path.ancestors().take(64).take_while(|a| a != base).filter_map(|a| Some((a, std::fs::read_link(a).ok()?)));
-            let (link, to) = links.last()?;
-            path = normalize(&link.parent()?.join(to).join(path.strip_prefix(link).ok()?));
-            path = self.inside(&path).unwrap_or(path);
-        }
-        None
     }
 
     fn load(&mut self, path: &Path, want: Option<&str>) -> Result<Img, String> {
@@ -1174,27 +1183,25 @@ impl Resolver<'_> {
         }
     }
 
-    /// The places to look for `path`, and what is there. Only the bundle and the roots are read; a
-    /// path as the program names it (`absolute`) is also looked up below each root.
+    /// The places to look for a path, as it is spelled, and what is there. Only the bundle and the roots
+    /// are read; a path as the program names it (`absolute`) is also looked up below each root.
     fn places(&self, spelled: &Path, absolute: bool) -> Vec<(PathBuf, Probe)> {
         let path = normalize(spelled);
-        let in_bundle = path.starts_with(&self.bundle);
-        let mut places = Vec::new();
-        let mut found = Vec::new();
-        if in_bundle {
-            // `..` behind a link goes up from where the link leads.
-            places.push((path.clone(), self.probe(spelled)));
-        } else if !absolute {
-            found.extend(self.in_root(&path));
-        }
+        // By its text, or by its links: `..` behind one can lead out of the bundle, and into it.
+        let real = if path.starts_with(&self.bundle) { None } else { self.leads_to(spelled).and_then(Result::ok) };
+        let below = |base: &PathBuf| [Some(&path), real.as_ref()].into_iter().flatten().find(|p| p.starts_with(base)).cloned();
+        let in_bundle = below(&self.bundle);
+        let given = in_bundle.clone().or_else(|| if absolute { None } else { self.roots.iter().find_map(below) });
+        let mut places: Vec<_> = given.into_iter().map(|p| (p, self.probe(spelled))).collect();
         if absolute {
             let stripped = path.strip_prefix("/").unwrap_or(&path);
-            found.extend(self.roots.iter().map(|r| normalize(&r.join(stripped))));
+            // (`/..` is `/`)
+            let named = spelled.strip_prefix("/").ok().filter(|n| normalize(&Path::new("root").join(n)).starts_with("root")).unwrap_or(stripped);
+            places.extend(self.roots.iter().map(|r| (r.join(stripped), self.probe(&r.join(named)))));
         }
-        places.extend(found.into_iter().map(|c| (c.clone(), self.probe(&c))));
         // The system's own libraries are seldom files, so a root without one doesn't settle it. macOS
         // opens no path of 1,024 bytes or more.
-        if !in_bundle
+        if in_bundle.is_none()
             && (places.is_empty() || is_system(&path))
             && path.as_os_str().len() < 1024
             && let Some(outcome) = outside(&path)
@@ -1380,7 +1387,9 @@ fn apple_dylibs_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         let plain = normalize(&root) == root;
         roots.push(if plain { root } else { std::fs::canonicalize(&root).map_err(|e| ToolError::invalid(format!("can't open the roots entry {r}: {e}")))? });
     }
-    let mut res = Resolver { bundle: bundle.clone(), bundle_canon, roots, arch: p.architecture.map(DyldArch::name), max_images: p.max_images, bytes_read: 0 };
+    let bases = std::iter::once(&bundle).chain(&roots).map(|given| (given.clone(), follow(PathBuf::new(), given).unwrap_or_else(|| given.clone()))).collect();
+    let arch = p.architecture.map(DyldArch::name);
+    let mut res = Resolver { bundle: bundle.clone(), bundle_canon, roots, bases, arch, max_images: p.max_images, bytes_read: 0 };
     // A framework's program is usually given through its links; the loader works from the real file.
     let main_exe = std::fs::canonicalize(&main_exe).ok().and_then(|real| res.inside(&real)).unwrap_or(main_exe);
     let mut t = Trace::default();
@@ -1942,31 +1951,55 @@ mod tests {
         }
     }
 
-    /// `..` behind a link goes up from where the link leads, so a path in the bundle can end outside.
+    /// `..` behind a link goes up from where the link leads, so a path in the bundle can end outside,
+    /// and one that seems to leave the bundle can stay in it.
     #[cfg(unix)]
     #[test]
     fn a_library_named_through_a_link_and_back_up_is_looked_for_behind_the_link() {
+        use std::os::unix::fs::symlink;
         let e = Engine::new(crate::testing::session());
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("Up.app");
         let full = format!("{}/Contents/Frameworks/Folder/../Kit.dylib", app.display());
-        let names = [&full, "@executable_path/../Frameworks/Folder/../Kit.dylib", "@rpath/Folder/../Kit.dylib", "@rpath/Kit.dylib"];
-        let mut main = vec![fx::lc_rpath("@executable_path/../Frameworks")];
+        let names = [
+            // `Again` leads to `Folder`, and that out of the bundle.
+            &full,
+            "@executable_path/../Frameworks/Folder/../Kit.dylib",
+            "@rpath/Folder/../Kit.dylib",
+            "@rpath/Again/../Kit.dylib",
+            "@rpath/Kit.dylib",
+            // Three folders inside each other, in `Contents`.
+            "@executable_path/../Frameworks/Deep/../../../../Top.dylib",
+            "@executable_path/../Frameworks/Deep/../../../../Gone.dylib",
+            "@executable_path/../Frameworks/Circle/Kit.dylib",
+            "/opt/Link/../Far.dylib",
+            "/../opt/kit/Far.dylib",
+        ];
+        let mut main = vec![fx::lc_rpath("@executable_path/../Frameworks"), fx::lc_rpath("/usr/lib/swift")];
         main.extend(names.map(|name| fx::lc_dylib(0xc, name)));
-        app_with(&app, &main, &[("Frameworks/Kit.dylib", 6, vec![])]);
-        let other = dir.path().join("Other");
-        std::fs::create_dir_all(other.join("Folder")).unwrap();
-        std::os::unix::fs::symlink(other.join("Folder"), app.join("Contents/Frameworks/Folder")).unwrap();
+        app_with(&app, &main, &[("Frameworks/Kit.dylib", 6, vec![]), ("../Top.dylib", 6, vec![])]);
+        let (other, root) = (dir.path().join("Other"), dir.path().join("root"));
+        for folder in [other.join("Folder"), app.join("Contents/1/2/3"), root.join("opt/kit/lib")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let library = fx::macho_min(fx::CPU_ARM64, 6, &[], &[]);
+        std::fs::write(root.join("opt/kit/Far.dylib"), &library).unwrap();
+        symlink("kit/lib", root.join("opt/Link")).unwrap();
+        for (name, to) in [("Again", "Folder"), ("Folder", other.join("Folder").to_str().unwrap()), ("Deep", "../1/2/3"), ("Circle", "Circle")] {
+            symlink(to, app.join("Contents/Frameworks").join(name)).unwrap();
+        }
         for there in [false, true] {
             if there {
-                std::fs::write(other.join("Kit.dylib"), fx::macho_min(fx::CPU_ARM64, 6, &[], &[])).unwrap();
+                std::fs::write(other.join("Kit.dylib"), &library).unwrap();
             }
-            let r = call(&e, "apple_dylibs_resolve", json!({"path": app}));
+            let r = call(&e, "apple_dylibs_resolve", json!({"path": app, "roots": [root]}));
             let libraries = r["result"]["images"][0]["dependencies"].as_array().unwrap();
             let outcomes: Vec<_> = libraries.iter().map(|d| d["outcome"].as_str().unwrap()).collect();
-            assert_eq!(outcomes, ["unresolved", "unresolved", "unresolved", "resolved"], "{r}");
+            assert_eq!(outcomes[..4], ["unresolved"; 4], "{r}");
+            assert_eq!(outcomes[4..], ["resolved", "resolved", "unresolved", "unresolved", "resolved", "resolved"], "{r}");
+            assert_eq!(libraries[5]["candidates"], json!([{"path": "Top.dylib", "status": "present"}]));
             let targets: Vec<_> = r["result"]["findings"].as_array().unwrap().iter().map(|f| f["target"].as_str().unwrap()).collect();
-            assert!(targets.len() == 3 && targets.iter().all(|t| t.ends_with("/Other/Kit.dylib")), "{targets:?}");
+            assert!(targets.len() == 4 && targets.iter().all(|t| t.ends_with("/Other/Kit.dylib")), "{targets:?}");
         }
     }
 
