@@ -2179,6 +2179,9 @@ mod tests {
             let switch = image_base_switch_and_case(code, &[first, 0x1088, 0x1089, 0x108a], &[], &case);
             assert_eq!(switch, (vec![u64::from(first), 0x1088, 0x1089], unresolved), "{how}");
         }
+        // It is one jump, also when a case is missing as well.
+        let switch = image_base_switch_and_case(&check, &[0x1080, 0, 0x1089], &[], &[0xe9, 0x84, 0xff, 0xff, 0xff]);
+        assert_eq!(switch, (vec![0x1080], 1));
     }
 
     #[test]
@@ -2210,9 +2213,10 @@ mod tests {
         // cmp ecx, 3; ja: the fourth entry leads nowhere, so this isn't the whole table.
         let short = [&[0x83, 0xf9, 3], &JA[..], &load, &JUMP].concat();
         assert_eq!(image_base_switch(&short, &entries, &[]), [0x1080, 0x1081]);
-        // Nine bytes of `nop` instead: the table may as well have been read past its end. But a far entry isn't the end.
+        // Nine bytes of `nop` instead: the table may as well have been read past its end, so nothing says that a case is
+        // missing. But a far entry isn't the end.
         let unknown = [&[0x90; 9][..], &load, &JUMP].concat();
-        assert_eq!(image_base_switch(&unknown, &entries, &[]), [0x1080, 0x1081]);
+        assert_eq!(image_base_switch_and_case(&unknown, &entries, &[], &[]), (vec![0x1080, 0x1081], 0));
         assert_eq!(image_base_switch(&unknown, &[0x1080, 0x10d0, 0x1081, 0], &[]), [0x1080, 0x1081]);
     }
 
