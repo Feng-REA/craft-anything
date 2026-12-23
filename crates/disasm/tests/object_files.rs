@@ -240,6 +240,14 @@ fn an_address_we_cannot_tell_is_left_out() {
         assert!(says_what_is_missing(&p), "{branch:x}");
     }
 
+    // Such a jump is no switch, though a table with places in the code is read before it:
+    // lea rdx, [table]; movsxd rax, [rdx + rcx * 4]; jmp.
+    let code = [&[0x48, 0x8d, 0x15, 0, 0, 0, 0, 0x48, 0x63, 4, 0x8a], &[0xe9, 0, 0, 0, 0][..]].concat();
+    let entry = |at| to(2, at, 2, 1, i64::from(at) + 7);
+    let (_, p) = analyze(with_beta(&code, &[0; 8], &[to(1, 3, 2, 2, -4), entry(0), entry(4)]));
+    assert_eq!(callees(&p), [(None, false, false)]);
+    assert!(p.function_by_name("beta").unwrap().jump_tables.is_empty());
+
     // A place behind the start of `ext` that is added to a register, with a number where the address goes:
     // mov eax, [rdi + rsi * 4 + 16]; shl dword ptr [rdi + 16], 1; add dword ptr [rdi + 16], 5; ldr w0, [x8, 16].
     // Then one that is stored: mov dword ptr [rdi + 5], 16

@@ -174,11 +174,13 @@ impl Registry {
 
     /// The MCP `tools/list` entry for one tool.
     pub fn mcp_descriptor(&self, spec: &ToolSpec) -> Value {
+        let mut input_schema = self.input_schema(spec);
+        crate::tool::normalize_boolean_schemas(&mut input_schema);
         json!({
             "name": spec.id,
             "title": spec.title,
             "description": spec.summary,
-            "inputSchema": self.input_schema(spec),
+            "inputSchema": input_schema,
             "annotations": {
                 "title": spec.title,
                 "readOnlyHint": spec.effects.read_only_hint(),
@@ -216,6 +218,19 @@ mod tests {
                 assert!(value.is_object(), "{}.{property} schema must be an object, got {value}", spec.id);
             }
         }
+    }
+
+    #[test]
+    fn mcp_descriptor_normalizes_boolean_schemas_without_changing_the_stored_schema() {
+        let r = Registry::with_all_tools();
+        let spec = r.get("core_evidence_browse").unwrap();
+        let stored = r.input_schema(spec);
+        assert!(stored.to_string().contains("\"evidence\":true"), "stored schema keeps the original boolean node");
+
+        let descriptor = r.mcp_descriptor(spec);
+        assert_eq!(descriptor["inputSchema"]["$defs"]["RecordSource"]["oneOf"][1]["properties"]["evidence"], json!({}));
+        assert_eq!(r.input_schema(spec), stored, "descriptor normalization does not mutate the stored schema");
+        assert_eq!(descriptor["inputSchema"]["additionalProperties"], stored["additionalProperties"]);
     }
 
     #[test]

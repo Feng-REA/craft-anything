@@ -2,7 +2,7 @@
 //! instruction decoding.
 
 use crate::DisasmError;
-use crate::decode::{Flow, Insn, Kind, Mode, Op, UNRESOLVED, decode, displacement};
+use crate::decode::{Flow, Insn, Kind, Mode, Op, UNRESOLVED, decode, displacement, undecoded};
 use craft_anything_formats::relocatable::{Fixup, Holds};
 use craft_anything_formats::{Arch, Binary, Format, SymbolKind};
 use std::borrow::Cow;
@@ -141,11 +141,12 @@ impl Image {
         self.bin.is_mapped(va)
     }
 
-    /// Decode the instruction at `va`.
+    /// Decode the instruction at `va`. An ARM instruction the decoder doesn't know is one of
+    /// [`crate::Kind::Undecoded`], which keeps its place.
     pub fn decode(&self, va: u64, fmt: bool) -> Option<Insn> {
         let mode = self.mode?;
         let bytes = self.read_linked(va, mode.max_insn_len())?;
-        let mut insn = decode(mode, &bytes, va, fmt)?;
+        let mut insn = decode(mode, &bytes, va, fmt).or_else(|| undecoded(mode, &bytes, va))?;
         if self.bin.kind == "relocatable" {
             self.check_addresses(&mut insn);
         }
