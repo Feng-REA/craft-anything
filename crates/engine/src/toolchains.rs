@@ -74,7 +74,14 @@ struct Table {
 /// Built-in toolchains in detection order. A malformed catalogue is covered by a regression test.
 pub fn catalogue() -> &'static [Toolchain] {
     static TABLE: OnceLock<Table> = OnceLock::new();
-    &TABLE.get_or_init(|| toml::from_str(include_str!("toolchains.toml")).unwrap_or_default()).toolchain
+    &TABLE
+        .get_or_init(|| {
+            toml::from_str(include_str!("toolchains.toml")).unwrap_or_else(|error| {
+                log::error!("the built-in toolchain catalogue is malformed: {error}");
+                Table::default()
+            })
+        })
+        .toolchain
 }
 
 /// The first toolchain whose marker files exist in this folder.
@@ -163,13 +170,28 @@ impl Toolchain {
     /// Whether one of the files that name it is in `dir` (and any required `package.json`
     /// dependency is present).
     pub fn is_in(&self, dir: &Path) -> bool {
-        self.found_by.iter().any(|pattern| matching_files(dir, pattern, Scan::First).is_some_and(|f| !f.is_empty()))
-            && (self.uses.is_empty() || self.uses.iter().any(|d| crate::outputs::npm_dependencies(dir).contains(d)))
+        self.marker_in(dir).is_some()
     }
 
-    /// Whether `dir` is a script-only project of it: a fixed launch file such as `main.py`.
+    /// The first of the files that name it in `dir` (`go.mod`, `Notes.csproj`), when any required
+    /// `package.json` dependency is also present.
+    pub fn marker_in(&self, dir: &Path) -> Option<PathBuf> {
+        let marker = self.found_by.iter().filter_map(|pattern| matching_files(dir, pattern, Scan::First)).flatten().next()?;
+        if !self.uses.is_empty() && !self.uses.iter().any(|d| crate::outputs::npm_dependencies(dir).contains(d)) {
+            return None;
+        }
+        Some(marker)
+    }
+
+    /// Whether `dir` is a script-only project of it.
     pub fn has_entrypoint(&self, dir: &Path) -> bool {
-        self.standalone_entrypoints && self.launch.iter().any(|r| !r.file.contains('*') && dir.join(&r.file).is_file())
+        self.entrypoint_in(dir).is_some()
+    }
+
+    /// The fixed launch file that makes `dir` a script-only project of it, such as `main.py`.
+    pub fn entrypoint_in(&self, dir: &Path) -> Option<PathBuf> {
+        let mut fixed = self.launch.iter().filter(|r| self.standalone_entrypoints && !r.file.contains('*')).map(|r| dir.join(&r.file));
+        fixed.find(|file| file.is_file())
     }
 
     /// The files in `dir` that say a project is written with it: every match of its markers

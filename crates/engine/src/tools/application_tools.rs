@@ -1287,6 +1287,40 @@ mod tests {
         }
     }
 
+    /// A saved graph that holds one page of its modules is read again with the options it was made
+    /// with, so it compares, limitations included, like the one that holds them all.
+    #[test]
+    fn a_saved_page_of_a_graph_keeps_its_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let requests = (0..20).map(|n| format!("fetch('https://example.com/{n}');\n")).collect();
+        let main = "require('./a.js');\nrequire('./b.js');\n".to_string();
+        let files = [("package.json", r#"{"name":"app","main":"main.js"}"#.into()), ("main.js", main), ("a.js", String::new()), ("b.js", requests)];
+        let app = fx::write_files(&dir.path().join("app"), &files).unwrap();
+        let more = fx::write_files(&dir.path().join("more"), &[("c.js", String::new())]).unwrap();
+        let e = Engine::new(crate::testing::session());
+        for (options, modules) in [
+            (json!({"source_paths": [more]}), 4),
+            (json!({"max_file_bytes": 100}), 2),
+            (json!({"max_total_bytes": 100}), 2),
+            (json!({"max_files": 3}), 3),
+            (json!({"max_nodes": 16}), 3),
+        ] {
+            let map = |limit: usize| {
+                let mut p = options.clone();
+                p["input_path"] = json!(app);
+                p["limit"] = json!(limit);
+                call(&e, "js_app_map", p).unwrap()
+            };
+            let (page, all) = (map(1), map(100));
+            assert_eq!(all["result"]["modules_total"], modules, "{options}");
+            let d = call(&e, "app_graphs_compare", json!({"left": retained(&page), "right": retained(&all)})).unwrap();
+            assert_eq!(d["params"]["left"], d["params"]["right"], "{options}");
+            let limitations =
+                |side: &str| -> Vec<&str> { d["limitations"].as_array().unwrap().iter().filter_map(|l| l["message"].as_str()?.strip_prefix(side)).collect() };
+            assert_eq!(limitations("left: "), limitations("right: "), "{options}");
+        }
+    }
+
     /// A comparison whose channel list is cut reports complete totals and partial coverage.
     #[test]
     fn app_graph_comparison_discloses_capped_rows() {

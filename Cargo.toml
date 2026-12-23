@@ -73,8 +73,6 @@ egui_kittest = "0.37"
 rfd = "0.17"
 # Pictures pasted from the clipboard, including native Wayland sessions.
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
-rayon = "1"
-proptest = "1"
 # JavaScript (pure Rust, wasm-safe)
 oxc_allocator = "0.153"
 oxc_ast = "0.153"
@@ -112,8 +110,17 @@ opt-level = 2
 debug = false
 
 [profile.dev]
-opt-level = 1
+opt-level = 0
 debug = "line-tables-only"
+
+# Keep JS parser crate at opt-level = 1 to preserve its bounded PARSE_STACK thread budget.
+[profile.dev.package.craft-anything-js]
+opt-level = 1
+
+# Keep the evidence crate at opt-level = 1: at opt-level = 0 the larger stack frames make
+# canonical::tests::deep_nesting_is_bounded overflow the stack on the Ubuntu gate.
+[profile.dev.package.craft-anything-evidence]
+opt-level = 1
 
 [profile.release]
 lto = "thin"

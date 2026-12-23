@@ -19,7 +19,7 @@ pub fn is_anthropic_api(address: &str) -> bool {
 /// name, which a person may have customised (a custom model, an alias, `opusplan`…). Not a model id.
 pub const CLAUDE_CODE_DEFAULT: &str = "default";
 /// Offered in the model dropdown when the live list can't be fetched.
-pub const MODELS: &[&str] = &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"];
+pub const MODELS: &[&str] = &["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"];
 /// Models that offer fewer effort levels than all five (Claude's effort guide), by model id
 /// prefix; any other model is sent the level as chosen.
 pub const EFFORT_LEVELS: &[(&str, &[Effort])] = &[
@@ -44,7 +44,7 @@ pub const MAX_TOKENS: u32 = 64_000;
 /// Most content blocks we track in one response.
 const MAX_BLOCKS: usize = 4096;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Anthropic {
     pub base_url: String,
     pub api_key: String,
@@ -54,6 +54,18 @@ pub struct Anthropic {
     /// The AI's own limit on one streamed answer; none uses the defaults.
     pub stream_limit: Option<std::time::Duration>,
     pub backend: Option<String>,
+}
+
+impl std::fmt::Debug for Anthropic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Anthropic")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"<redacted>")
+            .field("model", &self.model)
+            .field("fallbacks", &self.fallbacks)
+            .field("stream_limit", &self.stream_limit)
+            .finish()
+    }
 }
 
 impl Anthropic {
@@ -397,6 +409,7 @@ impl http::Reply for StreamState {
 
 impl ChatModel for Anthropic {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
+        stop.check().map_err(|e| e.with_details(json!({ http::UNSENT_KEY: true })))?;
         let agent = http::stream_agent(self.stream_limit);
         let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
         let (body, call) = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &self.body(req), count)?;

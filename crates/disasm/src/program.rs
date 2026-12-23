@@ -134,6 +134,9 @@ pub struct Function {
     pub unresolved_indirect_jumps: u32,
     #[serde(with = "hex_addr::vec")]
     pub tail_calls: Vec<u64>,
+    /// The instruction that leaves for each of `tail_calls`, in the same order.
+    #[serde(with = "hex_addr::vec")]
+    pub tail_sites: Vec<u64>,
     /// At least one return instruction was reached.
     pub returns: bool,
 }
@@ -264,7 +267,8 @@ struct Scan {
     calls: Vec<CallSite>,
     xrefs: Vec<Xref>,
     jump_tables: Vec<JumpTable>,
-    tails: Vec<u64>,
+    /// (where it leaves, where to)
+    tails: Vec<(u64, u64)>,
     code_ptrs: Vec<u64>,
     truncated: bool,
     unresolved: u32,
@@ -404,7 +408,7 @@ impl Program {
                         queue.push_back((t, "call"));
                     }
                 }
-                for &t in &scan.tails {
+                for &(_, t) in &scan.tails {
                     if img.is_exec(t) && known.insert(t) {
                         queue.push_back((t, "call"));
                     }
@@ -694,8 +698,8 @@ impl Program {
             };
             out.push(Callee { site: c.site, target: c.target, name, import: c.import.is_some(), indirect: c.indirect && c.import.is_none() });
         }
-        for &t in &f.tail_calls {
-            out.push(Callee { site: f.end, target: Some(t), name: self.name_at(t), import: false, indirect: false });
+        for (&t, &site) in f.tail_calls.iter().zip(&f.tail_sites) {
+            out.push(Callee { site, target: Some(t), name: self.name_at(t), import: false, indirect: false });
         }
         out
     }
@@ -894,7 +898,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
             }
             if a != entry && a != start && known.contains(&a) && !sc.leaders.contains(&a) {
                 // Fell through into another function's entry: treat as a tail.
-                sc.tails.push(a);
+                sc.tails.push((recent.back().map_or(start, |i| i.addr), a));
                 break;
             }
             if !img.is_exec(a) {
@@ -928,7 +932,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     // or a jump to a `.cold` part). Its target is analysed as a function of its own.
                     let below = target < entry && !sc.leaders.contains(&target) && !sc.insns.contains_key(&target);
                     if target != entry && (known.contains(&target) || !img.is_exec(target) || below) {
-                        sc.tails.push(target);
+                        sc.tails.push((a, target));
                     } else {
                         sc.leaders.insert(target);
                         work.push(target);
@@ -940,7 +944,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                     sc.leaders.insert(next);
                     // A branch to another function's entry is a conditional tail call, not this body.
                     if target != entry && known.contains(&target) {
-                        sc.tails.push(target);
+                        sc.tails.push((a, target));
                     } else {
                         sc.leaders.insert(target);
                         work.push(target);
@@ -983,7 +987,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                             // A table entry on another function's entry is a tail (or the table was
                             // read past its end): never this function's body.
                             if t != entry && known.contains(&t) {
-                                sc.tails.push(t);
+                                sc.tails.push((a, t));
                             } else {
                                 sc.leaders.insert(t);
                                 work.push(t);
@@ -1159,6 +1163,7 @@ fn build_function(entry: u64, src: &'static str, sc: Scan, xref_room: usize) -> 
     let xrefs: Vec<Xref> = sc.xrefs.iter().take(xref_room).copied().collect();
     drop(sc.xrefs);
     let end = blocks.iter().map(|b| b.end).max().unwrap_or(entry);
+    let (tail_sites, tail_calls) = sc.tails.into_iter().unzip();
     let func = Function {
         entry,
         name: String::new(),
@@ -1172,7 +1177,8 @@ fn build_function(entry: u64, src: &'static str, sc: Scan, xref_room: usize) -> 
         truncated: sc.truncated,
         jump_tables: sc.jump_tables,
         unresolved_indirect_jumps: sc.unresolved,
-        tail_calls: sc.tails,
+        tail_calls,
+        tail_sites,
         returns: sc.returns,
     };
     (func, xrefs, clipped)
@@ -1726,6 +1732,28 @@ mod tests {
                     assert!(!insn.ops.contains(&Op::Addr(u64::MAX)), "{insn:?}");
                     assert!(!matches!(insn.flow, Flow::Jump { target: u64::MAX } | Flow::Cond { target: u64::MAX }), "{insn:?}");
                     let _ = insn.text();
+                }
+                let Ok(analysis) = crate::wasm::analyze_module(m, &limits, &NoControl) else { continue };
+                for graph in &analysis.functions {
+                    let Some(function) = analysis.code.function(graph.index) else { continue };
+                    let starts: Vec<u64> = graph.blocks.iter().map(|block| block.start).collect();
+                    let mut next_first = 0usize;
+                    for block in &graph.blocks {
+                        assert_eq!(block.first, next_first, "blocks must be contiguous and ordered: {block:?}");
+                        let end = block.first.checked_add(block.count).expect("block range overflows usize");
+                        assert!(end <= function.insns.len(), "block range outside the function: {block:?}");
+                        assert!(block.successors.iter().all(|successor| starts.contains(successor)), "successor is not a block start: {block:?}");
+                        next_first = end;
+                    }
+                    assert_eq!(next_first, function.insns.len(), "every operator belongs to exactly one block");
+                    for construct in &graph.constructs {
+                        assert!(function.insns.iter().any(|insn| insn.addr == construct.start), "construct outside the function: {construct:?}");
+                        for handler in &construct.handlers {
+                            if let Some(target) = handler.target {
+                                assert!(function.insns.iter().any(|insn| insn.addr == target), "handler target outside the function: {handler:?}");
+                            }
+                        }
+                    }
                 }
             }
         }

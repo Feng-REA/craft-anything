@@ -1379,9 +1379,11 @@ mod tests {
         let mut main = p.function_by_name("main").unwrap().clone();
         let before = function_info(&p, &main, &none)["calls_out"].as_u64().unwrap();
         main.tail_calls.push(p.function_by_name("helper").unwrap().entry);
+        main.tail_sites.push(main.entry);
         let info = function_info(&p, &main, &none);
         assert_eq!(info["calls_out"].as_u64().unwrap(), before + 1);
         assert_eq!(info["tail_calls"], 1);
+        assert_eq!(callees(&p, &main, &none).len() as u64, before + 1);
     }
 
     #[test]

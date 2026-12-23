@@ -1246,7 +1246,7 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
 
 /// Tracks registers holding known addresses within a straight-line run of AArch64 code, so
 /// `adrp x0, page; add x0, x0, #off` resolves to an address and `ldr x16, [x16, #off]; br x16`
-/// resolves to the pointer slot it jumps through.
+/// resolves to the pointer slot it jumps through. `br x16` right to such an address is a jump there.
 #[derive(Debug, Clone, Default)]
 pub struct ArmConsts {
     vals: [Option<u64>; 32],
@@ -1344,7 +1344,11 @@ impl ArmConsts {
         match insn.flow {
             Flow::IndirectCall { slot: None } | Flow::IndirectJump { slot: None } => {
                 let r = insn.ops.first().and_then(|o| if let Op::Reg(r) = o { xnum(r) } else { None });
-                if let Some(s) = r.and_then(|r| self.slots.get(r).copied().flatten()) {
+                // How a linker reaches code too far away for a plain jump: it may use x16 and x17 anywhere.
+                let far = r.filter(|r| matches!(r, 16 | 17) && matches!(insn.flow, Flow::IndirectJump { .. }));
+                if let Some(target) = far.and_then(|r| self.vals.get(r).copied().flatten()).filter(|target| target % 4 == 0) {
+                    insn.flow = Flow::Jump { target };
+                } else if let Some(s) = r.and_then(|r| self.slots.get(r).copied().flatten()) {
                     insn.flow = match insn.flow {
                         Flow::IndirectCall { .. } => Flow::IndirectCall { slot: Some(s) },
                         _ => Flow::IndirectJump { slot: Some(s) },

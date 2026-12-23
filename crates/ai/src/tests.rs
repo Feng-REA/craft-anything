@@ -525,6 +525,7 @@ fn a_local_server_is_reachable_only_when_it_lists_models() {
     assert!(of("Real").is_ok(), "{reach:?}");
 }
 
+mod cancellation;
 pub(crate) mod requests;
 
 fn sse(events: &[Value]) -> String {
@@ -974,7 +975,7 @@ fn an_ais_model_is_changed() {
     h.add_backend(claude, None).unwrap();
     assert_eq!(
         h.model_choices("Claude Code").unwrap(),
-        [crate::anthropic::CLAUDE_CODE_DEFAULT, "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"]
+        [crate::anthropic::CLAUDE_CODE_DEFAULT, "claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"]
     );
     assert!(h.set_model("Claude Code", "claude-sonnet-5-5").unwrap());
     let claude = h.options().get("Claude Code").and_then(|o| o.cli_model.clone());

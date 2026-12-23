@@ -637,6 +637,8 @@ fn native_call_site_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     let call = f.and_then(|f| f.calls.iter().find(|c| c.site == a));
     let jt = f.and_then(|f| f.jump_tables.iter().find(|j| j.site == a));
     let insn = st.img.decode(a, true);
+    // Where a linker's long jump leads is in the instructions before it, which the analysis has read.
+    let far = st.prog.xrefs_from.get(&a).and_then(|refs| refs.iter().find(|x| x.kind == XrefKind::Jump)).map(|x| x.to);
     let (status, targets, mut lims): (&str, Vec<Value>, Vec<Limitation>) = match (call, jt, insn.as_ref().map(|i| i.flow)) {
         (Some(c), _, flow) if c.import.is_some() => {
             let slot = match flow {
@@ -658,6 +660,9 @@ fn native_call_site_resolve(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
         }
         (_, _, Some(Flow::IndirectCall { slot: Some(s) } | Flow::IndirectJump { slot: Some(s) })) => {
             ("resolved", vec![json!({"slot": hex(s), "name": name_of(t, &st.prog, s), "pointer_value": st.img.bin.read_ptr(&st.img.data, s).map(hex)})], vec![])
+        }
+        (_, _, Some(Flow::IndirectJump { slot: None })) if far.is_some() => {
+            ("resolved", vec![json!({"address": far.map(hex), "name": far.and_then(|x| name_of(t, &st.prog, x))})], vec![])
         }
         (_, _, Some(Flow::IndirectCall { slot: None } | Flow::IndirectJump { slot: None })) => (
             "unresolved",
@@ -922,6 +927,17 @@ mod tests {
         let inside = format!("{:#x}", l.code_va + 4);
         let find = call(&e, "native_function_find", json!({"address": inside}));
         assert!(find["summary"].as_str().unwrap().contains("is inside RenamedEntry "));
+    }
+
+    #[test]
+    fn call_site_resolve_follows_a_linkers_long_jump() {
+        let (mut bytes, layout) = tk::elf64(tk::ElfArch::Aarch64, true);
+        // main: adrp x16, this page; add x16, x16, #helper; br x16
+        let helper = (layout.code_va + tk::a64::HELPER) as u32 & 0xfff;
+        let code = [0x9000_0010, 0x9100_0210 | helper << 10, 0xd61f_0200u32].map(u32::to_le_bytes).concat();
+        bytes[tk::ELF_TEXT_OFF as usize..][..code.len()].copy_from_slice(&code);
+        let r = call(&engine_with("prog", &bytes), "native_call_site_resolve", json!({"address": format!("{:#x}", layout.code_va + 8)}));
+        assert_eq!((&r["result"]["status"], &r["result"]["targets"][0]["name"]), (&json!("resolved"), &json!("helper")), "{r}");
     }
 
     #[test]

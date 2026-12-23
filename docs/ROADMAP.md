@@ -87,6 +87,7 @@ Issues are ranked by people affected and how badly, after leaving out what's alr
 | 3 | R2.7, R2.8 | — | Small gaps left in finished work |
 | 3 | R2.9 Everyday use, R2.10 Pinned builds | — | Open to anyone at any time; most lines stand alone |
 | 3 | R2.11 Project goals, R2.12 More asset providers | R2.9's build lock (R2.11); R5.3's spending decision (R2.12's limits) | Goals from two wide PRs (#416, #503), taken on a line at a time |
+| 3 | R2.13 Projects in git, R2.14 The project page, redesigned | R2.14's "go back to this version" waits for R2.13 | R2.14 goes in its listed order, feed first; R2.13 starts with its decision |
 | 3 | R1.5 | — | Small leftovers |
 | Any | M3: R3.3, R3.9, R3.11 | — | Open lane |
 | Later | R4.1 macOS CLI | **decision** | Not before M5 |
@@ -570,9 +571,17 @@ Every round spends the person's money or quota. One that can't do anything shoul
       `--max-budget-usd` and a turn it ends there asks on the same card, and an agent with no cap
       of its own is said in the feed, the limits card, the project page and Settings to be checked
       between turns, one of which may go over
-- [ ] Hold a coding agent run over SSH to the limit: ask the agent on the other computer what it
-      is billed to (its sign-in check, run over ssh) and hold it as a local one. Until then the
-      project page, Settings and the feed say the limit doesn't hold it
+- [x] Hold a coding agent run over SSH to the limit: ask the agent on the other computer what it
+      is billed to (its sign-in check, run over ssh) and hold it as a local one. Claude Code and
+      Codex answer with the same status check as a local one: an API-key answer counts its reported
+      spending against the project's limit (Claude Code also gets what is left as
+      `--max-budget-usd`), a plan answer doesn't, and an unreadable answer leaves the build unheld
+      and says so in the feed; Codex's host config is read first, so another provider's build is
+      unknown rather than counted as a plan; a signed-out Claude Code stops before it starts, as
+      locally, while a signed-out Codex leaves its own error because it may use another provider's
+      key. The project page and Settings say which remote builders are checked, and the feed
+      distinguishes an agent that can't be asked from an answer it couldn't read — branch
+      bugfix/r5.3-ssh-spending-limit
 - [x] Send an output bound on OpenAI-compatible services, so an answer can't run past the size
       its spending hold priced: every request to a remote one (OpenAI, Gemini, OpenRouter and any
       other service) carries the request's bound as `max_tokens` (`max_completion_tokens` at
@@ -585,6 +594,21 @@ Every round spends the person's money or quota. One that can't do anything shoul
       as the room left is under the bound. Each change is learned once per run. Still not held:
       a service that refuses both fields runs unbounded (a warning is logged), and one that
       silently ignores `max_tokens` can't be told apart from one that honours it
+- [x] Show the plan's usage limits beside a project's time, tokens and cost (#941, first half).
+      Claude Code's `rate_limit_event` (shape read from Claude Code 2.1.332's own message schema:
+      `status`, `rateLimitType`, `utilization`, `resetsAt`, `unifiedWindows`) is read into typed
+      `LimitWindow`s and saved with the builder's turn in `usage.json` as `plan`, so `project_show`
+      gives it to the CLI and MCP; no extra network calls. Agents that report none are said to.
+      Unit tests of the parser, the record and the screen's words, a stand-in Claude Code turn
+      through the worker, a UI smoke test. Not seen live: the stand-in prints the event's shape
+      - claimed: ilijachrchev, branch feature/941-agent-usage
+- [ ] #941, second half: an optional limit the person sets (pause when a window passes N%, at the
+      next turn boundary, with the existing Pause), read from the `plan` the builder last
+      reported. The issue's comments ask a maintainer whether it should wait for a decision
+- [ ] Plan limits from other agents and from questions: only Claude Code's stream is read, and
+      only the builder's turns are saved (a question's turn reports limits too but isn't)
+- [ ] Check live that a real Claude Code subscription build shows its 5-hour and weekly rows
+      left
 - [ ] Check live that the stop fires on a real API-backend build and the message reads well. It
       fired on a local Ollama build (the same built-in loop) after two turns that changed nothing
       in `app/` ("The build stopped after two builder turns changed no files in app/…"); an
@@ -712,6 +736,19 @@ Every round spends the person's money or quota. One that can't do anything shoul
       reaches the commands it runs through Craft Anything, as Codex builds do since #2864, and not
       its own shell commands; it said the limit reached none of them (#2973) — claimed:
       justinjohn0306, branch bugfix/r5.3-codex-limit-note
+
+- [x] #2186: a later build run with no saved session to carry on gets only the stage of the
+      method the project records (`build_stage` in craft.json, version 8: investigate, map, code,
+      compile, test), with the rules; the first build, resumed sessions and a project with no stage
+      get the whole method - claimed: ilijachrchev, branch feature/2186-loop-stages
+- [ ] **decision** (#2186): how the stage moves on. The app's own signals (files changed, build
+      passed, check passed), a typed field in the builder's handoff (#2185's next step), or only the
+      person; and whether a run that ends in the same stage with nothing changed counts as stalled
+- [ ] #2186: let the person see and set a project's stage (a tool, the project screen and the
+      activity log), and give each plan step its own stage once plan steps are typed
+- [ ] #2186: offer each stage its own tools (no study tools in a Code or Compile run), measured
+      with the real registry
+- [ ] #2186: run a live build in a single stage and compare its context use with a whole-method run
 
 ### R5.4 Local models can build
 Owner: open · Status: todo
@@ -869,6 +906,9 @@ been run live.
 - [x] A per-backend request rate in `[[ai.backends]]`, for services that limit requests per
       second or minute (#668): `requests_per_minute`, shared by every conversation on the backend.
       Not run against a live provider — claimed: justinjohn0306, branch `feature/r5.4-requests-per-minute`
+- [x] Respect Stop before a provider turn or an OpenAI-compatible retry sends a request,
+      including turns leaving a request-rate wait; release known-unsent spending holds while
+      retaining reservations for earlier attempts whose cost is unknown
 - [x] Offer `requests_per_minute` in Settings → AI and `ai request-rate` (#668)
       — PR #1841; claimed: rudycelekli, branch feature/r5.4-request-rate-setting
 - [x] Say in the feed when a build is waiting for its turn (#668)
@@ -892,7 +932,9 @@ been run live.
       load or download one the person isn't using (#1434). Prefer the loaded model: `/api/ps`
       (Ollama, FastFlowLM) or LM Studio's `/api/v0/models` (`state: "loaded"`)
       — claimed: jgt87, branch bugfix/r5.4-detect-loaded-model — PR #1437
-- [ ] See why Bionic or LM Studio can't be picked (#140)
+- [x] See why Bionic or LM Studio can't be picked (#140): with LM Studio installed and its server off,
+      Detect says so and what to do (Settings → AI and `ai detect`), and the providers' tab says a
+      model server is found only while it runs — claimed: tanish2k09, branch bugfix/r5.4-lm-studio-server-off
 - [x] Do not select an embedding, ranking or transcription model as a chat backend when a local server has no chat models — claimed: Afloat16, branch bugfix/r5.4-nonchat-model-detection-20261103
 - [x] Recognize specialised model file paths and numeric task-name versions during local chat setup
       — claimed: Afloat16, branch bugfix/r5.4-model-task-identifiers-20261103
@@ -1062,6 +1104,10 @@ Owner: open · Status: todo
 - [ ] A live API-key build (needs a key on the test machine)
 - [x] A Google AI Studio (Gemini API) key is its own choice in Settings → AI and first run (#646):
       the `gemini` backend kind uses Gemini's OpenAI-compatible endpoint and `GEMINI_API_KEY`
+- [x] A key Google rejects says to check the key (#872): Gemini answers a bad key with 400
+      (`API_KEY_INVALID`, "API key not valid"), which `http::status_error` now treats like a 401,
+      and the failure counts as authentication. Body shape from Google's documentation, not checked
+      live — claimed: tanish2k09, branch bugfix/r5.5-gemini-rejected-key
 - [ ] Check a Gemini build live with a real Google AI Studio key (tool calls through the
       OpenAI-compatible endpoint)
 - [x] Failure logs for API-backend stops, like the ones agent CLIs write to `logs/` in the config
@@ -1438,6 +1484,9 @@ Owner: maintainers · Status: in progress
       Files (through the Visual Studio Installer's `ProgramData` instance state or developer
       environment variables, #669, [PR #726](https://github.com/storytold/craft-anything/pull/726))
       — claimed: riyaz, branch `bugfix/r1.6-windows-vs-cpp-tools`
+- [x] Find Unreal Engine and the Epic Games Launcher when a newer launcher installed them (#2980):
+      read its per-install records and the rebuilt launcher's list, not only `LauncherInstalled.dat`
+      — claimed: justinjohn0306, branch `bugfix/2980-new-epic-launcher`
 - [x] Turn off web and capture tools by default in restricted MCP mode (#856, #855).
 - [x] Find a Unity Editor that was added to Unity Hub with "Locate" (#1077): read the Hub's own
       list of editors (`editors-v2.json`, `editors.json`), on macOS and Linux too. Unit-tested with
@@ -1954,6 +2003,9 @@ Owner: open · Status: in progress
       questions (Codex, OpenCode and the other agents that can't be held to reading), and which
       AIs can, instead of refusing only after it's sent (#1695)
       — claimed: justinjohn0306, branch bugfix/r2.2-just-ask-says-first
+- [x] Offer Claude Opus 5.6 (`claude-opus-5-6`) in Claude Code's model list and where the API's live
+      list can't be fetched, and price it ($4 / $20 per million tokens, cache reads $0.20)
+      — claimed: himynamecore-pixel, branch feature/r2.2-claude-opus-5-6
 
 ### R2.4 Runtime study for apps and games (with consent)
 Owner: maintainers · Status: in progress
@@ -2506,8 +2558,13 @@ Gaps found while using the app for real projects.
       run against real process groups, but not on a Mac with Brave
       — claimed: justinjohn0306, branch bugfix/r2.9-browser-ends-with-app (stopping private browsers)
 - [ ] Investigate the Brave Helper crash on launch (#810); needs macOS reproduction
-- [ ] Check whether a private browser outlives an abrupt exit on Windows (its Job Object may not
-      be killed when closed); add a watcher there if it does
+- [x] Check whether a private browser outlives an abrupt exit on Windows (its Job Object may not
+      be killed when closed); add a watcher there if it does. It did: a killed `web-site-open` run
+      left all 12 of Chromium's processes and the profile. The watcher now runs on Windows too: it
+      stops the child's process tree and every process running on the profile (which also finds a
+      browser the first process handed off to), then deletes the profile. Windows unit tests and
+      the same killed run, live
+      — claimed: DanielDiazTortolero, branch bugfix/r2.9-windows-browser-ends-with-app
 - [ ] Claude Code's Ultracode switch (a setting, not an effort level; the effort environment
       variable we use can't turn it on)
 - [x] A model the list doesn't offer (`opusplan`, `[1m]` variants, one another harness serves) can
@@ -2960,6 +3017,14 @@ Gaps found while using the app for real projects.
 - [x] Esc closes the Check for Updates window, after Settings or a dialog drawn over it; only the
       mouse could close it (#2957). An update that is installing keeps it open
       — claimed: justinjohn0306, branch bugfix/r2.9-esc-update-window
+- [x] The project page's open questions past the first five were a plain "and {n} more" that
+      couldn't be opened, so Simple mode never showed them (#3104). "Show {n} more" unfolds them in
+      place and "Show fewer" folds them back, by keyboard or click
+      — claimed: tanish2k09, branch bugfix/r2.9-open-questions-show-all
+- [x] `build-activity.log`'s lines had UTC times with nothing on the line saying so, so they looked
+      wrong to anyone outside UTC (#1206, first point). Times are now the computer's local time:
+      each run's header gives the date and the offset from UTC, and a line says when it changes
+      — claimed: tanish2k09, branch bugfix/r2.9-activity-log-local-time
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress
@@ -3060,13 +3125,103 @@ per PR.
 
 ---
 
+### R2.13 Projects in git
+Owner: maintainers · Status: todo
+A project's work is kept in git, so a person can go back to an earlier round, start from code
+that already exists and share what the builder makes (#1789). Today `app/` is described as its
+own git repository, but nothing creates one or commits to it. A line per PR; engine and tools
+first, then the CLI, then the desktop app.
+- [ ] **decision**: how git is run. The system's `git` through `platform::process`, with a plain
+      message and no git features when it isn't installed, or a library (its licence must be on
+      standards/licences.md first)
+- [ ] A new project's `app/` becomes a local git repository by default, with Craft Anything's
+      own files (`craft.json`, logs, the builder's conversation, captures) kept out of it. A
+      `project_git_show` tool reports the branch, uncommitted changes and, with a remote, how far
+      ahead or behind it is, with its headless parity row
+- [ ] A commit after each check round, with the round's change list in plain words as its
+      message. A setting turns it off. Nothing is pushed without the `publish` approval
+- [ ] Start a project from a repository: clone a base to build on, or point the project at an
+      existing repository, which may be empty. Its own path in the Make flow and in the CLI
+- [ ] "Go back to this version" on a check round: the tool first, then the action in the
+      project page's Checks tab (R2.14). It never discards uncommitted work without saying so
+- [ ] With a remote: fetch before a round, and stop with a message when the builder's work and
+      the remote's would conflict, instead of overwriting either
+- [ ] Build on a branch, so the main branch stays as it was until the person merges
+
+### R2.14 The project page, redesigned
+Owner: maintainers · Status: in progress
+The project page reads as a wall of text, nothing on it can be resized or folded, and what
+needs the person can scroll out of sight. This item rebuilds it in six steps, feed first, and
+adds the features that came out of the design review. Rules for every line: behaviour tests
+that fail without the change; both themes; keyboard, with the accessibility tree read alongside
+each screenshot (AGENTS.md rule 21); every action also a registered command; English strings
+only. No default shortcut may collide with the operating system, a text field's editing keys or
+an input method, and a test of the command table enforces that. The redesign reaches `main` as
+one pull request from `feature/r2.14-project-page-redesign`: each line is built on its own
+branch and merged into that one after review and green checks.
+- [ ] Feed items get a stable id and the time they were made, in `feed.json` with its version
+      raised; older files still open. Fold state, pinning and jumping to an item need both
+      — in PR #3197
+- [ ] Colour and surface tokens: four surface levels with steps of at least 1.15:1, three named
+      shadows, an `info` role and soft variants of success, warning and danger in place of
+      hand-made tints, `warning` and the confidence colours under the contrast test, and motion
+      times as named values with a **Reduce motion** setting that follows the system
+- [ ] The feed, readable: a mark and a name per speaker, the builder's prose without a box, the
+      work between two pieces of prose folded into one line with a plain-word summary (files
+      changed, problems fixed, time), long prose folded past a height, and "jump to latest".
+      Items on screen ease in when a project opens; nothing off screen animates
+- [ ] One docked region above the prompt box, capped at about 40% of the pane: the plan as one
+      line while something is pending, a "needs you" summary of questions and approvals that
+      jumps to the full card in the feed, open questions listed in it with "Answer" and "You
+      decide", each approval explained in one sentence with a risk level, and Stop beside Send
+      while a build runs. It works at the smallest window and at 200% zoom, and no keystroke
+      typed into a text field can grant an approval
+- [ ] The title bar carries the project's status, the result button and a labelled "more"
+      button holding the rare actions (rename, duplicate, limits, export a build report, delete
+      last); the side panel loses them
+- [ ] The side panel can be resized and folded with a handle on its edge, as can the sidebar;
+      widths are remembered; in a narrow window a pane slides over the feed instead of being
+      poured into it
+- [ ] Per round, the engine records the files and lines changed, time, tokens and cost, and a
+      change list in plain words that the builder writes at the end of its turn, checked
+      against the files that changed; the project's tools return them
+- [ ] The side panel as Overview and Checks. Overview: stage with a plain "what is happening
+      now" line, elapsed time and a stall warning; likeness with its history across checks;
+      rounds, files changed, time and cost. Checks: each round with its two pictures side by
+      side and a swipe divider, requirements met and not, and what changed
+- [ ] Keyboard: one command table that the palette, menus and tooltips read; shortcuts shown in
+      the palette; search in the feed, focus the prompt box, move between panes; typing with
+      nothing focused goes to the prompt box; chords that start with the palette's own key and
+      keep the modifier held. Enter and Ctrl+Enter keep sending
+- [ ] One notice component in place of the nine styles; one selection style per kind of
+      control; one icon per meaning, every icon from the one pack the app ships (Lucide, at
+      the theme's one stroke weight), none drawn by hand, each added file with its provenance
+- [ ] Suggested next requests after a build finishes
+- [ ] Estimated cost and time before Start, on the Make screen
+- [ ] "Tell me when it needs me": notification settings
+- [ ] Sample projects on an empty home page
+- [ ] Queue a follow-up while a build runs, shown in the docked region
+- [ ] Advanced mode: links from the builder's prose to the workbench item it is about; the
+      outline of messages, filters and pinning
+
 ## M3 Engine depth
 
 An open lane: anyone may take these at any time.
 
 ### R3.3 Frida sessions for real
-Owner: open · Status: todo
-- [ ] Replace the in-memory session bookkeeping with real attach, resume and detach
+Owner: open · Status: in progress
+- [x] Replace the in-memory session bookkeeping with real attach, resume and detach: a session is
+      one live `frida` console (stdin a pipe we own; its last 20 000 lines, at most 16 MiB, kept) that attaches or spawns paused
+      (`--pause --kill-on-exit`); scripts load from one file it reloads (auto-reload off), each step
+      ends at a marker the console echoes, `frida_session_continue` sends `%resume`,
+      `frida_session_show` returns what hooks printed since the last look, and ending it exits the
+      console (a spawned program ends, an attached one is detached). Verified live with Frida 17.30.1
+      on Linux x64 (spawn of /bin/sleep; attach refused with Frida's reason) — branch
+      feature/r3.3-frida-sessions
+- [ ] Try a live session on a phone over USB and on a remote frida-server, and attach to a running
+      process where ptrace is allowed (the Linux container used had no ptrace permission)
+- [ ] Unload one script without running the session's other scripts again (Frida's console loads
+      them as one; a runner of our own on Frida's API would keep them apart)
 - [x] The Frida and adb output parsers cut a 64 KiB line at a byte index, so a multibyte character
       at the boundary keeps the whole line; cut at a character boundary and test both (#1095
       follow-up) — a shared `capped_line` helper walks back to a character boundary; regression
@@ -3136,6 +3291,10 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.11-dataflow-mode-registers
 - [x] Resolve AArch64 address evidence only from known operands, with the right arithmetic width and retained writeback effects.
       — claimed: Afloat16, branch bugfix/r3.11-a64-address-proofs-20261110
+- [x] Follow the long jump a linker writes in arm64 programs (`adrp x16; add x16; br x16`) to where
+      it leads, in pseudo-C, the callees and the callers: the exported functions of some Windows
+      DLLs, and the parts of a function that were placed far away.
+      — claimed: haranishi, branch bugfix/r3.11-arm64-long-jumps
 - [x] AArch64 shifted and extended register operands lose their shift: `sub w9, w9, w9, lsl #3` lifts
       to `w9 -= w9;` and `add w9, w10, w9, lsr #31` to `w9 = w10 + w9;`. Keep the shift or extension
       on the operand and show it in pseudo-C
@@ -3205,6 +3364,11 @@ Owner: open · Status: in progress
       — claimed: muraa-p, branch feature/r3.11-standalone-pyz
 - [x] Collect native function evidence from every body block and infer parameters from its actual entry block.
       — claimed: Afloat16, branch bugfix/r3.11-native-function-block-evidence-20261110
+- [x] A tail call is listed at the instruction that leaves the function. The list of what a function
+      calls, its call graph and the paths between functions gave the end of the function instead,
+      which is another place when the function has more code after the jump, and never the jump
+      itself.
+      — claimed: haranishi, branch bugfix/r3.11-tail-call-site
 - [x] Discard stale overran-function cross-references once function boundaries settle while maintaining a strict global `max_xrefs` cap in function discovery order and backfilling clipped slots cleanly.
       — claimed: Plastic-time, branch bugfix/r3.11-overran-function-xrefs
 - [x] Resolve known library argument counts across ELF symbol-version (`@GLIBC_…`, `@@GLIBC_…`) and Darwin symbol-variant (`$UNIX2003`, `$INODE64`) suffixes when lifting imported calls to pseudo-C.
@@ -3320,8 +3484,22 @@ Owner: open · Status: in progress
 - [x] `walk_dir` still reads each `.gitignore` whole, whatever its size: cap it like other input
       reads and say when one was skipped
       — claimed: AlexJoaquimPereira, branch bugfix/r3.11-gitignore-read-cap
-- [ ] The walk's limits are chosen, not measured (4,000,000 entries at most, 256 path bytes an
-      entry): time a walk at the ceiling on a real disk and measure what it holds
+- [x] The walk's limits were chosen, not measured (4,000,000 entries at most, 256 path bytes an
+      entry). Measured on Linux 6.18, ext4 on a 4-core cloud disk, with a tree of 4,009,500 empty
+      files whose paths average 47 bytes: a walk to the ceiling takes 60 s with cold caches and
+      25 s with warm ones, is cut short there, and the process peaks at 0.9 GB. `core_archive_show`
+      lists a tree of 200,105 entries whole in 2.5 s cold, 1.4 s warm and 0.2 GB, and one of
+      1,900,998 is cut short at its limit of 1,000,000 after 13 s cold, 8 s warm and 1 GB (#3132).
+      Not measured on Windows, macOS or a network drive.
+      To repeat it: make a tree of empty files named `source-file-000.txt` to `source-file-098.txt`,
+      99 to a folder, in folders `area-000/module-00/part-00` (20 parts to a module, 20 modules to
+      an area). With a release build, run `craft-anything-cli --deep core-archive-show --path <tree>
+      --max-entries 1000000 --limit 1`, once after `sync; echo 3 > /proc/sys/vm/drop_caches` (cold),
+      then three times more (warm, the median), and read the process's maximum resident size, as
+      `/usr/bin/time -v` prints it. The tool stops at 1,000,000 entries, so the walk to the ceiling
+      was timed by calling `walk_dir` from a temporary test
+- [x] An inventory looked through every folder it couldn't list once for each folder, so 40,000 of
+      them took 5 s (0.15 s now) (#3132)
 - [x] That walk still read a folder to its end to pick its first names in order (100,000 entries
       read for a limit of 2), and skipped entries that failed to read in silence: 64 failures in a
       row came back as an empty folder listed in full. A folder is now read only as far as the
@@ -3398,10 +3576,13 @@ Owner: open · Status: in progress
       bounded and never panicking on hostile input (#175, first of three PRs)
       - claimed: ilijachrchev, branch feature/175-wasm-decode
       `disasm::wasm::decode_module`; not reachable from a tool yet (the third PR below).
-- [ ] Build WebAssembly basic blocks and a control-flow graph from the decoded bodies (block,
+- [x] Build WebAssembly basic blocks and a control-flow graph from the decoded bodies (block,
       loop, if/else, br, br_if, br_table, the br_on family, try_table and legacy try/catch), and
       a call graph from direct calls, with calls to imports kept as edges to the import (#175,
       second PR). Exception edges from `try_table` catches are not decoded as branches yet.
+      - claimed: AlexJoaquimPereira, branch feature/r3.11-wasm-cfg
+      `disasm::wasm::analyze_module`; handler targets are recorded on constructs, not CFG edges
+      yet. Not reachable from a tool yet (the third PR below).
 - [ ] List and show WebAssembly functions through the existing native function tools in Clean
       room, with honest coverage and no pseudo-C at first (#175, third PR); until then
       `image::mode_for` still maps WebAssembly to no mode.
@@ -3414,6 +3595,9 @@ Owner: open · Status: in progress
 - [x] Keep quoted Flutter marker strings as weak hints without identifying an unrelated native
       program as Flutter or directing the reader to its supposed Dart code (#2738).
       — claimed: Afloat16, branch bugfix/r3.12-flutter-marker-triage
+- [x] Look up demangled names once per native function search instead of rescanning the symbol
+      inventory for every function, preserving the first alias, user names and returned evidence (#2743).
+      — claimed: Afloat16, branch bugfix/r3.12-native-search-symbol-lookup
 - [x] Read Python 3.14 marshal TYPE_SLICE (`:`) as a non-sequence value (`Value::Other`) instead of a 3-element sequence, so slice constants are no longer mistaken for tuples.
       — claimed: Chr0mium24, branch bugfix/r3.12-python-3-14-slices-type-slice-are-exposed-as
 - [ ] Read released Python 3.15 bytecode and its marshal frozen-dictionary constants,
@@ -3432,10 +3616,18 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-source-inventory-budget-20261111
 - [x] Count embedded `sourcesContent` across nested inline sections in indexed source maps and strip only the literal `.map` suffix from stand-alone map paths.
       — claimed: Plastic-time, branch bugfix/r3.12-indexed-sourcemap-content-counts
+- [x] `js_sources_restore` writes the original files of an index source map, which has them in its
+      sections, nested ones included. It wrote none and said nothing. Sections in files of their own
+      are counted in a note, and the result is then partial.
+      — claimed: haranishi, branch bugfix/r3.12-originals-of-index-source-maps
 - [x] Preserve readable ZIP64 end-record fields with framing warnings and classic fallback for unusable locators; reject undersized, overflowing or truncated fixed records.
       — claimed: Afloat16, branch bugfix/r3.12-zip64-record-extent
 - [x] Recover ZIP64 records shifted by prepended data with a bounded lookbehind and preserve the fallback for locator-shaped classic comments.
       — claimed: Afloat16, branch bugfix/r3.12-zip64-prefix-recovery-20261111
+- [x] A script with a ZIP behind it, such as a Python zipapp or a JAR with its launch script in
+      front, opens as that archive in `core_archive_show`, `core_archive_extract`,
+      `java_archive_show` and triage, instead of as one file of unknown kind.
+      — claimed: haranishi, branch bugfix/r3.12-zip-behind-a-launch-script
 - [x] Preserve fractional seconds when projecting binary plist dates and keyed-archive NSDate values, including dates before the reference epoch and rounding across a day boundary.
       — claimed: Afloat16, branch bugfix/r3.12-plist-fractional-dates-20261111
 - [x] Round a binary plist date's microseconds to the even one on an exact tie, as `datetime.timedelta` and
@@ -3480,6 +3672,11 @@ Owner: open · Status: in progress
 - [x] An application graph counts the edges its cap drops, reports an `edge_cap` limitation, and
       `js_app_map` marks coverage partial when the graph was cut by its node or edge cap.
       — claimed: AlexJoaquimPereira, branch bugfix/r3.12-app-graph-edge-cap
+- [x] A saved `js_app_map` answer that holds one page of its files is completed with the options the
+      map was made with (extra folders, limits on files, bytes and nodes), which its record now
+      holds. With the default ones the map was another, and tools that compare or follow it said the
+      app had changed
+      — claimed: haranishi, branch bugfix/r3.12-saved-app-maps-with-options
 - [x] `js_app` resolves only the first 2,000 imports of a module and drops every
       `ModuleFacts.truncated` kind, so later dependencies lose their edge and role and no
       limitation says a list was cut; resolve every retained import, report facts truncation, and
@@ -4377,6 +4574,10 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch feature/r3.12-jvm-bootstrap-references
 - [x] Find the method parameter terminator outside object type names in JVM descriptors.
       — claimed: Afloat16, branch bugfix/r3.12-java-descriptor-boundary
+- [x] A Java class whose name starts with `L`, such as `Logger`, is found by that name. The letter
+      was cut off as if the name were a descriptor (`LLogger;`), so `java_class_show` reported no
+      such class and `java_class_users_find` no references.
+      — claimed: haranishi, branch bugfix/r3.12-java-class-names-starting-with-l
 - [x] Report incomplete Java class attribute tables while keeping readable attributes.
       — claimed: Plastic-time, branch bugfix/r3.12-java-truncated-attributes
 - [x] Return exception type names (a method's declared `throws` list and each `Code` exception-table catch type) as dotted names (e.g. `java.io.IOException`), instead of internal slashed names.
@@ -4505,12 +4706,22 @@ Owner: open · Status: in progress
       reported all three as an unsupported thunk, so `_$s10XCTestCore5QueueC11synchronizeyyYaFTY0_`
       is `(1) suspend resume partial function for XCTestCore.Queue.synchronize() async -> ()`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-thunks
+- [x] The functions Swift adds for one marked `@backDeployed` decode: `Twb` is the thunk an app calls and
+      `TwB` its own copy for older systems, so `_$s7lending5ShelfV6isFullSbvgTwB` is `back deployment
+      fallback for lending.Shelf.isFull.getter : Swift.Bool`. All were reported as an unsupported
+      thunk, as were `TwS` (`#_hasSymbol`), `Twc` and `Twd`.
+      — claimed: haranishi, branch bugfix/r3.12-swift-back-deployed
 - [x] Swift subscript accessors print the accessor after `subscript` and the type after a colon,
       as `swift-demangle` does. The demangler put the accessor last, so
       `_$s10Foundation4DataV06InlineB0Vys5UInt8VSiciM` read
       `Foundation.Data.InlineData.subscript(Swift.Int) -> Swift.UInt8.modify` where `swift-demangle`
       prints `Foundation.Data.InlineData.subscript.modify : (Swift.Int) -> Swift.UInt8`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-subscript-accessors
+- [x] The accessors Swift 6.4 adds have their names: `borrow`, `mutate`, `yielding_borrow` and
+      `yielding_mutate`. Three were reported invalid, and `_$s6borrow6HolderV6insideSivz` read
+      `inout borrow.Holder.inside : Swift.Int` instead of `borrow.Holder.inside.mutate : Swift.Int`.
+      The getter of a global constant (`vG`) reads `getter`, as `swift-demangle` prints it.
+      — claimed: haranishi, branch bugfix/r3.12-swift-accessor-names
 - [x] Swift key path accessors decode. The getter and setter of a key path (`TK` and `Tk`) after a
       property descriptor and the type the path starts from were reported as an unsupported thunk, so
       `_$s10DVTIconKit18GeneratedIconImageC14drawingContextAA0cd7DrawingG0CSgvpACTk` is
@@ -4691,6 +4902,10 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-const-isolated
 - [x] Decode Swift punycode-encoded identifiers (the `00` prefix) using modified Punycode so identifiers containing non-ASCII characters demangle.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-punycode
+- [x] Swift identifiers with spaces or punctuation in them decode: a C++ template used from Swift
+      (`std.__1.basic_string<CChar, …>`) and a name in backticks. Their ASCII is encoded from U+D800
+      up, which was reported invalid.
+      — claimed: haranishi, branch bugfix/r3.12-swift-identifier-punctuation
 
 - [x] Decode Swift generic-parameter names past `Z` as `AB`, `BB`, etc. (was `A1`, `B1`).
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-generic-names
@@ -4714,6 +4929,10 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-directory-nodes-marked-unpacked-true-every-as
 - [x] A SquashFS image with extended attributes (mksquashfs keeps SELinux labels by default) lists its complete tree and file contents, with one note, taken from the superblock's xattr table, that the xattrs on any entry aren't read. It is no longer marked incomplete with a warning per extended file inode. It is not a restore that keeps the xattrs.
       — claimed: Agapenordev, branch bugfix/r3.12-squashfs-xattrs-complete
+- [x] XZ diagnostics name a SHA-256 check declared in the stream header or a recognized BCJ or delta filter declared in the first block header when the decoder rejects that feature.
+      — claimed: Agapenordev, branch bugfix/r3.12-xz-unsupported-features
+- [x] A `.bz2` written as concatenated streams (pbzip2, one per chunk) decompresses whole, as `bzip2 -d` does: the decoder stopped after the first stream, and firmware extraction unpacked each stream on its own, so a tar spanning them lost the files across stream boundaries without a word
+      — #2728
 ### R3.13 Web inspection correctness
 Owner: open · Status: in progress
 - [x] Decode character references in HTML page titles before returning their displayed text.
@@ -4774,6 +4993,17 @@ Owner: open · Status: in progress
       declared secrets redacted where the tool has hidden values. Fake-CDP regressions cover all
       four
       — claimed: AlexJoaquimPereira, branch bugfix/r3.13-remaining-page-dialogs
+- [x] A website project's original capture stored the browser's new-tab page instead of the site
+      (#3151): with the private browser, `web_site_open` and `web_site_capture` each took the first
+      page the browser listed, which is the one active last and can be its own new-tab page. The
+      website tools now use the tab `web_site_open` loaded the site in, and a capture of a page of
+      the browser's own (a non-http(s) address, or Edge's or Chrome's new-tab page on the web) is
+      refused with words that say so; a site that redirected elsewhere is still captured
+      — claimed: tanish2k09, branch bugfix/r3.13-capture-the-page-that-was-opened
+- [ ] The other browser tools that look at the site `web_site_open` opened in the private browser
+      (`web_page_show`, `web_page_screenshot_take`, walkthroughs…, through `Browser::resolve` in
+      `web_common.rs`) still default to the first page the browser lists, so they can read its
+      new-tab page as #3151's capture did: default them to the tab the site was opened in
 
 ---
 

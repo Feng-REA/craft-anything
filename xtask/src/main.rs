@@ -811,11 +811,7 @@ mod policy_tests {
         assert!(!no_real_machine_sessions(d.path()));
     }
 
-    /// `xtask` was the one member that didn't opt into the workspace lints, so the repo-wide
-    /// `unsafe` ban didn't cover the tooling and a future `unwrap` in it would go unnoticed.
-    #[test]
-    fn every_member_manifest_uses_the_workspace_lints() {
-        let root = workspace_root();
+    fn member_manifests(root: &Path) -> Vec<PathBuf> {
         let mut manifests = vec![root.join("xtask/Cargo.toml")];
         for group in ["crates", "apps"] {
             for entry in std::fs::read_dir(root.join(group)).unwrap().flatten() {
@@ -826,6 +822,25 @@ mod policy_tests {
             }
         }
         assert!(manifests.len() > 10, "found the members: {manifests:?}");
+        manifests
+    }
+
+    /// The workspace's `rust-version` counts only for members that inherit it (#3215).
+    #[test]
+    fn every_member_states_the_minimum_rust_version() {
+        for manifest in member_manifests(&workspace_root()) {
+            let member = std::fs::read_to_string(&manifest).unwrap().parse::<toml::Table>().unwrap();
+            let inherited = member["package"].get("rust-version").and_then(|v| v.get("workspace"));
+            assert_eq!(inherited, Some(&true.into()), "{} needs `rust-version.workspace = true`", manifest.display());
+        }
+    }
+
+    /// `xtask` was the one member that didn't opt into the workspace lints, so the repo-wide
+    /// `unsafe` ban didn't cover the tooling and a future `unwrap` in it would go unnoticed.
+    #[test]
+    fn every_member_manifest_uses_the_workspace_lints() {
+        let root = workspace_root();
+        let manifests = member_manifests(&root);
         // The platform crate copies the table instead; the test below keeps the copy in step.
         let platform = root.join("crates/platform/Cargo.toml");
         let missing: Vec<String> = manifests
