@@ -387,9 +387,19 @@ fn x86_cond(c: ConditionCode) -> Option<Cond> {
     })
 }
 
-/// Does the x86-64 instruction in `bytes` reach its memory operand by the distance from itself (`[rip + …]`)?
-pub(crate) fn is_ip_relative(bytes: &[u8]) -> bool {
-    Decoder::new(64, bytes, DecoderOptions::NONE).decode().is_ip_rel_memory_operand()
+/// Where the number of its memory operand ends in an x86 instruction (0 without one), and whether that is
+/// the distance from the instruction (`[rip + …]`).
+pub(crate) fn displacement(mode: Mode, bytes: &[u8]) -> Option<(usize, bool)> {
+    let bitness = match mode {
+        Mode::X16 => 16,
+        Mode::X32 => 32,
+        Mode::X64 => 64,
+        Mode::A32 | Mode::T32 | Mode::A64 => return None,
+    };
+    let mut dec = Decoder::new(bitness, bytes, DecoderOptions::NONE);
+    let ins = dec.decode();
+    let fields = dec.get_constant_offsets(&ins);
+    Some((fields.displacement_offset() + fields.displacement_size(), ins.is_ip_rel_memory_operand()))
 }
 
 fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {

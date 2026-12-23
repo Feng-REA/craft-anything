@@ -228,15 +228,23 @@ fn an_address_we_cannot_tell_is_left_out() {
     assert_eq!(callees(&p), [ext_callee, (Some("alpha".to_string()), false, false)]);
 
     // A place behind the start of `ext` that is added to a register, with a number where the address goes:
-    // mov eax, [rdi + rsi * 4 + 16]; ldr w0, [x8, 16]
-    let x64 = (62, vec![0x8b, 0x84, 0xb7, 16, 0, 0, 0, 0xc3], 3, 11, "mov eax, [rdi+rsi*4 + unresolved]");
-    let arm64 = (183, u32s(&[0xb940_1100, 0xd65f_03c0]), 0, 285, "ldr w0, [x8 + unresolved]");
-    for (machine, code, at, kind, shown) in [x64, arm64] {
+    // mov eax, [rdi + rsi * 4 + 16]; shl dword ptr [rdi + 16], 1; add dword ptr [rdi + 16], 5; ldr w0, [x8, 16].
+    // Then one that is stored: mov dword ptr [rdi + 5], 16
+    let x64 = |code: &[u8], at, shown| (62, [code, &[0xc3]].concat(), at, 11, shown);
+    let cases = [
+        x64(&[0x8b, 0x84, 0xb7, 16, 0, 0, 0], 3, "mov eax, [rdi+rsi*4 + unresolved]"),
+        x64(&[0xd1, 0xa7, 16, 0, 0, 0], 2, "shl dword ptr [rdi + unresolved], 1"),
+        x64(&[0x83, 0x87, 16, 0, 0, 0, 5], 2, "add dword ptr [rdi + unresolved], 5"),
+        (183, u32s(&[0xb940_1100, 0xd65f_03c0]), 0, 285, "ldr w0, [x8 + unresolved]"),
+        x64(&[0xc7, 0x47, 5, 16, 0, 0, 0], 3, "mov dword ptr [rdi+5], unresolved"),
+    ];
+    for (machine, code, at, kind, shown) in cases {
         let symbols = [("beta", Some(0), 0), ("ext", None, 0)];
         let (img, p) = analyze(object_file::elf(machine, &[(".text", 6, &code)], &symbols, &[to(0, at, kind, 2, 16)]));
         let beta = p.function_by_name("beta").unwrap();
         let (text, code) = (p.instructions(&img, beta, true)[0].text(), lift(&img, &p, beta, &|_| None).text);
-        assert!(text == shown && code.contains(" + unresolved"), "{text}: {code}");
+        let expected = if shown.ends_with("unresolved") { "= unresolved" } else { " + unresolved" };
+        assert!(text == shown && code.contains(expected), "{text}: {code}");
     }
 }
 
@@ -289,11 +297,15 @@ fn a_number_is_an_address_only_where_a_relocation_says_so() {
     // mov dword ptr [rip + data], (a number, the same as the address of the data); mov edi, zero; ret
     let store = |number: u32| [&[0xc7, 5, 0, 0, 0, 0][..], &number.to_le_bytes(), &[0xbf, 0, 0, 0, 0, 0xc3]].concat();
     let relocations = [to(1, 2, 2, 2, -8), to(1, 11, 10, 0, 0)];
+    let refs = |img: &Image, p: &Program| p.instructions(img, p.function_by_name("beta").unwrap(), false).into_iter().map(|i| i.refs).collect::<Vec<_>>();
     let (img, p) = analyze(with_beta(&store(data as u32), &[0; 48], &relocations));
-    let data = img.bin.sections[2].addr;
-    let beta = p.function_by_name("beta").unwrap();
-    let refs: Vec<_> = p.instructions(&img, beta, false).into_iter().map(|i| i.refs).collect();
-    assert_eq!(refs, [vec![data], vec![0], vec![]]);
+    assert_eq!(refs(&img, &p), [vec![img.bin.sections[2].addr], vec![0], vec![]]);
+
+    // One of two numbers: mov dword ptr [0], zero; mov dword ptr [zero], 0 (which is where `zero` is); shl dword ptr [data], 1; ret
+    let store = [&[0xc7, 4, 0x25][..], &[0; 8]].concat();
+    let code = [&store[..], &store, &[0xd1, 0x24, 0x25, 0, 0, 0, 0, 0xc3]].concat();
+    let (img, p) = analyze(with_beta(&code, &[0; 48], &[to(1, 7, 10, 0, 0), to(1, 11 + 3, 10, 0, 0), to(1, 22 + 3, 10, 2, 0)]));
+    assert_eq!(refs(&img, &p), [vec![0], vec![0], vec![img.bin.sections[2].addr], vec![]]);
 
     // zero: mov dword ptr [0], (the distance from its end to 0); ret. beta: mov eax, [0]; call [0]; lea rax, [rip + zero]; ret.
     // Only the last counts from itself.

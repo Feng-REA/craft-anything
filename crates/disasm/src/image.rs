@@ -2,7 +2,7 @@
 //! instruction decoding.
 
 use crate::DisasmError;
-use crate::decode::{Flow, Insn, Kind, Mode, Op, UNRESOLVED, decode, is_ip_relative};
+use crate::decode::{Flow, Insn, Kind, Mode, Op, UNRESOLVED, decode, displacement};
 use craft_anything_formats::relocatable::{Fixup, Holds};
 use craft_anything_formats::{Arch, Binary, Format, SymbolKind};
 use std::borrow::Cow;
@@ -152,17 +152,18 @@ impl Image {
     fn check_addresses(&self, insn: &mut Insn) {
         let (start, end, len) = (insn.addr, insn.end(), insn.len as usize);
         let fixups = self.bin.fixups_in(start, len);
-        let unknown = |f: &Fixup| f.holds == Holds::Unknown || f.addr < start || f.end() > end;
-        if fixups.iter().any(unknown) {
-            // An immediate is the last field of its instruction.
-            let last = fixups.iter().any(|f| unknown(f) && f.end() >= end);
-            let number = insn.ops.iter().any(|op| matches!(op, Op::Imm(_)));
-            hide_addresses(insn, last, fixups.iter().any(|f| unknown(f) && (f.end() < end || !number)));
+        // An x86 instruction can have two numbers: the one of its memory operand, and an immediate behind it.
+        let x86 = self.mode.and_then(|mode| displacement(mode, &self.read_linked(start, len)?));
+        let behind = x86.map(|(size, _)| start + size as u64);
+        let operand = |f: &Fixup| behind.is_none_or(|behind| f.addr < behind);
+        let immediate = |f: &Fixup| behind.is_none_or(|behind| f.end() > behind);
+        let unknown: Vec<_> = fixups.iter().filter(|f| f.holds == Holds::Unknown || f.addr < start || f.end() > end).collect();
+        if !unknown.is_empty() {
+            hide_addresses(insn, unknown.iter().any(|f| operand(f)), unknown.iter().any(|f| immediate(f)));
         }
-        if self.mode.is_some_and(Mode::is_x86) {
+        if let Some((_, near)) = x86 {
             // An operand that counts from the instruction has the distance in it.
-            let near = self.mode == Some(Mode::X64) && is_ip_relative(&self.read_linked(start, len).unwrap_or_default());
-            let given = |a: u64| fixups.iter().any(|f| f.holds == Holds::Address && f.value == a);
+            let given = |a: u64| fixups.iter().any(|f| f.holds == Holds::Address && f.value == a && operand(f));
             for op in &mut insn.ops {
                 if let Op::Mem(m) = op
                     && m.addr.take_if(|a| !near && !given(*a)).is_some()
@@ -171,7 +172,7 @@ impl Image {
                     *slot = None;
                 }
             }
-            let address = fixups.iter().find(|f| f.holds == Holds::Address && f.end() == end).map(|f| f.value);
+            let address = fixups.iter().find(|f| f.holds == Holds::Address && immediate(f)).map(|f| f.value);
             let of = |op: &Op| match op {
                 Op::Mem(m) => m.addr,
                 Op::Imm(v) => address.filter(|&a| a == *v as u64 || a == u64::from(*v as u32)),
@@ -192,14 +193,14 @@ impl Image {
     }
 }
 
-/// Say `UNRESOLVED` where the instruction has a placeholder for an address. `last`: also where that is
-/// an immediate. `offset`: also where a memory operand adds it to a register.
-fn hide_addresses(insn: &mut Insn, last: bool, offset: bool) {
+/// Say `UNRESOLVED` where the instruction has a placeholder for an address: in its memory `operand`, in
+/// its `immediate`, or as the target of a branch.
+fn hide_addresses(insn: &mut Insn, operand: bool, immediate: bool) {
     insn.refs.clear();
     let text = &mut insn.operands;
     for op in &mut insn.ops {
         match op {
-            Op::Mem(m) if offset || m.addr.is_some() || m.base.is_none() => {
+            Op::Mem(m) if operand => {
                 let registers = m.base.is_some() || m.index.is_some();
                 let base = m.base.take().map_or(UNRESOLVED.into(), |base| format!("{base} + {UNRESOLVED}"));
                 let placeholder = std::mem::take(&mut m.disp) != 0;
@@ -214,7 +215,7 @@ fn hide_addresses(insn: &mut Insn, last: bool, offset: bool) {
                     }
                 }
             }
-            Op::Imm(_) if !last => {}
+            Op::Imm(_) if !immediate => {}
             Op::Addr(_) | Op::Imm(_) => {
                 *op = Op::Reg(UNRESOLVED.into());
                 if !text.is_empty() {
