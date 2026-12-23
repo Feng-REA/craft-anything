@@ -1341,17 +1341,47 @@ fn android_method_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let java = if p.java_source {
         // For generic ZIP split sets where we extracted the base APK into memory, pass a
         // disposable `.apk` file to JADX (its generic ZIP loader does not inspect nested APKs).
+        struct TempJadxApk(PathBuf);
+        impl Drop for TempJadxApk {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
         let staged_apk = if pkg.split_base_extracted && !pkg.input.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")) {
             use std::io::Write as _;
-            tempfile::Builder::new().prefix("craft-jadx-").suffix(".apk").tempfile().ok().and_then(|mut f| {
-                f.write_all(&pkg.input.bytes).ok()?;
-                f.flush().ok()?;
-                Some(f)
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = ctx.session.config_dir().join("tmp");
+            std::fs::create_dir_all(&dir).ok().and_then(|()| {
+                let pid = std::process::id();
+                for _ in 0..32 {
+                    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                    let candidate = dir.join(format!("craft-jadx-{pid}-{n}.apk"));
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    match opts.open(&candidate) {
+                        Ok(mut f) => {
+                            let guard = TempJadxApk(candidate);
+                            f.write_all(&pkg.input.bytes).ok()?;
+                            f.flush().ok()?;
+                            drop(f);
+                            return Some(guard);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(_) => return None,
+                    }
+                }
+                None
             })
         } else {
             None
         };
-        let jadx_path = staged_apk.as_ref().map_or(pkg.input.path.as_path(), |f| f.path());
+        let jadx_path = staged_apk.as_ref().map_or(pkg.input.path.as_path(), |f| f.0.as_path());
         let (v, lim) = jadx_source(ctx, jadx_path, &dex::java_name(&class_desc));
         drop(staged_apk);
         if v.get("status").and_then(Value::as_str) == Some("ok") {
