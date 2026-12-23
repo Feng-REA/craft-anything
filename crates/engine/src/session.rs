@@ -316,8 +316,7 @@ impl Session {
 
     /// Record evidence in the ledger (and the project store, when a project is open).
     pub fn record(&mut self, mut ev: Evidence) -> Result<(), ToolError> {
-        // A copy saved before its tool said that it repeats text of the target doesn't take the mark away.
-        ev.carries_target_content |= self.ledger.get(&ev.id).is_some_and(|known| known.carries_target_content);
+        self.keep_mark(&mut ev);
         if let Some(project) = &self.project {
             project.store_evidence(&ev)?;
         }
@@ -329,6 +328,11 @@ impl Session {
         }
         self.ledger.insert(ev.id.clone(), ev);
         Ok(())
+    }
+
+    /// A copy saved before its tool said that it repeats text of the target doesn't take the mark away.
+    fn keep_mark(&self, ev: &mut Evidence) {
+        ev.carries_target_content |= self.ledger.get(&ev.id).is_some_and(|known| known.carries_target_content);
     }
 
     pub fn evidence(&self, id: &str) -> Option<&Evidence> {
@@ -492,7 +496,8 @@ impl Session {
             }
         }
         // Oldest first into the ledger so `ledger()` (newest first) matches write order.
-        for ev in loaded.into_iter().rev() {
+        for mut ev in loaded.into_iter().rev() {
+            self.keep_mark(&mut ev);
             if !self.ledger.contains_key(&ev.id) {
                 self.order.push(ev.id.clone());
             }
@@ -529,6 +534,26 @@ mod tests {
         session.record(Evidence { carries_target_content: true, ..old.clone() }).unwrap();
         session.record(old.clone()).unwrap();
         assert!(session.evidence(&old.id).unwrap().carries_target_content);
+
+        // Nor does the one of a project that can only be read, when it is opened again.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = crate::testing::temp_dir();
+            let project = Project::create(&dir.join("old.cany"), "old", Purpose::Education).unwrap();
+            project.store_evidence(&old).unwrap();
+            let folder = std::fs::read_dir(project.root.join("evidence")).unwrap().next().unwrap().unwrap().path();
+            let allow = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            let mut session = crate::testing::session();
+            session.open_project(project.clone()).unwrap();
+            allow(0o555);
+            let recorded = session.record(Evidence { carries_target_content: true, ..old.clone() });
+            let opened = session.open_project(project.clone());
+            allow(0o755);
+            recorded.and(opened).unwrap();
+            assert!(!project.load_evidence(&old.id).unwrap().carries_target_content, "the saved one couldn't be changed");
+            assert!(session.evidence(&old.id).unwrap().carries_target_content);
+        }
     }
 
     /// A session that opens a second project must not carry the first project's ledger or open
