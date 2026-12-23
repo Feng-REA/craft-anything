@@ -4094,6 +4094,13 @@ Owner: open · Status: in progress
       — claimed: AlexJoaquimPereira, branch bugfix/r3.12-string-reference-count
 - [x] List each Objective-C class and category address once when ordinary and non-lazy registration tables overlap, keeping distinct same-named definitions separate.
       — claimed: Afloat16, branch bugfix/r3.12-objc-nonlazy-identity-20261111
+- [x] An Objective-C class whose superclass is in another library (`NSObject`, `NSException`) is
+      listed with that superclass, and a category on such a class with the class's name. In current
+      Mach-O files the superclass was missing, or a nonsense name made of the file's header bytes,
+      because the number of an import was taken for an address. The image's own pointer format now
+      tells the two apart. Older files, which keep the name in a table that isn't read yet, say that
+      it is missing.
+      — claimed: haranishi, branch bugfix/r3.12-objc-imported-superclass
 - [x] Require complete Objective-C method record strides before reading absolute or relative method fields.
       — claimed: Afloat16, branch bugfix/r3.12-objc-method-record-stride-20261109
 - [x] Keep Mach-O function starts within their declared payload.

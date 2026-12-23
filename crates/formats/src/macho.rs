@@ -30,6 +30,72 @@ pub fn fat_slices(data: &[u8]) -> Result<Vec<FatSlice>, FormatError> {
 #[path = "macho_legacy.rs"]
 mod legacy;
 
+/// What `LC_DYLD_CHAINED_FIXUPS` says about the pointers in the data of an image. They are packed
+/// words (a target or the number of an import, the way to the next pointer, flags) that only
+/// this format tells apart; the layouts are in Apple's `<mach-o/fixup-chains.h>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainedFixups {
+    /// `DYLD_CHAINED_PTR_*`; 0 when no segment has a pointer, `None` when the table can't be read.
+    pub pointer_format: Option<u16>,
+    /// The command's payload in the whole file.
+    pub offset: u64,
+    pub size: u32,
+}
+
+/// What a packed pointer stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackedPointer {
+    /// The number of an entry in the image's import table.
+    Import(u64),
+    Address(u64),
+}
+
+/// `None` for the formats of 32-bit images, kernel collections and shared caches.
+fn unpack(format: u16, image_base: u64, word: u64) -> Option<PackedPointer> {
+    let arm64e = match format {
+        2 | 6 => false,
+        1 | 7 | 9 | 10 | 12 => true,
+        _ => return None,
+    };
+    if (word >> if arm64e { 62 } else { 63 }) & 1 != 0 {
+        return Some(PackedPointer::Import(word & if matches!(format, 2 | 6 | 12) { 0xff_ffff } else { 0xffff }));
+    }
+    // The top bit of an arm64e word marks a signed pointer: 32 bits from the base.
+    let signed = word >> 63 != 0;
+    let target = word
+        & match (arm64e, signed) {
+            (false, _) => 0xf_ffff_ffff,
+            (true, false) => 0x7ff_ffff_ffff,
+            (true, true) => 0xffff_ffff,
+        };
+    let from_base = signed || matches!(format, 6 | 7 | 9 | 12);
+    Some(PackedPointer::Address(if from_base { image_base.wrapping_add(target) } else { target }))
+}
+
+fn chained_format(data: &[u8], start: u32, size: u32) -> Option<u16> {
+    let payload = Reader::new(data.get(start as usize..)?.get(..size as usize)?);
+    // The starts come after the 28 bytes of the header.
+    let starts = payload.u32_le(4).filter(|&at| at >= 28)? as usize;
+    let segments = payload.u32_le(starts)? as usize;
+    if segments > MAX_CMDS {
+        return None;
+    }
+    let mut format = 0;
+    for i in 0..segments {
+        let segment = payload.u32_le(starts.checked_add(4 + i * 4)?)? as usize;
+        if segment == 0 {
+            continue;
+        }
+        let named = payload.u16_le(starts.checked_add(segment)?.checked_add(6)?)?;
+        // The system doesn't load an image whose segments name different formats.
+        if named == 0 || (format != 0 && named != format) {
+            return None;
+        }
+        format = named;
+    }
+    Some(format)
+}
+
 #[derive(Debug, Clone)]
 struct MSection {
     sectname: String,
@@ -194,6 +260,12 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
             }
             0x8000_0034 => {
                 b.info.insert("fixups".into(), "chained fixups".into());
+                let (start, size) = (r.u32_le(pos + 8).unwrap_or(0), r.u32_le(pos + 12).unwrap_or(0));
+                let pointer_format = chained_format(data, start, size);
+                if pointer_format.is_none() {
+                    b.warnings.push("the description of the packed pointers (LC_DYLD_CHAINED_FIXUPS) can't be read".into());
+                }
+                b.chained_fixups = Some(ChainedFixups { pointer_format, offset: b.slice_offset.saturating_add(u64::from(start)), size });
             }
             0x22 | 0x8000_0022 => {
                 b.info.insert("fixups".into(), "dyld info (rebase/bind opcodes)".into());
@@ -353,6 +425,11 @@ fn decode_ptr(b: &Binary, raw: u64) -> Option<u64> {
     if raw == 0 {
         return None;
     }
+    if let Some(packed) = packed_pointer(b, raw) {
+        let PackedPointer::Address(target) = packed else { return None };
+        // An image that isn't moved can also hold plain addresses.
+        return [target, raw].into_iter().find(|&a| b.va_to_offset(a).is_some());
+    }
     // __PAGEZERO is mapped but has no file bytes. A small chained target
     // offset inside it must still reach the image-base fallback below.
     if b.va_to_offset(raw).is_some() {
@@ -369,6 +446,32 @@ fn decode_ptr(b: &Binary, raw: u64) -> Option<u64> {
     }
     let t = b.image_base.wrapping_add(t36);
     b.va_to_offset(t).is_some().then_some(t)
+}
+
+/// The word unpacked, when the image says how its pointers are packed.
+fn packed_pointer(b: &Binary, raw: u64) -> Option<PackedPointer> {
+    unpack(b.chained_fixups?.pointer_format?, b.image_base, raw)
+}
+
+/// The name of the class that an entry of the image's import table stands for.
+fn imported_class(data: &[u8], b: &Binary, import: u64) -> Option<String> {
+    let fixups = b.chained_fixups?;
+    let payload = Reader::new(data.get(usize::try_from(fixups.offset).ok()?..)?.get(..fixups.size as usize)?);
+    let (imports, symbols, count) = (payload.u32_le(8)? as usize, payload.u32_le(12)? as usize, payload.u32_le(16)?);
+    // A compressed string table can't be read.
+    if import >= u64::from(count) || payload.u32_le(24)? != 0 {
+        return None;
+    }
+    let entry = |size: usize| usize::try_from(import).ok()?.checked_mul(size)?.checked_add(imports);
+    let name = match payload.u32_le(20)? {
+        1 => payload.u32_le(entry(4)?)? >> 9,
+        2 => payload.u32_le(entry(8)?)? >> 9,
+        3 => payload.u32_le(entry(16)?.checked_add(4)?)?,
+        _ => return None,
+    };
+    let rest = payload.data().get(symbols.checked_add(name as usize)?..)?;
+    let symbol = std::ffi::CStr::from_bytes_until_nul(rest.get(..1024).unwrap_or(rest)).ok()?.to_string_lossy();
+    symbol.strip_prefix("_OBJC_CLASS_$_").filter(|n| !n.is_empty()).map(String::from)
 }
 
 fn section_words(data: &[u8], b: &Binary, names: &[&str]) -> Vec<u64> {
@@ -428,13 +531,27 @@ fn method_list(data: &[u8], b: &Binary, list: u64, kind: &'static str, out: &mut
 }
 
 fn class_ro(data: &[u8], b: &Binary, class: u64) -> Option<u64> {
-    let raw = b.read_ptr(data, class + 32)?;
-    decode_ptr(b, raw & !7).or_else(|| decode_ptr(b, raw & 0x0000_7fff_ffff_fff8))
+    let word = b.read_ptr(data, class + 32)? & !7;
+    // Without its top bits, a packed pointer to another library would look like an address.
+    decode_ptr(b, word).or_else(|| decode_ptr(b, word & 0x0000_7fff_ffff_ffff).filter(|_| packed_pointer(b, word).is_none()))
 }
 
 fn class_name(data: &[u8], b: &Binary, class: u64) -> Option<String> {
     let ro = class_ro(data, b, class)?;
     ptr_at(data, b, ro + 0x18).and_then(|a| cstr_at(data, b, a))
+}
+
+/// The name of the class a slot points at, in this image or, by its import, in another one.
+fn class_name_at(data: &[u8], b: &Binary, slot: u64, warnings: &mut Vec<String>) -> Option<String> {
+    let raw = b.read_ptr(data, slot)?;
+    let Some(PackedPointer::Import(import)) = packed_pointer(b, raw) else {
+        return decode_ptr(b, raw).and_then(|class| class_name(data, b, class));
+    };
+    let name = imported_class(data, b, import);
+    if name.is_none() {
+        warnings.push(format!("the class that {slot:#x} points at is in another library, and its name can't be read"));
+    }
+    name
 }
 
 /// Objective-C classes, categories, protocols and selectors of a 64-bit Mach-O. `data` is the
@@ -445,6 +562,13 @@ pub fn objc_metadata(data: &[u8], b: &Binary) -> ObjcMetadata {
         m.warnings.push("Objective-C metadata is decoded for 64-bit images only".into());
         return m;
     }
+    if b.chained_fixups.is_some_and(|f| f.pointer_format.is_none_or(|format| format != 0 && unpack(format, 0, 0).is_none())) {
+        m.warnings.push("this file's packed pointers can't be read; names below may be missing or wrong".into());
+    }
+    // An older image keeps the names of other libraries' classes in its bind opcodes, which
+    // aren't read here; the pointer itself is zero, as in a root class.
+    let old_binds = b.info.get("fixups").is_some_and(|f| f.starts_with("dyld info"));
+    let mut unnamed = 0usize;
     let mut seen_classes = BTreeSet::new();
     for class in section_words(data, b, &["__objc_classlist", "__objc_nlclslist"]) {
         if seen_classes.contains(&class) {
@@ -470,9 +594,17 @@ pub fn objc_metadata(data: &[u8], b: &Binary) -> ObjcMetadata {
         {
             method_list(data, b, list, "+", &mut methods);
         }
-        let superclass = ptr_at(data, b, class + 8).and_then(|s| class_name(data, b, s));
+        let superclass = class_name_at(data, b, class + 8, &mut m.warnings);
+        if old_binds && b.read_ptr(data, class + 8) == Some(0) {
+            // The class's flags say whether it is a root class (RO_ROOT).
+            let flags = class_ro(data, b, class).and_then(|ro| Reader::new(b.read(data, ro, 4)?).u32_le(0));
+            unnamed += usize::from(flags.is_some_and(|f| f & 2 == 0));
+        }
         let swift = b.read_ptr(data, class + 32).is_some_and(|raw| raw & 3 != 0) || name.starts_with("_Tt");
         m.classes.push(ObjcClass { name, addr: class, superclass, category: None, methods, swift });
+    }
+    if unnamed > 0 {
+        m.warnings.push(format!("{unnamed} class(es) have a superclass in another library; this older file keeps its name in a table that isn't read yet"));
     }
     let mut seen_categories = BTreeSet::new();
     for cat in section_words(data, b, &["__objc_catlist", "__objc_nlcatlist"]) {
@@ -484,7 +616,7 @@ pub fn objc_metadata(data: &[u8], b: &Binary) -> ObjcMetadata {
         }
         let Some(cat_name) = ptr_at(data, b, cat).and_then(|a| cstr_at(data, b, a)) else { continue };
         seen_categories.insert(cat);
-        let cls = ptr_at(data, b, cat + 8).and_then(|c| class_name(data, b, c)).unwrap_or_else(|| "(external class)".into());
+        let cls = class_name_at(data, b, cat + 8, &mut m.warnings).unwrap_or_else(|| "(external class)".into());
         let mut methods = Vec::new();
         if let Some(list) = ptr_at(data, b, cat + 16) {
             method_list(data, b, list, "-", &mut methods);
