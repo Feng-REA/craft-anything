@@ -27,7 +27,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary,
             beginner,
             toolset: Toolset::Application,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema,
             run,
@@ -1284,6 +1284,40 @@ mod tests {
         for tool in ["app_graphs_compare", "js_exports_compare"] {
             let path = call(&e, tool, json!({"left": left.clone(), "right": right.clone()})).unwrap();
             assert!(!path["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "source_map_unreadable"), "{tool} path inputs: {path}");
+        }
+    }
+
+    /// A saved graph that holds one page of its modules is read again with the options it was made
+    /// with, so it compares, limitations included, like the one that holds them all.
+    #[test]
+    fn a_saved_page_of_a_graph_keeps_its_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let requests = (0..20).map(|n| format!("fetch('https://example.com/{n}');\n")).collect();
+        let main = "require('./a.js');\nrequire('./b.js');\n".to_string();
+        let files = [("package.json", r#"{"name":"app","main":"main.js"}"#.into()), ("main.js", main), ("a.js", String::new()), ("b.js", requests)];
+        let app = fx::write_files(&dir.path().join("app"), &files).unwrap();
+        let more = fx::write_files(&dir.path().join("more"), &[("c.js", String::new())]).unwrap();
+        let e = Engine::new(crate::testing::session());
+        for (options, modules) in [
+            (json!({"source_paths": [more]}), 4),
+            (json!({"max_file_bytes": 100}), 2),
+            (json!({"max_total_bytes": 100}), 2),
+            (json!({"max_files": 3}), 3),
+            (json!({"max_nodes": 16}), 3),
+        ] {
+            let map = |limit: usize| {
+                let mut p = options.clone();
+                p["input_path"] = json!(app);
+                p["limit"] = json!(limit);
+                call(&e, "js_app_map", p).unwrap()
+            };
+            let (page, all) = (map(1), map(100));
+            assert_eq!(all["result"]["modules_total"], modules, "{options}");
+            let d = call(&e, "app_graphs_compare", json!({"left": retained(&page), "right": retained(&all)})).unwrap();
+            assert_eq!(d["params"]["left"], d["params"]["right"], "{options}");
+            let limitations =
+                |side: &str| -> Vec<&str> { d["limitations"].as_array().unwrap().iter().filter_map(|l| l["message"].as_str()?.strip_prefix(side)).collect() };
+            assert_eq!(limitations("left: "), limitations("right: "), "{options}");
         }
     }
 

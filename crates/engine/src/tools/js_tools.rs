@@ -8,7 +8,7 @@ use craft_anything_analysis::js_trace::{RuntimeScript, reconcile, runtime_script
 use craft_anything_evidence::{Confidence, Coverage, ErrorCode, EvidenceBuilder, Limitation, Location, Subject, ToolError, sha256_hex};
 use craft_anything_formats::{asar, zip};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Static analysis of an Electron app (app.asar or unpacked folder), a web bundle folder, a ZIP or a single script into an application graph: package and entry points (main, preload, renderer), BrowserWindow webPreferences, the IPC channel map (ipcMain.handle/on ↔ ipcRenderer.invoke/send, contextBridge members), module imports, bundler and chunk splitting (webpack, esbuild, browserify; Vite/Rollup detected), routes, HTTP endpoints, storage, platform effects, native modules, vendors and source maps. Built-in parser; nothing is executed.",
             beginner: "Look inside a desktop app built with web technology (Electron) or a website's code, and map how its pieces talk to each other.",
             toolset: Toolset::Javascript,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<AnalyzeParams>,
             run: js_app_map,
@@ -39,7 +39,7 @@ pub fn specs() -> Vec<ToolSpec> {
     ]
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum InputFormat {
     /// Detect from the path: folder, ASAR, ZIP or single file.
@@ -51,7 +51,7 @@ pub enum InputFormat {
     File,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum IntegrityPolicy {
     /// Stop when an ASAR integrity hash does not match its file.
@@ -61,7 +61,7 @@ pub enum IntegrityPolicy {
     Continue,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnalyzeParams {
     /// Absolute path of an app.asar, an unpacked Electron app or web bundle folder, a ZIP, or one .js/.html file.
@@ -466,7 +466,7 @@ fn js_app_map(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError>
         coverage.status = craft_anything_evidence::CoverageStatus::Partial;
     }
     let mut b = EvidenceBuilder::new("js_app_map", subject, env(ctx))
-        .params(json!({"input_path": p.input_path, "include_node_modules": p.include_node_modules, "max_nodes": p.max_nodes, "offset": p.offset, "limit": p.limit, "source_paths": p.source_paths}))
+        .params(json!(p))
         .result(result)
         .summary(summary)
         .confidence(Confidence::Derived)
@@ -474,7 +474,7 @@ fn js_app_map(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError>
         .coverage(coverage)
         .location(Location::new("path", p.input_path.clone()));
     if !complete_modules {
-        b = b.limitation(Limitation::new("paged_modules", "Only one page of module summaries is included; tools that take this evidence need every module, so pass the input path to them or use offset=0 with a limit above modules_total."));
+        b = b.limitation(Limitation::new("paged_modules", "Only one page of module summaries is included; tools that take this evidence need every module, so they read the app again with the same options, and it must be unchanged. To keep them all here, use offset=0 with a limit above modules_total."));
     }
     if let Some(m) = &g.entry_points.main {
         b = b.location(Location::new("module", m.clone()).with_label("main"));
@@ -502,9 +502,12 @@ pub(crate) fn load_graph_with_limitations(ctx: &Ctx<'_>, v: &Value) -> Result<(A
         serde_json::from_value(ev.result.clone()).map_err(|e| ToolError::invalid(format!("evidence {} does not hold an application graph: {e}", ev.id)))?;
     let mut lims = ev.limitations.clone();
     if shown < total {
-        // A paged record: re-analyse the recorded input for the full module list.
+        // A paged record: re-analyse the recorded input for the full module list, with the options
+        // it was made with, since others give another graph.
         if let Some(path) = ev.params.get("input_path").and_then(Value::as_str) {
-            let (full, _, full_lims, _) = analyze_to_graph(ctx, &AnalyzeParams::for_path(path))?;
+            let recorded = serde_json::from_value(ev.params.clone()).unwrap_or_else(|_| AnalyzeParams::for_path(path));
+            // Files that don't match their hashes are said, as for a path: here nobody can ask for that.
+            let (full, _, full_lims, _) = analyze_to_graph(ctx, &AnalyzeParams { if_tampered: IntegrityPolicy::Continue, ..recorded })?;
             if full.graph_id != g.graph_id {
                 return Err(ToolError::new(ErrorCode::FileChanged, format!("{path} changed since evidence {} was recorded", ev.id)));
             }

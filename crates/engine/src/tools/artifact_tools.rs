@@ -12,6 +12,7 @@ use craft_anything_formats::{asar, zip};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -23,7 +24,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Content-addressed inventory of a ZIP/APK/IPA/JAR, Electron ASAR, app bundle or folder: every file with size, kind, role and sha256; nested archives opened to a bounded depth; ASAR integrity hashes and ZIP CRCs checked. Paged (offset/limit).",
             beginner: "List everything packed inside an app or archive, with a fingerprint for each file.",
             toolset: Toolset::Core,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<InspectArtifactParams>,
             run: core_archive_show,
@@ -126,13 +127,13 @@ pub(crate) fn unlisted_note(unlisted: &[(String, String)]) -> Option<String> {
     if unlisted.is_empty() {
         return None;
     }
-    let first = unlisted.iter().take(5).map(|(rel, e)| format!("{rel} ({e})")).collect::<Vec<_>>().join(", ");
-    let more = unlisted.len().saturating_sub(5);
-    Some(format!(
-        "{} folder(s) couldn't be listed in full, so some or all of what they hold is missing: {first}{}",
-        unlisted.len(),
-        if more > 0 { format!(" and {more} more") } else { String::new() }
-    ))
+    Some(format!("{} folder(s) couldn't be listed in full, so some or all of what they hold is missing: {}", unlisted.len(), first_named(unlisted)))
+}
+
+fn first_named(missing: &[(String, String)]) -> String {
+    let first = missing.iter().take(5).map(|(rel, e)| format!("{rel} ({e})")).collect::<Vec<_>>().join(", ");
+    let more = missing.len().saturating_sub(5);
+    format!("{first}{}", if more > 0 { format!(" and {more} more") } else { String::new() })
 }
 
 /// The error for a walk that found nothing to work on: `what` alone when the walk saw every folder,
@@ -144,6 +145,11 @@ pub(crate) fn nothing_found_error(what: String, unlisted: &[(String, String)]) -
             ToolError::invalid(format!("{what}; {note}")).with_remediation("Make those folders readable (or close what holds them open), then try again.")
         }
     }
+}
+
+/// What a tool says about files it couldn't read, as (path, reason), if any.
+pub(crate) fn unread_files_note(unread: &[(String, String)]) -> Option<String> {
+    (!unread.is_empty()).then(|| format!("{} file(s) couldn't be read, so what they hold is missing: {}", unread.len(), first_named(unread)))
 }
 
 /// A limitation naming the `.gitignore` files whose rules were skipped, if any.
@@ -739,6 +745,8 @@ fn inventory_path_unlisted(path: &Path, limits: InvLimits, cancel: &CancelToken)
         entries.extend(walked.links.iter().map(|l| (l.as_str(), WalkEntry::Link)));
         entries.extend(walked.files.iter().map(|f| (f.rel.as_str(), WalkEntry::File(f))));
         entries.sort_by(|a, b| path_order(a.0, b.0));
+        // Looked up once for each folder, so many folders that can't be listed don't each cost a scan of them all.
+        let unlisted: HashMap<&str, &str> = walked.unlisted.iter().map(|(rel, reason)| (rel.as_str(), reason.as_str())).collect();
         let mut total = 0u64;
         for (rel, entry) in entries {
             cancel.check()?;
@@ -749,8 +757,8 @@ fn inventory_path_unlisted(path: &Path, limits: InvLimits, cancel: &CancelToken)
             }
             match entry {
                 WalkEntry::Dir => {
-                    let failed = walked.unlisted.iter().find(|(r, _)| r == rel);
-                    inv.add_marker(rel, "directory", 0, failed.map(|(_, e)| format!("couldn't be listed in full: {e}")));
+                    let failed = unlisted.get(rel);
+                    inv.add_marker(rel, "directory", 0, failed.map(|e| format!("couldn't be listed in full: {e}")));
                 }
                 WalkEntry::Link => inv.add_marker(rel, "link", 0, Some("symbolic link (not followed)".into())),
                 WalkEntry::File(f) => {

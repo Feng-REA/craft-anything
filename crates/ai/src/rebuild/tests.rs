@@ -4704,6 +4704,67 @@ fn a_stopped_build_answers_the_check_it_took() {
     assert!(self_check::taken_mark(&ws.root, &id).unwrap().is_file(), "the mark is left for the asker to read");
 }
 
+/// #3108: a builder that stops waiting while its check runs (its wait ran out, or its call was
+/// cancelled) doesn't end the build when the result comes.
+#[test]
+fn a_check_the_builder_stopped_waiting_for_does_not_end_the_build() {
+    /// Withdraws the request while the check runs, as `rebuild_check` does when its wait ends.
+    struct GivesUp(PathBuf);
+    impl Check for GivesUp {
+        fn id(&self) -> &'static str {
+            "gives-up"
+        }
+        fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+            let asks = Inbox::new(&self.0);
+            for r in asks.pending() {
+                assert!(asks.wait(&r.id, Duration::ZERO, &|| true).is_none());
+            }
+            // The builder carries on, and changes the build the check is still looking at.
+            std::fs::create_dir_all(cx.ws.app_dir()).unwrap();
+            std::fs::write(cx.ws.app_dir().join("main.rs"), "fn main() {}").unwrap();
+            Ok(CheckResult::new("gives-up", cx.round, true, ""))
+        }
+    }
+    struct Kind;
+    impl TargetKind for Kind {
+        fn id(&self) -> &'static str {
+            SheetKind.id()
+        }
+        fn words(&self) -> KindWords {
+            SheetKind.words()
+        }
+        fn detect(&self, cx: &DetectCx) -> Option<u32> {
+            SheetKind.detect(cx)
+        }
+        fn default_stack(&self, cx: &DetectCx) -> &'static str {
+            SheetKind.default_stack(cx)
+        }
+        fn goal(&self) -> &'static str {
+            SheetKind.goal()
+        }
+        fn checks(&self, ws: &Workspace) -> Vec<Box<dyn Check>> {
+            vec![Box::new(GivesUp(self_check::asks_dir(&ws.root)))]
+        }
+    }
+
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let mut w = check_worker(&ws, false);
+    w.self_check = Some((Arc::new(Kind), 90.0));
+    let asks = Inbox::new(self_check::asks_dir(&ws.root));
+    asks.post(craft_anything_engine::inbox::RequestKind::Question, "Check the build", "", Vec::new(), false, None).unwrap();
+    w.answer_self_checks(&mut ws).expect("the build goes on");
+    assert!(asks.pending().is_empty(), "the check ran, and the request was withdrawn during it");
+    // The build isn't the one that was checked any more, so the result isn't kept for the next check.
+    let mut ran = false;
+    w.checks_unless_unchanged(&ws, &Kind, 1, |_| {
+        ran = true;
+        Ok(Vec::new())
+    })
+    .unwrap();
+    assert!(ran, "it is checked again");
+}
+
 /// #1734 review: a tool finished while another held the session, so the investigation view waited
 /// for a free moment; a stopped check then ended the turn early. The view still gets what the
 /// finished tool wrote.
@@ -5398,6 +5459,91 @@ fn a_persons_own_project_is_judged_by_its_own_build_and_tests_whatever_its_kind(
     assert!(report.contains("own-tests: not run"), "{report}");
 }
 
+/// R2.7 through the worker, with the real `cargo` on a project made in a temp folder: the tests
+/// that fail before a request aren't held against its build, and what a build breaks is, also by
+/// the request after it.
+#[test]
+#[ignore = "requires cargo on PATH; builds and runs a tiny crate that has no dependencies"]
+fn a_persons_own_failing_tests_are_run_before_the_request_and_not_held_against_the_build() {
+    use craft_anything_engine::workspace::{ExistingFiles::Edit, OWN_TESTS_BASELINE};
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join("src")).unwrap();
+    std::fs::write(d.path().join("Cargo.toml"), "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    // `carries` always fails; `fine` passes while it expects 2.
+    let source = |fine: i32| {
+        format!(
+            "pub fn add(a: i32, b: i32) -> i32 {{ a + b }}\n#[cfg(test)]\nmod tests {{\n    use super::*;\n    #[test] fn carries() {{ assert_eq!(add(2, 2), 5); }}\n    #[test] fn fine() {{ assert_eq!(add(1, 1), {fine}); }}\n}}\n"
+        )
+    };
+    let write = |text: &str| std::fs::write(d.path().join("src/lib.rs"), text).unwrap();
+    write(&source(2));
+    let ws = Workspace::create_at(d.path(), "Mine", "Add a function", TargetRef::None, Some(Edit)).unwrap();
+    let worker = check_worker(&ws, false);
+    let request = || worker.start_own_tests_baseline(&ws, true).unwrap();
+    let build = |text: &str| {
+        worker.own_tests_unchecked(&ws.root).unwrap();
+        write(text);
+    };
+    let own_tests = || worker.run_checks(&ws, &GameKind, 1).unwrap().into_iter().find(|c| c.check == kinds::own::OwnTestsCheck::ID).unwrap();
+    let record = || std::fs::read_to_string(ws.root.join(OWN_TESTS_BASELINE)).unwrap();
+
+    request();
+    assert!(record().contains("tests::carries") && !record().contains("tests::fine"), "{}", record());
+    assert!(ws.is_own_record(&ws.root.join(OWN_TESTS_BASELINE)), "the builder doesn't change it");
+    build(&source(3));
+    let broken = own_tests();
+    assert!(!broken.passed && broken.note.contains("tests::fine") && broken.note.contains("Already failing before it"), "{}", broken.note);
+    // Asked again to put it right, what it broke isn't an old failure.
+    request();
+    assert!(!own_tests().passed);
+    build(&source(2));
+    let held = own_tests();
+    assert!(held.passed && held.note.starts_with("Nothing new fails") && held.note.contains("tests::carries"), "{}", held.note);
+
+    // What the person breaks by hand between two requests is theirs, unless this is turned off.
+    write(&source(3));
+    request();
+    let theirs = own_tests();
+    assert!(theirs.passed && theirs.note.contains("tests::fine"), "{}", theirs.note);
+    worker.engine.session().settings.build.baseline_own_tests = false;
+    let off = own_tests();
+    assert!(!off.passed && off.note.starts_with("The project's tests failed"), "{}", off.note);
+    worker.engine.session().settings.build.baseline_own_tests = true;
+
+    // Output too long to keep is cut, and no names are read from what is left of it.
+    write("#[cfg(test)]\nmod tests {\n    #[test] fn loud() { print!(\"{}\", \"x\".repeat(9_000_000)); panic!(\"loud\"); }\n}\n");
+    request();
+    let cut = own_tests();
+    assert!(!cut.passed && cut.note.contains("their names can't be read"), "{}", cut.note);
+}
+
+/// The round after the builder's turn can stand on the builder's own check, without running
+/// anything: what that found about a person's tests counts from then on, and only while the
+/// record it went by does.
+#[test]
+fn a_kept_round_settles_a_persons_tests_and_goes_with_their_record() {
+    use craft_anything_engine::workspace::{ExistingFiles::Edit, OWN_TESTS_BASELINE};
+    use std::cell::Cell;
+    let (_d, ws) = own_folder("index.html", Edit);
+    let w = check_worker(&ws, false);
+    w.start_own_tests_baseline(&ws, true).unwrap();
+    w.own_tests_unchecked(&ws.root).unwrap();
+    let runs = Cell::new(0);
+    let check = |round| {
+        w.checks_unless_unchanged(&ws, &GameKind, round, |_| {
+            runs.set(runs.get() + 1);
+            Ok(vec![CheckResult::new(kinds::own::OwnTestsCheck::ID, round, true, "passed")])
+        })
+        .unwrap();
+        let record: Value = serde_json::from_slice(&std::fs::read(ws.root.join(OWN_TESTS_BASELINE)).unwrap()).unwrap();
+        (runs.get(), record["settled"].as_bool())
+    };
+    assert_eq!(check(self_check::SELF_CHECK_ROUND), (1, Some(false)), "the builder goes on after its own check");
+    assert_eq!(check(1), (1, Some(true)), "the round after its turn stands on it");
+    w.engine.session().settings.build.baseline_own_tests = false;
+    assert_eq!(check(2).0, 2, "with no record to go by, checked again though no file changed");
+}
+
 /// A round of the builder's own checks has a time limit and looks at Pause before each check. A
 /// check that couldn't start is a failed result with the reason, never a silent wait.
 #[test]
@@ -5595,12 +5741,37 @@ fn a_question_names_a_replaced_saved_builder() {
     .unwrap();
     let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
     ws.set_person(|m| m.builder = Some("Off".into())).unwrap();
-    let answered = super::question::ask(&hub, &settings, None, &ws, "where is it?", &CancelToken::default()).unwrap();
+    let answered = super::question::ask(&hub, &settings, None, &ws, "where is it?", None, &CancelToken::default()).unwrap();
     assert_eq!(answered.backend, "Claude");
     let notice = answered.builder_notice.as_deref().unwrap_or_default();
     assert_eq!(notice, "The AI chosen for this project (Off) is turned off or no longer set up. Claude builds instead.");
     let response = serde_json::to_value(&answered).unwrap();
     assert_eq!(response["builder_replacement"], serde_json::json!({"saved": "Off", "used": "Claude"}));
+}
+
+/// #3102: a question can go to another AI than the project's builder, so an agent that can't be
+/// held to reading doesn't leave it unanswered. A local server needs no key.
+#[test]
+fn a_question_goes_to_the_ai_named_for_it_instead_of_the_builder() {
+    let reply = crate::tests::chat_sse(&[
+        serde_json::json!({"choices":[{"delta":{"content":"In app/src."}}]}),
+        serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+    ]);
+    let (url, _) = crate::tests::mock(vec![(200, "text/event-stream", reply)]);
+    let d = tempfile::tempdir().unwrap();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    let hub = crate::AiHub::with_stores(engine, d.path().join("config.toml"), crate::KeyStore::file_only(d.path().join("keys.toml")));
+    let mut settings = craft_anything_engine::testing::session().settings;
+    settings.ai = toml::from_str(&format!(
+        "[[backends]]\nname = \"OpenCode\"\nkind = \"agent_cli\"\nmodel = \"opencode\"\nenabled = true\n\n[[backends]]\nname = \"Local\"\nkind = \"openai_compatible\"\nmodel = \"test\"\nbase_url = \"{url}/v1\"\nenabled = true\n"
+    ))
+    .unwrap();
+    let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+    ws.set_person(|m| m.builder = Some("OpenCode".into())).unwrap();
+    let ask = |backend| super::question::ask(&hub, &settings, None, &ws, "where is it?", backend, &CancelToken::default());
+    assert!(ask(None).unwrap_err().message.contains("only reading"), "the builder is refused");
+    let answered = ask(Some("Local")).unwrap();
+    assert_eq!((answered.backend.as_str(), answered.answer.as_str()), ("Local", "In app/src."));
 }
 
 /// A name given on purpose is never ignored: a backend that is off is refused in words that say
@@ -6244,11 +6415,12 @@ fn filesystem_diagnostics_leave_out_the_path_and_the_raw_error() {
     log::set_max_level(log::LevelFilter::Trace);
     let d = tempfile::tempdir().unwrap();
     let private = d.path().join("private-client-folder");
-    std::fs::write(&private, b"a file, not a folder").unwrap();
-    let inside = private.join("notes.md");
+    std::fs::create_dir(&private).unwrap();
+    // Reading a folder as a file fails everywhere, but not with "not found" (Linux: is a directory, Windows: access denied).
+    let inside = &private;
 
     LOG.0.lock().unwrap().clear();
-    let got = crate::fsio::present(std::fs::read(&inside), "Reading a note file");
+    let got = crate::fsio::present(std::fs::read(inside), "Reading a note file");
     assert!(got.is_none());
     let logged = LOG.0.lock().unwrap().join("\n");
     assert!(logged.contains("Reading a note file failed"), "the failure is logged: {logged}");
@@ -6344,4 +6516,24 @@ fn a_cancelled_notes_step_is_logged_apart_from_a_failed_status_save() {
     for private in ["private-client-folder", &d.path().to_string_lossy(), "secret-note-text", "not a project file"] {
         assert!(!logged.contains(private), "the log repeats {private}: {logged}");
     }
+}
+
+/// R5.3: a signed-out remote Claude Code stops before its first turn, as locally; a Codex status
+/// can't see another provider's key, so a signed-out Codex leaves the error to its run.
+#[test]
+fn a_remote_signed_out_claude_build_stops_before_it_starts_but_codex_does_not() {
+    use crate::cli_agents::AgentAdapters;
+    let adapters = AgentAdapters::built_in();
+    let status = |signed_in| crate::SignIn { signed_in, ..Default::default() };
+    let claude = adapters.for_agent("claude-code");
+    let options = crate::BackendOptions::default();
+    let error = super::remote_signed_out_error("claude-code", "box", "claude", &options, claude.as_ref(), &status(false)).expect("refused");
+    assert!(error.message.contains("Claude Code isn't signed in on box"), "{}", error.message);
+    assert!(error.remediation.unwrap_or_default().contains("auth login"));
+    assert!(super::remote_signed_out_error("claude-code", "box", "claude", &options, claude.as_ref(), &status(true)).is_none(), "a signed-in one goes on");
+    let codex = adapters.for_agent("codex");
+    assert!(
+        super::remote_signed_out_error("codex", "box", "codex", &options, codex.as_ref(), &status(false)).is_none(),
+        "Codex may use another provider's key"
+    );
 }
