@@ -455,7 +455,7 @@ impl Program {
                         if ctl.cancelled() {
                             return Err(DisasmError::Cancelled);
                         }
-                        covered.extend(scan_function(&ctx, f.entry, &known).insns.iter().map(|(&a, &(len, _))| (a, a + u64::from(len))));
+                        covered.extend(scan_function(&ctx, f.entry, &known).insns.iter().map(|(&a, &(len, _))| (a, a.wrapping_add(u64::from(len)))));
                     } else {
                         covered.extend(f.blocks.iter().map(|b| (b.start, b.end)));
                     }
@@ -1210,9 +1210,9 @@ fn overran(f: &Function, known: &BTreeSet<u64>) -> bool {
         || f.jump_tables.iter().any(|jt| jt.targets.iter().any(|&t| t >= next))
 }
 
-/// Whether a block found so far (start → end) holds this address.
+/// Whether a block found so far (start → end) holds this address. One at the top of the address space ends at 0.
 fn is_covered(covered: &BTreeMap<u64, u64>, a: u64) -> bool {
-    covered.range(..=a).next_back().is_some_and(|(_, &end)| a < end)
+    covered.range(..=a).next_back().is_some_and(|(_, &end)| a <= end.wrapping_sub(1))
 }
 
 /// Addresses in executable gaps that start like a function.
@@ -1763,6 +1763,18 @@ mod tests {
                     analyze_uncancelled(&img);
                 }
             }
+            // je (the last byte); call (the ret at 32), which this runs on into. Both that byte and the ret at
+            // 48 are given as parts of functions, and only the first one is reached.
+            let mut code = [0x90; 64];
+            code[..7].copy_from_slice(&[0x74, 61, 0xe8, 25, 0, 0, 0]);
+            for ret in [32, 48, 63] {
+                code[ret] = 0xc3;
+            }
+            let mut img = Image::raw(Arc::from(code.to_vec()), Arch::X86_64, base);
+            img.bin.function_parts = vec![base + 48, base + 63];
+            let found = Program::analyze(&img, &Limits::default(), &NoControl).unwrap().functions;
+            let found: Vec<u64> = found.into_keys().map(|entry| entry - base).collect();
+            assert_eq!(found, [0, 32, 48]);
             let _ = tx.send(());
         });
         assert!(rx.recv_timeout(std::time::Duration::from_secs(60)).is_ok(), "analysis at the top of the address space never ended");
