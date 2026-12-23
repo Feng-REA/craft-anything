@@ -302,11 +302,16 @@ pub fn next(plan: &Plan, first: &Value, current: &Value, app: &str, after_back: 
     if !plan.tried.is_empty() && first_cands.unstable_dups != cur_cands.unstable_dups {
         return Next::Done(Why::Lost);
     }
+    // Only tap controls that were eligible on the first screen (preserving unique `id:<rid>`
+    // matching even when a control's label changes), and never report `AllTried` while an
+    // eligible control from the first screen has not been tried (e.g. disappeared or disabled).
+    let first_keys: BTreeSet<&str> = first_cands.items.iter().map(|(k, _, _)| k.as_str()).collect();
     let all = cur_cands.items;
-    match all.iter().find(|(key, _, _)| !plan.tried.contains(key)) {
+    match all.iter().find(|(key, _, _)| first_keys.contains(key.as_str()) && !plan.tried.contains(key)) {
         Some((key, x, y)) => Next::Tap { x: *x, y: *y, key: key.clone() },
         None if all.is_empty() && nodes(current).any(typed_into) => Next::Done(Why::AsksForText),
         None if has_missing_bounds(first) || has_missing_bounds(current) => Next::Done(Why::Incomplete),
+        None if first_keys.iter().any(|k| !plan.tried.contains(*k)) => Next::Done(Why::Lost),
         None => Next::Done(Why::AllTried),
     }
 }
@@ -484,13 +489,14 @@ mod tests {
         assert_eq!(tap(&r2).0, "Button \"Beta\" [com.me.app:id/row]");
 
         // If Beta later becomes ineligible (e.g. gains a secret hint), Alpha's key stays on the
-        // repeated-ID fallback rather than flipping to `id:` and being tapped a second time.
+        // repeated-ID fallback rather than flipping to `id:` and being tapped a second time, and
+        // because Beta from `first` was never tried, the planner stops as `Lost` instead of `AllTried`.
         let beta_ineligible = screen(vec![
             with(node("Button", "Alpha", 100, 0), "resource_id", json!("com.me.app:id/row")),
             with(with(node("Button", "Beta", 300, 0), "resource_id", json!("com.me.app:id/row")), "hint", json!("PIN")),
         ]);
         let after_alpha = Plan { tried: ["Button \"Alpha\" [com.me.app:id/row]".to_string()].into(), taps: 1 };
-        assert_eq!(next(&after_alpha, &repeated, &beta_ineligible, "com.me.app", false), Next::Done(Why::AllTried));
+        assert_eq!(next(&after_alpha, &repeated, &beta_ineligible, "com.me.app", false), Next::Done(Why::Lost));
 
         // Conversely, when a unique-ID control (`id:com.me.app:id/row`) was tried and a new
         // non-clickable node with the same resource ID appears later, the tried control keeps its
@@ -530,5 +536,30 @@ mod tests {
         let no_pkg = screen(vec![with(node("Button", "Open", 100, 0), "package", json!(""))]);
         assert_eq!(next(&Plan::default(), &first, &no_pkg, "com.me.app", false), Next::Done(Why::Incomplete));
         assert_eq!(next(&Plan::default(), &first, &no_pkg, "com.me.app", true), Next::Done(Why::Incomplete));
+    }
+
+    #[test]
+    fn newly_appeared_controls_are_not_tapped_and_disabled_first_screen_controls_return_lost() {
+        let first = screen(vec![
+            with(node("Button", "Open", 100, 0), "resource_id", json!("com.me.app:id/open")),
+            with(node("Button", "Details", 300, 0), "resource_id", json!("com.me.app:id/details")),
+            with(with(node("Button", "Promo", 500, 0), "resource_id", json!("com.me.app:id/promo")), "enabled", json!(false)),
+        ]);
+        let plan = Plan { tried: ["id:com.me.app:id/open".to_string()].into(), taps: 1 };
+        // Returning to the same screen where "Details" became disabled and "Promo" (disabled on
+        // `first`) became enabled: must not tap "Promo" and must not falsely report AllTried.
+        let flipped = screen(vec![
+            with(node("Button", "Open", 100, 0), "resource_id", json!("com.me.app:id/open")),
+            with(with(node("Button", "Details", 300, 0), "resource_id", json!("com.me.app:id/details")), "enabled", json!(false)),
+            with(node("Button", "Promo", 500, 0), "resource_id", json!("com.me.app:id/promo")),
+        ]);
+        assert_eq!(
+            next(&plan, &first, &flipped, "com.me.app", false),
+            Next::Done(Why::Lost),
+            "must neither tap newly enabled Promo nor falsely report AllTried while Details was untried"
+        );
+        // Once both originally eligible controls were tried, newly enabled Promo is still skipped and AllTried holds.
+        let both_tried = Plan { tried: ["id:com.me.app:id/open".to_string(), "id:com.me.app:id/details".to_string()].into(), taps: 2 };
+        assert_eq!(next(&both_tried, &first, &flipped, "com.me.app", false), Next::Done(Why::AllTried));
     }
 }
