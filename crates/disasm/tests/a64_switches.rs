@@ -91,7 +91,7 @@ fn cases_after(check: &[u32]) -> Option<usize> {
 #[test]
 fn the_check_of_the_index_says_how_many_cases_there_are() {
     // The conditional branches lead to the return at the end, but for `b.lo`.
-    let checked: [(&str, &[u32], usize); 7] = [
+    let checked: [(&str, &[u32], usize); 9] = [
         // cmp w0, #3; b.hi; mov w11, w0; cmp w1, #1; cset w2, eq
         ("copied after the check, and then something else compared", &[0x7100_0c1f, 0x5400_00e8, 0x2a00_03eb, 0x7100_043f, 0x1a9f_17e2], 4),
         // mov w11, w0; cmp w0, #3; b.hi
@@ -102,6 +102,10 @@ fn the_check_of_the_index_says_how_many_cases_there_are() {
         ("the same bits taken twice", &[0x1200_1c08, 0x7100_0d1f, 0x5400_00a8, 0x9240_1c0b], 4),
         // cmp w11, #4; b.lo over a return
         ("a branch that is taken", &[0x7100_117f, 0x5400_0043, RET], 4),
+        // cmp w19, #3; b.hi; bl 0x107c; adr x9, 0x1080; adr x10, 0x1040; mov w11, w19
+        ("kept in a register that a call leaves alone", &[0x7100_0e7f, 0x5400_0108, 0x9400_001b, 0x1000_0369, 0x1000_014a, 0x2a13_03eb], 4),
+        // cbz w1 over the next; mov w2, w1; cmp w11, #3; b.hi
+        ("another way in, in front of the check", &[0x3400_0041, 0x2a01_03e2, 0x7100_0d7f, 0x5400_0088], 4),
         // cmp w11, #9; b.hi; cmp w11, #3; b.eq
         ("one value left out", &[0x7100_257f, 0x5400_00c8, 0x7100_0d7f, 0x5400_0080], 10),
         // cmp w0, #9; b.hi; and w11, w0, #3
@@ -110,7 +114,7 @@ fn the_check_of_the_index_says_how_many_cases_there_are() {
     for (how, check, count) in checked {
         assert_eq!(cases_after(check), Some(count), "{how}");
     }
-    let unknown: [(&str, &[u32]); 4] = [
+    let unknown: [(&str, &[u32]); 12] = [
         ("no check", &[]),
         // cmp w0, #3; b.hi
         ("another value", &[0x7100_0c1f, 0x5400_0088]),
@@ -118,6 +122,22 @@ fn the_check_of_the_index_says_how_many_cases_there_are() {
         ("changed after the check", &[0x7100_0d7f, 0x5400_00a8, 0x1100_056b]),
         // and w8, w11, #0xff; cmp w8, #3; b.hi
         ("only some of its bits", &[0x1200_1d68, 0x7100_0d1f, 0x5400_0088]),
+        // cmp w11, #3; b.gt
+        ("negative numbers let through", &[0x7100_0d7f, 0x5400_008c]),
+        // cmp w11, #3; b.hi to the next instruction
+        ("a branch that leads here too", &[0x7100_0d7f, 0x5400_0028]),
+        // cmp w11, #3; b.ls over the next two; cmp w11, #7; b.hi
+        ("another check on the way that doesn't branch", &[0x7100_0d7f, 0x5400_0069, 0x7100_1d7f, 0x5400_0088]),
+        // cmp w11, #3; b.ls over the next three; cmp w11, #7; b.ls over a return
+        ("another check on a second branch", &[0x7100_0d7f, 0x5400_0089, 0x7100_1d7f, 0x5400_0049, RET]),
+        // mov w11, w0; cbz w1 over the next; mov w11, w2; cmp w0, #3; b.hi
+        ("a copy that isn't made on every way", &[0x2a00_03eb, 0x3400_0041, 0x2a02_03eb, 0x7100_0c1f, 0x5400_0088]),
+        // cmp w0, #3; b.hi; str w0, [sp, #8]; strb w1, [sp, #8]; ldr w11, [sp, #8]
+        ("partly overwritten in the stack frame", &[0x7100_0c1f, 0x5400_00e8, 0xb900_0be0, 0x3900_23e1, 0xb940_0beb]),
+        // cmp w0, #3; b.hi; str w0, [sp, #8]; bl 0x107c; adr x9, 0x1080; adr x10, 0x1040; ldr w11, [sp, #8]
+        ("in the stack frame during a call", &[0x7100_0c1f, 0x5400_0128, 0xb900_0be0, 0x9400_001a, 0x1000_0349, 0x1000_012a, 0xb940_0beb]),
+        // cmp w19, #3; bl 0x107c; b.hi; adr x9, 0x1080; adr x10, 0x1040; mov w11, w19
+        ("a branch by what a call left", &[0x7100_0e7f, 0x9400_001c, 0x5400_00e8, 0x1000_0369, 0x1000_014a, 0x2a13_03eb]),
     ];
     for (how, check) in unknown {
         assert_eq!(cases_after(check), None, "{how}");

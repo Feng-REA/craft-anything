@@ -880,8 +880,8 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     let mut consts = ArmConsts::default();
     let mut recent: VecDeque<Insn> = VecDeque::new();
     let first = first_real(img, entry);
-    // From where the scan came to a place, for the arm64 switches.
-    let mut reached: BTreeMap<u64, u64> = BTreeMap::new();
+    // Where each branch leads to and where it stands, for the arm64 switches.
+    let mut branches: BTreeSet<(u64, u64)> = BTreeSet::new();
     while let Some(start) = work.pop() {
         let mut a = start;
         recent.clear();
@@ -920,21 +920,17 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
             // The table of an arm64 switch, with all of its cases.
             let mut a64 = None;
             if ctx.mode == Mode::A64 {
-                if let Flow::Jump { target } | Flow::Cond { target } = ins.flow
-                    && !sc.insns.contains_key(&target)
-                {
-                    reached.entry(target).or_insert(a);
+                if let Flow::Jump { target } | Flow::Cond { target } = ins.flow {
+                    branches.insert((target, a));
                 }
                 // Real cases are code of their own, so more references than instructions come from a made-up file.
                 if ins.flow == (Flow::IndirectJump { slot: None })
                     && sc.xrefs.len() < ctx.limits.max_insns_per_function
-                    && let Some((jt, base)) = crate::a64_switch::find(img, entry, &sc.insns, &reached, &ins)
+                    && let Some((jt, base)) = crate::a64_switch::find(img, entry, &sc.insns, &branches, &ins)
                 {
                     // The code reads from the one address and counts from the other: they are no functions.
                     sc.code_ptrs.retain(|&p| p != jt.table && p != base);
-                    for &t in jt.targets.iter().filter(|t| !sc.insns.contains_key(t)) {
-                        reached.entry(t).or_insert(a);
-                    }
+                    branches.extend(jt.targets.iter().map(|&t| (t, a)));
                     a64 = Some((jt, true));
                 }
             }
