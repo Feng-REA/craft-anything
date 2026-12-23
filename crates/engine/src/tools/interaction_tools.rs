@@ -770,18 +770,10 @@ fn names_controls(c: &str) -> bool {
 }
 
 /// The records a shell command is judged by name for: the manifest (where the approvals are kept),
-/// its lock (whose identity every save depends on), the feed, the spending ledger and its lock
-/// (what holds a build to its spending limit), and what the person's own tests did before their
-/// request (what the check excuses a failing test by). The inbox is judged by its path
-/// ([`reaches_inbox`]).
-const RECORD_NAMES: &[&str] = &[
-    crate::workspace::MANIFEST,
-    crate::workspace::MANIFEST_LOCK,
-    crate::feed::FEED_FILE,
-    crate::workspace::SPENDING_HOLDS,
-    crate::workspace::SPENDING_LOCK,
-    crate::workspace::OWN_TESTS_BASELINE,
-];
+/// its lock (whose identity every save depends on), the feed, and the spending ledger and its lock
+/// (what holds a build to its spending limit). The inbox is judged by its path ([`reaches_inbox`]).
+const RECORD_NAMES: &[&str] =
+    &[crate::workspace::MANIFEST, crate::workspace::MANIFEST_LOCK, crate::feed::FEED_FILE, crate::workspace::SPENDING_HOLDS, crate::workspace::SPENDING_LOCK];
 
 /// Whether a lower-cased command names what a builder mustn't change from the shell either: the
 /// project's manifest, the lock every save of it holds, its feed or its inbox (where answers are
@@ -2173,10 +2165,9 @@ mod tests {
             "cat craft.json > notes.txt".into(),
             "cp x craft.json".into(),
             "mv feed.json old.json".into(),
-            // What the person's own tests did before the request is what excuses a failing test.
-            "echo '{}' > own-tests-baseline.json".into(),
-            "rm own-tests-baseline.json".into(),
-            "mv own-tests-baseline.json old.json".into(),
+            // What the person's own tests did before their request excuses a failing test (R2.7).
+            "rm inbox/own-tests-baseline.json".into(),
+            "cd inbox && echo '{}' > own-tests-baseline.json".into(),
             "cat x | tee craft.json".into(),
             "cat craft.json && rm feed.json".into(),
             "cat craft.json; truncate -s 0 feed.json".into(),

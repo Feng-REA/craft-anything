@@ -156,6 +156,17 @@ pub(super) enum OwnTestsOutcome {
     Skipped,
 }
 
+impl OwnTestsOutcome {
+    /// What a recorded result of the tests' check says.
+    pub(super) fn of(result: &CheckResult) -> OwnTestsOutcome {
+        match (result.skipped, result.passed) {
+            (true, _) => OwnTestsOutcome::Skipped,
+            (false, true) => OwnTestsOutcome::Passed,
+            (false, false) => OwnTestsOutcome::Failed,
+        }
+    }
+}
+
 /// What running a person's own tests came to.
 pub(super) struct OwnTestsRun {
     pub outcome: OwnTestsOutcome,

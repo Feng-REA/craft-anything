@@ -1322,10 +1322,9 @@ impl Worker {
         let mut only_check = carrying_on && !first && opts.message.is_none() && ws.manifest.awaiting_check;
         // A person's own project may have tests that fail already, whatever they ask for. They are
         // run once before the builder changes anything, so the checks hold it only to what it
-        // breaks (R2.7, #3118). A resumed or retried run keeps the record the request began with;
-        // a new request replaces it, or removes it when the setting is off.
-        if new_request && !only_check && ws.manifest.own_project() {
-            self.record_own_tests_baseline(ws)?;
+        // breaks (R2.7, #3118).
+        if ws.manifest.own_project() {
+            self.start_own_tests_baseline(ws, !only_check && baseline::begins_request(ws, new_request, kept))?;
         }
         loop {
             if !std::mem::take(&mut only_check) {
@@ -1346,10 +1345,8 @@ impl Worker {
                 };
                 self.step(ws, Step::Build, Status::Building, doing)?;
                 ws.manifest.awaiting_check = false;
-                // What the builder is about to change hasn't been checked: a request that ends
-                // before a round holds the tests leaves the record of their start in place.
                 if ws.manifest.own_project() {
-                    baseline::Baseline::settle(&ws.root, false)?;
+                    self.own_tests_unchecked(&ws.root)?;
                 }
                 let language_files = stacks::language_files(&ws.app_dir());
                 let reply = self.builder_turn(ws, agent.as_mut(), &prompt, deep, fresh.take(), &mut fingerprints);

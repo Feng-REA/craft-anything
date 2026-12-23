@@ -5459,14 +5459,9 @@ fn a_persons_own_project_is_judged_by_its_own_build_and_tests_whatever_its_kind(
     assert!(report.contains("own-tests: not run"), "{report}");
 }
 
-/// What a builder's turn does to the record of a person's own tests before it starts.
-fn kinds_settle(ws: &Workspace, settled: bool) {
-    baseline::Baseline::settle(&ws.root, settled).unwrap();
-}
-
-/// R2.7 through the worker: a person's own tests are run once before their request and kept, the
-/// check then holds the build only to what fails now and didn't before, and the setting turns it
-/// off. Runs the real `cargo` on a project made in a temp folder.
+/// R2.7 through the worker, with the real `cargo` on a project made in a temp folder: the tests
+/// that fail before a request aren't held against its build, and what a build breaks is, also by
+/// the request after it.
 #[test]
 #[ignore = "requires cargo on PATH; builds and runs a tiny crate that has no dependencies"]
 fn a_persons_own_failing_tests_are_run_before_the_request_and_not_held_against_the_build() {
@@ -5474,88 +5469,79 @@ fn a_persons_own_failing_tests_are_run_before_the_request_and_not_held_against_t
     let d = tempfile::tempdir().unwrap();
     std::fs::create_dir(d.path().join("src")).unwrap();
     std::fs::write(d.path().join("Cargo.toml"), "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
-    let lib = |fine: i32| {
+    // `carries` always fails; `fine` passes while it expects 2.
+    let source = |fine: i32| {
         format!(
             "pub fn add(a: i32, b: i32) -> i32 {{ a + b }}\n#[cfg(test)]\nmod tests {{\n    use super::*;\n    #[test] fn carries() {{ assert_eq!(add(2, 2), 5); }}\n    #[test] fn fine() {{ assert_eq!(add(1, 1), {fine}); }}\n}}\n"
         )
     };
-    std::fs::write(d.path().join("src/lib.rs"), lib(2)).unwrap();
+    let write = |text: &str| std::fs::write(d.path().join("src/lib.rs"), text).unwrap();
+    write(&source(2));
     let ws = Workspace::create_at(d.path(), "Mine", "Add a function", TargetRef::None, Some(Edit)).unwrap();
     let worker = check_worker(&ws, false);
-    let own_tests = |ws: &Workspace| worker.run_checks(ws, &GameKind, 1).unwrap().into_iter().find(|c| c.check == kinds::own::OwnTestsCheck::ID).unwrap();
+    let request = || worker.start_own_tests_baseline(&ws, true).unwrap();
+    let build = |text: &str| {
+        worker.own_tests_unchecked(&ws.root).unwrap();
+        write(text);
+    };
+    let own_tests = || worker.run_checks(&ws, &GameKind, 1).unwrap().into_iter().find(|c| c.check == kinds::own::OwnTestsCheck::ID).unwrap();
+    let record = || std::fs::read_to_string(ws.root.join(OWN_TESTS_BASELINE)).unwrap();
 
-    // Nothing recorded yet: the failing test is the build's, as it always was.
-    let plain = own_tests(&ws);
-    assert!(!plain.passed && plain.note.starts_with("The project's tests failed"), "{}", plain.note);
-
-    // The run before the request keeps what fails, in a record the builder can't change.
-    worker.record_own_tests_baseline(&ws).unwrap();
-    assert!(ws.root.join(OWN_TESTS_BASELINE).is_file());
-    assert!(ws.is_own_record(&ws.root.join(OWN_TESTS_BASELINE)));
-    let held = own_tests(&ws);
+    request();
+    assert!(record().contains("tests::carries") && !record().contains("tests::fine"), "{}", record());
+    assert!(ws.is_own_record(&ws.root.join(OWN_TESTS_BASELINE)), "the builder doesn't change it");
+    build(&source(3));
+    let broken = own_tests();
+    assert!(!broken.passed && broken.note.contains("tests::fine") && broken.note.contains("Already failing before it"), "{}", broken.note);
+    // Asked again to put it right, what it broke isn't an old failure.
+    request();
+    assert!(!own_tests().passed);
+    build(&source(2));
+    let held = own_tests();
     assert!(held.passed && held.note.starts_with("Nothing new fails") && held.note.contains("tests::carries"), "{}", held.note);
 
-    // The build breaks another test: that one fails the check, and the old one is said apart.
-    std::fs::write(d.path().join("src/lib.rs"), lib(3)).unwrap();
-    let broken = own_tests(&ws);
-    assert!(!broken.passed && broken.note.contains("tests::fine") && broken.note.contains("Already failing before it"), "{}", broken.note);
-
-    // Turned off, every failing test counts as the build's again.
+    // What the person breaks by hand between two requests is theirs, unless this is turned off.
+    write(&source(3));
+    request();
+    let theirs = own_tests();
+    assert!(theirs.passed && theirs.note.contains("tests::fine"), "{}", theirs.note);
     worker.engine.session().settings.build.baseline_own_tests = false;
-    std::fs::write(d.path().join("src/lib.rs"), lib(2)).unwrap();
-    let off = own_tests(&ws);
+    let off = own_tests();
     assert!(!off.passed && off.note.starts_with("The project's tests failed"), "{}", off.note);
-
-    // A new request while it is off takes the old record away, so turning it on again later
-    // can't bring back what an earlier request's start excused.
-    worker.record_own_tests_baseline(&ws).unwrap();
-    assert!(!ws.root.join(OWN_TESTS_BASELINE).exists());
     worker.engine.session().settings.build.baseline_own_tests = true;
-    let on_again = own_tests(&ws);
-    assert!(!on_again.passed && on_again.note.starts_with("The project's tests failed"), "{}", on_again.note);
 
-    // A request that ends before any round has held the tests (stopped, errored, or ended on a
-    // failing check) leaves the record where it was: what fails now may be that build's doing,
-    // and the next request mustn't find it excused.
-    worker.engine.session().settings.build.baseline_own_tests = true;
-    std::fs::write(d.path().join("src/lib.rs"), lib(2)).unwrap();
-    worker.record_own_tests_baseline(&ws).unwrap();
-    let record = std::fs::read(ws.root.join(OWN_TESTS_BASELINE)).unwrap();
-    std::fs::write(d.path().join("src/lib.rs"), lib(3)).unwrap();
-    worker.record_own_tests_baseline(&ws).unwrap();
-    assert_eq!(std::fs::read(ws.root.join(OWN_TESTS_BASELINE)).unwrap(), record, "kept, not taken again over what the build broke");
-    let still = own_tests(&ws);
-    assert!(!still.passed && still.note.contains("tests::fine"), "{}", still.note);
-    // A round that holds the tests settles the record, and the next request starts from where
-    // they are, which includes what the person broke by hand since.
-    std::fs::write(d.path().join("src/lib.rs"), lib(2)).unwrap();
-    assert!(own_tests(&ws).passed);
-    std::fs::write(d.path().join("src/lib.rs"), lib(3)).unwrap();
-    worker.record_own_tests_baseline(&ws).unwrap();
-    let again = own_tests(&ws);
-    assert!(again.passed && again.note.contains("tests::fine"), "{}", again.note);
-    // The builder's next turn unsettles it, and the record stays through a request that never
-    // gets a round: the request that comes after it is held to what was there before.
-    kinds_settle(&ws, false);
-    let kept = std::fs::read(ws.root.join(OWN_TESTS_BASELINE)).unwrap();
-    std::fs::write(d.path().join("src/lib.rs"), lib(4)).unwrap();
-    worker.record_own_tests_baseline(&ws).unwrap();
-    assert_eq!(std::fs::read(ws.root.join(OWN_TESTS_BASELINE)).unwrap(), kept);
-    std::fs::write(d.path().join("src/lib.rs"), lib(2)).unwrap();
-
-    // Output too large to keep is cut, and names are never read from what is left of it: a test
-    // that prints 9 MB can't excuse anything, however many of its failures the tail names.
-    std::fs::write(
-        d.path().join("src/lib.rs"),
-        "#[cfg(test)]\nmod tests {\n    #[test] fn loud() { print!(\"{}\", \"x\".repeat(9_000_000)); panic!(\"loud\"); }\n}\n",
-    )
-    .unwrap();
-    kinds_settle(&ws, true);
-    worker.record_own_tests_baseline(&ws).unwrap();
-    let loud = std::fs::read_to_string(ws.root.join(OWN_TESTS_BASELINE)).unwrap();
-    assert!(loud.contains("\"named\": false"), "its names weren't read: {loud}");
-    let cut = own_tests(&ws);
+    // Output too long to keep is cut, and no names are read from what is left of it.
+    write("#[cfg(test)]\nmod tests {\n    #[test] fn loud() { print!(\"{}\", \"x\".repeat(9_000_000)); panic!(\"loud\"); }\n}\n");
+    request();
+    let cut = own_tests();
     assert!(!cut.passed && cut.note.contains("their names can't be read"), "{}", cut.note);
+}
+
+/// The round after the builder's turn can stand on the builder's own check, without running
+/// anything: what that found about a person's tests counts from then on, and only while the
+/// record it went by does.
+#[test]
+fn a_kept_round_settles_a_persons_tests_and_goes_with_their_record() {
+    use craft_anything_engine::workspace::{ExistingFiles::Edit, OWN_TESTS_BASELINE};
+    use std::cell::Cell;
+    let (_d, ws) = own_folder("index.html", Edit);
+    let w = check_worker(&ws, false);
+    w.start_own_tests_baseline(&ws, true).unwrap();
+    w.own_tests_unchecked(&ws.root).unwrap();
+    let runs = Cell::new(0);
+    let check = |round| {
+        w.checks_unless_unchanged(&ws, &GameKind, round, |_| {
+            runs.set(runs.get() + 1);
+            Ok(vec![CheckResult::new(kinds::own::OwnTestsCheck::ID, round, true, "passed")])
+        })
+        .unwrap();
+        let record: Value = serde_json::from_slice(&std::fs::read(ws.root.join(OWN_TESTS_BASELINE)).unwrap()).unwrap();
+        (runs.get(), record["settled"].as_bool())
+    };
+    assert_eq!(check(self_check::SELF_CHECK_ROUND), (1, Some(false)), "the builder goes on after its own check");
+    assert_eq!(check(1), (1, Some(true)), "the round after its turn stands on it");
+    w.engine.session().settings.build.baseline_own_tests = false;
+    assert_eq!(check(2).0, 2, "with no record to go by, checked again though no file changed");
 }
 
 /// A round of the builder's own checks has a time limit and looks at Pause before each check. A

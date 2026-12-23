@@ -2108,7 +2108,7 @@ Owner: open · Status: in progress
 - [x] A person's own tests that already failed before their request no longer fail the check, so
       the builder isn't sent to fix them (#3118): before its first turn on a request about a
       person's own project, their tests run once (`baseline_own_tests`, on by default, at most 10
-      minutes) and the failing ones are kept in `own-tests-baseline.json`. After that, a test that
+      minutes) and the failing ones are kept in `inbox/own-tests-baseline.json`. After that, a test that
       failed already is reported and not held against the build; a test that fails now and
       didn't still is. Rust's `cargo test`, Go's `go test` and pytest name their failures; for
       any other toolchain, and for a failure the output doesn't account for (tests that no longer

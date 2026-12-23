@@ -4,7 +4,7 @@
 //! to do with what they asked for. Judged on their own, those tests fail every round: the builder
 //! is sent to fix code it was never asked about, or the request is left looking unfinished. So
 //! before the builder's first turn on a request the tests are run once, and the ones that fail
-//! are kept in `own-tests-baseline.json`, a record the builder can't change. After that, a test
+//! are kept in `inbox/own-tests-baseline.json`, a record the builder can't change. After that, a test
 //! that was failing already is reported and isn't held against the build; a test that fails now
 //! and didn't then still is.
 //!
@@ -37,9 +37,10 @@ pub(super) struct Baseline {
     toolchain: String,
     /// When it was taken, in milliseconds since 1970.
     at_ms: u64,
-    /// Whether what was built since it was taken has been checked and held: set when a round's
-    /// check of the tests passes, and cleared when a builder's turn starts. A request that finds
-    /// it unset takes no new record, since what fails now may be that build's doing.
+    /// Whether nothing unchecked has been built since it was taken: true as it is taken, false
+    /// once a builder's turn starts, and true again when a round of checks holds the tests. A
+    /// request that finds it false takes no new record, since what fails now may be that build's
+    /// doing.
     #[serde(default)]
     settled: bool,
     #[serde(flatten)]
@@ -57,9 +58,17 @@ enum State {
     /// The tests couldn't be run to the end (they weren't started, or were cut at the time
     /// limit), so nothing is known about them.
     Unfinished { why: String },
+    /// There was nothing to run: no tests, or no way to run them. The record is kept all the same,
+    /// so a later request can tell that a builder has worked since.
+    NoTests,
 }
 
 impl Baseline {
+    /// A record taken now, with nothing built since.
+    fn new(toolchain: &str, state: State) -> Baseline {
+        Baseline { version: VERSION, toolchain: toolchain.to_string(), at_ms: craft_anything_engine::inbox::now_ms(), settled: true, state }
+    }
+
     /// The record kept in a project, when it's one this version reads.
     pub(super) fn load(root: &Path) -> Option<Baseline> {
         let bytes = std::fs::read(root.join(OWN_TESTS_BASELINE)).ok()?;
@@ -67,17 +76,29 @@ impl Baseline {
     }
 
     fn save(&self, root: &Path) -> Result<(), ToolError> {
+        let path = root.join(OWN_TESTS_BASELINE);
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder).map_err(|e| ToolError::io(folder.display(), e))?;
+        }
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| ToolError::internal(e.to_string()))?;
-        craft_anything_platform::fs::write_atomic(&root.join(OWN_TESTS_BASELINE), &bytes)
+        craft_anything_platform::fs::write_atomic(&path, &bytes)
     }
 
-    /// Say whether the build since the record was taken has been checked and held. Without a
-    /// record there is nothing to say.
-    pub(super) fn settle(root: &Path, settled: bool) -> Result<(), ToolError> {
-        match Baseline::load(root) {
-            Some(record) if record.settled != settled => Baseline { settled, ..record }.save(root),
-            _ => Ok(()),
+    /// Whether a round of checks that found this holds the tests: they pass (or only old ones
+    /// fail), or there are none, as there were none before. Tests that were there and no longer
+    /// run aren't held.
+    fn held_by(&self, outcome: OwnTestsOutcome) -> bool {
+        match outcome {
+            OwnTestsOutcome::Passed => true,
+            OwnTestsOutcome::Skipped => self.state == State::NoTests,
+            OwnTestsOutcome::Failed => false,
         }
+    }
+
+    /// Which record it is, for a kept round of checks: one judged by another record, or by none,
+    /// doesn't stand.
+    pub(super) fn key(&self) -> String {
+        format!("{} {}", self.toolchain, self.at_ms)
     }
 
     /// What the run before the request found, in a sentence for the feed.
@@ -92,14 +113,15 @@ impl Baseline {
                 self.toolchain
             ),
             State::Unfinished { why } => format!("The project's tests didn't finish before the build starts, so nothing is known about them: {why}"),
+            State::NoTests => "The project has no tests to run before the build starts.".into(),
         }
     }
 }
 
-/// What the run before a request found; `None` when there are no tests to keep a record of.
-fn record(toolchain: &str, run: &OwnTestsRun) -> Option<Baseline> {
+/// What the run before a request found.
+fn record(toolchain: &str, run: &OwnTestsRun) -> Baseline {
     let state = match run.outcome {
-        OwnTestsOutcome::Skipped => return None,
+        OwnTestsOutcome::Skipped => State::NoTests,
         OwnTestsOutcome::Passed => State::Passed,
         OwnTestsOutcome::Failed if !run.finished => State::Unfinished { why: run.note.clone() },
         OwnTestsOutcome::Failed => match failing_tests(toolchain, &run.output) {
@@ -107,7 +129,7 @@ fn record(toolchain: &str, run: &OwnTestsRun) -> Option<Baseline> {
             None => State::Failed { tests: Vec::new(), named: false },
         },
     };
-    Some(Baseline { version: VERSION, toolchain: toolchain.to_string(), at_ms: craft_anything_engine::inbox::now_ms(), settled: false, state })
+    Baseline::new(toolchain, state)
 }
 
 /// What a check says about a run of the tests, given the record from before the request.
@@ -218,19 +240,23 @@ fn rust_failures(output: &str) -> Option<Vec<String>> {
 /// read, and neither can output where a test program died outside the usual way: a `panic:` or
 /// `fatal error:` (a time limit among them) or the `exit status` of one that stopped itself,
 /// since the tests after it never ran, or a `--- FAIL:` that doesn't start its line, which a
-/// test's own unfinished output can hide.
+/// test's own unfinished output can hide. A program that was killed by a signal says so
+/// (`signal: killed`, `SIGSEGV: …`). And a package's failure counts only when the testing
+/// package's own `FAIL` line comes right before it: that is how a run that finished says so, and
+/// a test that called `os.Exit` leaves no such line, only the package's.
 fn go_failures(output: &str) -> Option<Vec<String>> {
-    if output.lines().any(|l| l.starts_with("panic: ") || l.starts_with("fatal error: ") || l.starts_with("exit status")) {
+    if output.lines().any(go_program_died) {
         return None;
     }
-    let (mut found, mut waiting) = (Vec::new(), Vec::<String>::new());
+    let (mut found, mut waiting, mut previous) = (Vec::new(), Vec::<String>::new(), "");
     for line in output.lines() {
+        let before = std::mem::replace(&mut previous, line);
         if let Some(rest) = line.trim_start().strip_prefix("--- FAIL: ") {
             waiting.push(rest.split(" (").next().unwrap_or(rest).trim().to_string());
         } else if line.contains("--- FAIL:") {
             return None;
         } else if let Some(rest) = line.strip_prefix("FAIL\t") {
-            if rest.contains("[build failed]") || rest.contains("[setup failed]") || waiting.is_empty() {
+            if rest.contains("[build failed]") || rest.contains("[setup failed]") || waiting.is_empty() || before != "FAIL" {
                 return None;
             }
             let package = rest.split('\t').next().unwrap_or(rest).trim();
@@ -239,6 +265,12 @@ fn go_failures(output: &str) -> Option<Vec<String>> {
     }
     // Tests named with no package line after them: the output was cut.
     waiting.is_empty().then_some(found)
+}
+
+/// A line Go prints when a test program ended outside the usual way.
+fn go_program_died(line: &str) -> bool {
+    let signal = |name: &str| name.strip_prefix("SIG").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()));
+    ["panic: ", "fatal error: ", "exit status ", "signal: "].iter().any(|p| line.starts_with(p)) || line.split_once(": ").is_some_and(|(name, _)| signal(name))
 }
 
 /// pytest's short summary (`FAILED tests/test_a.py::test_x - assert ...`) and the count on its
@@ -300,36 +332,79 @@ fn pytest_failures(line: &str) -> Option<usize> {
     failed
 }
 
+/// Whether a run is the start of a request about the project: it has a message, or it is the
+/// project's first build, whose request is in the manifest (no round of checks yet, and no
+/// conversation kept from a builder that already worked on it). Any other run carries on.
+pub(super) fn begins_request(ws: &Workspace, new_request: bool, kept: KeptHistory) -> bool {
+    new_request || (ws.manifest.checks.is_empty() && kept == KeptHistory::default())
+}
+
 impl Worker {
-    /// Before the builder's first turn on a request about a person's own project: run its tests
-    /// once and keep what failed, so the checks can tell a failure the build causes from one that
-    /// was there already. Nothing here may stop the build: a run that can't be made is recorded
-    /// as such, and only the person's pause or stop ends it.
+    /// The record this run holds, read from the project the first time it is asked for: from
+    /// then on the run has its own copy (or knows there was none), since the project's code, which
+    /// the build and the tests run, can write the file.
+    fn own_tests_record(&self, root: &Path) -> Option<Baseline> {
+        self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner).own_tests.get_or_insert_with(|| Baseline::load(root)).clone()
+    }
+
+    /// Whether the person wants their tests run before a request.
+    fn baseline_wanted(&self) -> bool {
+        self.engine.session().settings.build.baseline_own_tests
+    }
+
+    /// The record the checks judge by: none when the person turned it off.
+    pub(super) fn own_tests_baseline(&self, root: &Path) -> Option<Baseline> {
+        if self.baseline_wanted() { self.own_tests_record(root) } else { None }
+    }
+
+    /// Hold `record` for this run and keep it in the project. One that can't be kept is an error:
+    /// the next request would go by what is there instead.
+    fn hold_own_tests(&self, root: &Path, record: Baseline) -> Result<(), ToolError> {
+        record.save(root)?;
+        self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner).own_tests = Some(Some(record));
+        Ok(())
+    }
+
+    /// As a run on a person's own project starts, before its builder changes anything. The start
+    /// of a request (`begins`) runs their tests once and keeps what failed, so the checks can tell
+    /// a failure the build causes from one that was there already. A run that carries on goes by
+    /// the record its request began with, unless that run of the tests was stopped before it
+    /// finished and nothing has been built since: then it is made again.
     ///
-    /// The record of an earlier request goes first. It describes that request's start, not this
-    /// one's, so a run that can't be made, a save that fails or the setting being off must leave
-    /// no record at all rather than an old one that would excuse tests it never saw. A record
-    /// that can't be removed stops the run: it would excuse them.
+    /// A record that isn't settled stays, whoever asks. A builder's turn has run since it was
+    /// taken and no round has held the tests since, however that ended (a check that failed, a run
+    /// that was stopped), so what fails now may be that build's doing, and a person who asks again
+    /// to fix it mustn't find it excused.
     ///
-    /// One exception: a record that isn't settled stays. A builder's turn has run since it was
-    /// taken and no round has held its tests since, however the request ended (a check that
-    /// failed, a run that was stopped or errored before any check), so what fails now may be
-    /// that build's doing, and a person who asks again to fix it mustn't find it excused. This
-    /// run is held to the record from before that build.
-    pub(super) fn record_own_tests_baseline(&self, ws: &Workspace) -> Result<(), ToolError> {
-        if !self.engine.session().settings.build.baseline_own_tests {
-            return forget(&ws.root);
-        }
-        let app = ws.app_dir();
-        let tool = stacks::toolchain_for(&ws.manifest.stack, ws.manifest.toolchain.as_deref(), &app);
-        if let (Some(tool), Some(kept)) = (tool, Baseline::load(&ws.root))
-            && !kept.settled
-            && kept.toolchain == tool.name
-        {
+    /// Tests that can't be run don't stop the build: that is what the record then says. A record
+    /// that can't be written, or an old one that can't be removed when the person turned this off,
+    /// does: later checks would go by the wrong one.
+    pub(super) fn start_own_tests_baseline(&self, ws: &Workspace, begins: bool) -> Result<(), ToolError> {
+        let kept = self.own_tests_record(&ws.root);
+        if !self.baseline_wanted() {
+            if begins {
+                forget(&ws.root)?;
+                self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner).own_tests = Some(None);
+            }
             return Ok(());
         }
-        forget(&ws.root)?;
-        let Some(tool) = tool else { return Ok(()) };
+        let cut_short = kept.as_ref().is_some_and(|b| b.settled && matches!(b.state, State::Unfinished { .. }));
+        if !begins && !cut_short {
+            return Ok(());
+        }
+        if kept.is_some_and(|b| !b.settled) {
+            self.emit(RunEvent::Agent(AgentEvent::Status {
+                text: "No check has held the project's tests since the last build, so this one is held to how they were before it.".into(),
+            }));
+            return Ok(());
+        }
+        let app = ws.app_dir();
+        let Some(tool) = stacks::toolchain_for(&ws.manifest.stack, ws.manifest.toolchain.as_deref(), &app) else {
+            return self.hold_own_tests(&ws.root, Baseline::new("", State::NoTests));
+        };
+        // It takes the place of the last request's record before the tests run, so a run stopped
+        // here doesn't leave that one behind.
+        self.hold_own_tests(&ws.root, Baseline::new(&tool.name, State::Unfinished { why: "the run was stopped".into() }))?;
         self.emit(RunEvent::Agent(AgentEvent::Status {
             text: "Running the project's own tests once before the build starts, to know which already fail…".into(),
         }));
@@ -338,12 +413,35 @@ impl Worker {
             Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
             Err(e) => OwnTestsRun { outcome: OwnTestsOutcome::Failed, note: e.message, output: String::new(), finished: false },
         };
-        let Some(baseline) = record(&tool.name, &run) else { return Ok(()) };
-        self.emit(RunEvent::Agent(AgentEvent::Status { text: baseline.said() }));
-        if let Err(e) = baseline.save(&ws.root) {
-            log::warn!("couldn't keep what the project's tests did before the request: {}", e.message);
+        let record = record(&tool.name, &run);
+        self.emit(RunEvent::Agent(AgentEvent::Status { text: record.said() }));
+        self.hold_own_tests(&ws.root, record)
+    }
+
+    /// A builder's turn is about to change the project: until a round holds the tests, what fails
+    /// may be its doing. Said before the turn starts, so one that is stopped leaves it said. A
+    /// build that was under way before there was a record gets one that excuses nothing.
+    pub(super) fn own_tests_unchecked(&self, root: &Path) -> Result<(), ToolError> {
+        let record = match self.own_tests_record(root) {
+            Some(record) => record,
+            None if self.baseline_wanted() => Baseline::new("", State::Unfinished { why: "the build had already begun".into() }),
+            None => return Ok(()),
+        };
+        self.hold_own_tests(root, Baseline { settled: false, ..record })
+    }
+
+    /// A round of checks found this about the person's tests. The record is written again either
+    /// way: the project's code has run since, and what it may have made of the file isn't what the
+    /// next request should go by. The builder's own checks in the middle of its turn settle
+    /// nothing, as it goes on changing things after them.
+    pub(super) fn own_tests_checked(&self, root: &Path, round: u32, outcome: OwnTestsOutcome) -> Result<(), ToolError> {
+        if round == self_check::SELF_CHECK_ROUND {
+            return Ok(());
         }
-        Ok(())
+        match self.own_tests_record(root) {
+            Some(record) => self.hold_own_tests(root, Baseline { settled: record.settled || record.held_by(outcome), ..record }),
+            None => Ok(()),
+        }
     }
 }
 
@@ -354,7 +452,7 @@ fn forget(root: &Path) -> Result<(), ToolError> {
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(ToolError::io(path.display(), e).with_remediation("Remove it by hand, or turn off build.baseline_own_tests, then try again.")),
+        Err(e) => Err(ToolError::io(path.display(), e).with_remediation("Remove it by hand, then try again.")),
     }
 }
 
@@ -538,6 +636,12 @@ FAILED tests/test_adds.py::test_negative - assert -1 == 1
         assert_eq!(failing_tests("Go", "panic: boom\nFAIL\texample.invalid/probe\t0.1s\n"), None, "a package that fails with no test named");
         assert_eq!(failing_tests("Go", "panic: test timed out after 10m0s\n--- FAIL: TestSlow (600.00s)\nFAIL\texample.invalid/probe\t600.1s\n"), None);
         assert_eq!(failing_tests("Go", "--- FAIL: TestCut (0.00s)\n"), None, "output cut before its package line");
+        // What go 1.25 printed for a test that called os.Exit(1) after an old failure: the package's
+        // line, and no `FAIL` of the testing package's own before it.
+        let exited = "--- FAIL: TestOld (0.00s)\n    a_test.go:8: old failure\nFAIL\texample.invalid/exit\t0.447s\nFAIL\n";
+        assert_eq!(failing_tests("Go", exited), None, "a test that exited the program never finished the run");
+        assert_eq!(failing_tests("Go", &format!("{GO}signal: killed\n")), None, "a test program killed by a signal");
+        assert_eq!(failing_tests("Go", &format!("{GO}SIGSEGV: segmentation violation\n")), None);
         let stopped = "--- FAIL: TestOld (0.00s)\nFAIL\nexit status 1\nFAIL\texample.invalid/probe\t0.1s\n";
         assert_eq!(failing_tests("Go", stopped), None, "a test that stopped the whole program, with the tests after it never run");
         assert_eq!(failing_tests("Go", &format!("{GO}panic: runtime error: index out of range\n")), None, "a named failure, then a program that panicked");
@@ -578,20 +682,134 @@ FAILED tests/test_adds.py::test_negative - assert -1 == 1
         assert_eq!(failing_tests("Go", "partial output--- FAIL: TestNew (0.00s)\nFAIL\nFAIL\texample.invalid/probe\t0.1s\n"), None);
     }
 
-    /// The record says whether the build since it was taken has been held: set by a round that
-    /// holds the tests, cleared when a builder's turn starts.
-    #[test]
-    fn the_record_is_settled_by_a_round_and_unsettled_by_a_turn() {
+    /// A person's own project with no tests of its own, and a worker on it.
+    fn own_project() -> (tempfile::TempDir, Workspace, Worker) {
+        use craft_anything_engine::workspace::ExistingFiles;
         let d = tempfile::tempdir().unwrap();
-        Baseline::settle(d.path(), true).unwrap();
-        assert!(!d.path().join(OWN_TESTS_BASELINE).exists(), "nothing to say without a record");
-        let fresh = record("Rust", &failed_with(CARGO)).unwrap();
-        assert!(!fresh.settled, "a record just taken has had no round");
-        fresh.save(d.path()).unwrap();
-        Baseline::settle(d.path(), true).unwrap();
-        assert!(Baseline::load(d.path()).unwrap().settled);
-        Baseline::settle(d.path(), false).unwrap();
-        assert_eq!(Baseline::load(d.path()), Some(fresh), "back as it was taken");
+        std::fs::write(d.path().join("index.html"), "<p>hi</p>").unwrap();
+        let ws = Workspace::create_at(d.path(), "Mine", "Add a form", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
+        let worker = super::super::tests::check_worker(&ws, false);
+        (d, ws, worker)
+    }
+
+    fn one_failing() -> State {
+        State::Failed { tests: tests(&["--lib: a"]), named: true }
+    }
+
+    #[test]
+    fn a_request_takes_a_new_record_only_once_a_round_has_held_the_tests() {
+        let (_d, ws, worker) = own_project();
+        let kept = || Baseline::load(&ws.root).unwrap();
+        worker.hold_own_tests(&ws.root, Baseline::new("Rust", one_failing())).unwrap();
+        // A builder's turn, and then nothing that holds the tests: a run stopped before its round,
+        // the builder's own check, a round they fail, one where they are gone.
+        worker.own_tests_unchecked(&ws.root).unwrap();
+        for found in
+            [None, Some((self_check::SELF_CHECK_ROUND, OwnTestsOutcome::Passed)), Some((1, OwnTestsOutcome::Failed)), Some((2, OwnTestsOutcome::Skipped))]
+        {
+            if let Some((round, outcome)) = found {
+                worker.own_tests_checked(&ws.root, round, outcome).unwrap();
+            }
+            worker.start_own_tests_baseline(&ws, true).unwrap();
+            assert_eq!((kept().state, kept().settled), (one_failing(), false), "after {found:?}");
+        }
+        // A round holds them: a run that carries on keeps the record, and a request takes its own.
+        worker.own_tests_checked(&ws.root, 3, OwnTestsOutcome::Passed).unwrap();
+        worker.start_own_tests_baseline(&ws, false).unwrap();
+        assert_eq!((kept().state, kept().settled), (one_failing(), true));
+        worker.start_own_tests_baseline(&ws, true).unwrap();
+        assert_eq!(kept().state, State::NoTests, "taken again: this project has none");
+        // Where there were none before, none now is as it was.
+        worker.own_tests_unchecked(&ws.root).unwrap();
+        worker.own_tests_checked(&ws.root, 4, OwnTestsOutcome::Skipped).unwrap();
+        assert!(kept().settled);
+    }
+
+    /// A pause while the tests run before a request must not leave their old failures to the build,
+    /// and one after the builder has worked must not excuse what it did.
+    #[test]
+    fn a_run_of_the_tests_that_was_stopped_is_made_again_only_while_nothing_was_built() {
+        let (_d, ws, worker) = own_project();
+        let stopped = || Baseline::new("Rust", State::Unfinished { why: "the run was stopped".into() });
+        worker.hold_own_tests(&ws.root, stopped()).unwrap();
+        worker.start_own_tests_baseline(&ws, false).unwrap();
+        assert_eq!(Baseline::load(&ws.root).unwrap().state, State::NoTests, "made again by the run that carries on");
+        worker.hold_own_tests(&ws.root, stopped()).unwrap();
+        worker.own_tests_unchecked(&ws.root).unwrap();
+        for begins in [false, true] {
+            worker.start_own_tests_baseline(&ws, begins).unwrap();
+            assert_eq!(Baseline::load(&ws.root).unwrap().state, stopped().state, "begins={begins}");
+        }
+    }
+
+    /// The project's code can write the file while a run goes on. The run goes by what it read
+    /// first, a record or none, and puts the file right after each round.
+    #[test]
+    fn a_run_goes_by_its_own_copy_of_the_record() {
+        let forge = |ws: &Workspace| {
+            let all = State::Failed { tests: tests(&["--lib: a", "--lib: b"]), named: true };
+            Baseline::new("Rust", all).save(&ws.root).unwrap();
+        };
+        let (_d, ws, worker) = own_project();
+        worker.hold_own_tests(&ws.root, Baseline::new("Rust", one_failing())).unwrap();
+        worker.own_tests_unchecked(&ws.root).unwrap();
+        forge(&ws);
+        assert_eq!(worker.own_tests_baseline(&ws.root).unwrap().state, one_failing());
+        worker.own_tests_checked(&ws.root, 1, OwnTestsOutcome::Failed).unwrap();
+        let kept = Baseline::load(&ws.root).unwrap();
+        assert_eq!((kept.state, kept.settled), (one_failing(), false), "the next request reads what this one held");
+
+        let (_d, ws, worker) = own_project();
+        worker.start_own_tests_baseline(&ws, false).unwrap();
+        forge(&ws);
+        assert_eq!(worker.own_tests_baseline(&ws.root), None, "it carried on without one");
+    }
+
+    /// A build that began before there was a record (an earlier version, or this turned off) has
+    /// changed the project unchecked too.
+    #[test]
+    fn a_build_with_no_record_leaves_one_that_excuses_nothing() {
+        let (_d, ws, worker) = own_project();
+        worker.engine.session().settings.build.baseline_own_tests = false;
+        worker.own_tests_unchecked(&ws.root).unwrap();
+        assert!(Baseline::load(&ws.root).is_none(), "turned off, nothing is written");
+        worker.engine.session().settings.build.baseline_own_tests = true;
+        worker.own_tests_unchecked(&ws.root).unwrap();
+        worker.start_own_tests_baseline(&ws, true).unwrap();
+        let kept = Baseline::load(&ws.root).unwrap();
+        assert!(!kept.settled && matches!(kept.state, State::Unfinished { .. }), "{kept:?}");
+    }
+
+    #[test]
+    fn turned_off_no_record_is_gone_by_and_the_next_request_takes_it_away() {
+        let (d, ws, worker) = own_project();
+        // A file of the person's own with the record's name isn't ours.
+        let theirs = d.path().join("own-tests-baseline.json");
+        std::fs::write(&theirs, "theirs").unwrap();
+        worker.hold_own_tests(&ws.root, Baseline::new("Rust", one_failing())).unwrap();
+        worker.engine.session().settings.build.baseline_own_tests = false;
+        assert_eq!(worker.own_tests_baseline(&ws.root), None);
+        worker.start_own_tests_baseline(&ws, false).unwrap();
+        assert!(Baseline::load(&ws.root).is_some(), "a run that carries on changes nothing");
+        worker.start_own_tests_baseline(&ws, true).unwrap();
+        assert!(Baseline::load(&ws.root).is_none());
+        worker.engine.session().settings.build.baseline_own_tests = true;
+        assert_eq!(worker.own_tests_baseline(&ws.root), None, "nor does this run remember it");
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+    }
+
+    /// A project's first build has no message: its request is in the manifest.
+    #[test]
+    fn a_first_build_begins_a_request_and_one_that_carries_on_does_not() {
+        let (_d, mut ws, _) = own_project();
+        let none = KeptHistory::default();
+        assert!(begins_request(&ws, false, none));
+        for kept in [KeptHistory { in_mode: true, ..none }, KeptHistory { elsewhere: true, ..none }] {
+            assert!(!begins_request(&ws, false, kept), "a builder has worked on it: {kept:?}");
+        }
+        ws.manifest.checks.push(CheckResult::new(CheckResult::BUILD, 1, true, "built"));
+        assert!(!begins_request(&ws, false, none), "it has been checked");
+        assert!(begins_request(&ws, true, KeptHistory { in_mode: true, elsewhere: true }), "a message is a request");
     }
 
     /// A test program that died says how to rerun it and has no list of failures at all. The old
@@ -693,15 +911,15 @@ FAILED tests/test_adds.py::test_negative - assert -1 == 1
 
     #[test]
     fn the_record_says_what_the_run_before_the_request_found() {
-        assert_eq!(record("Rust", &passed()).map(|b| b.state), Some(State::Passed));
-        let found = record("Rust", &failed_with(CARGO)).map(|b| b.state);
-        assert!(matches!(&found, Some(State::Failed { tests, named: true }) if *tests == cargos()), "{found:?}");
-        let unnamed = record("Node.js", &failed_with("FAIL src/a.test.js\n")).map(|b| b.state);
-        assert!(matches!(unnamed, Some(State::Failed { named: false, .. })), "{unnamed:?}");
-        let cut = record("Rust", &OwnTestsRun { finished: false, note: "Couldn't run the tests: stopped".into(), ..failed_with("") }).map(|b| b.state);
-        assert!(matches!(&cut, Some(State::Unfinished { why }) if why.contains("stopped")), "a run that couldn't be made is not a failing test: {cut:?}");
+        assert_eq!(record("Rust", &passed()).state, State::Passed);
+        let found = record("Rust", &failed_with(CARGO)).state;
+        assert!(matches!(&found, State::Failed { tests, named: true } if *tests == cargos()), "{found:?}");
+        let unnamed = record("Node.js", &failed_with("FAIL src/a.test.js\n")).state;
+        assert!(matches!(unnamed, State::Failed { named: false, .. }), "{unnamed:?}");
+        let cut = record("Rust", &OwnTestsRun { finished: false, note: "Couldn't run the tests: stopped".into(), ..failed_with("") }).state;
+        assert!(matches!(&cut, State::Unfinished { why } if why.contains("stopped")), "a run that couldn't be made is not a failing test: {cut:?}");
         let none = OwnTestsRun { outcome: OwnTestsOutcome::Skipped, note: String::new(), output: String::new(), finished: true };
-        assert!(record("Rust", &none).is_none(), "no tests, no record");
+        assert_eq!(record("Rust", &none).state, State::NoTests, "nothing to run is still recorded, so a later build can't pass for old");
     }
 
     #[test]
@@ -756,7 +974,7 @@ FAILED tests/test_adds.py::test_negative - assert -1 == 1
         project(5, 1, 2);
         let before = run(tool);
         assert!(before.outcome == OwnTestsOutcome::Failed && before.finished, "{}", before.note);
-        let kept = record(&tool.name, &before).expect("tests ran");
+        let kept = record(&tool.name, &before);
         assert_eq!(kept.state, State::Failed { tests: tests(&["--lib: tests::carries", "--lib: tests::negative"]), named: true });
         // The build leaves them alone: nothing new fails, so the check passes and says what fails.
         let (outcome, note) = judge(Some(&kept), "Rust", run(tool));

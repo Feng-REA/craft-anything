@@ -1843,15 +1843,15 @@ impl Workspace {
 pub const AGENT_SESSION_FILE: &str = "agent-session.jsonl";
 
 /// What a person's own tests did before their request: the tests that already failed, so a check
-/// can tell them from what the build broke. The builder never changes it (it is one of
-/// [`OWN_NAMES`]), or it could excuse its own failures.
-pub const OWN_TESTS_BASELINE: &str = "own-tests-baseline.json";
+/// can tell them from what the build broke. It lives in inbox/, which Craft Anything already
+/// keeps for itself (so a person's own files are never claimed or removed for it) and which the
+/// builder never changes, or it could excuse its own failures.
+pub const OWN_TESTS_BASELINE: &str = "inbox/own-tests-baseline.json";
 
 /// The names Craft Anything keeps in a project folder beside app/. A folder the person picks
 /// mustn't already have any of them.
 pub const OWN_NAMES: &[&str] = &[
     MANIFEST,
-    OWN_TESTS_BASELINE,
     GHIDRA_STOPPED,
     GHIDRA_STOP_LOCK,
     crate::feed::FEED_FILE,
