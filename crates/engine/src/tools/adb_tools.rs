@@ -689,18 +689,18 @@ fn engines_adb_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     done(e)
 }
 
-/// The device the builder's checks use, by their rule ([`crate::android_device::choose_for_check`]).
-fn check_pick(ctx: &Ctx<'_>, default: Option<&crate::android_device::DeviceRef>) -> Result<Value, ToolError> {
+/// The device the builder's checks use, by their rule ([`crate::android_device::choose_for_check`]),
+/// evaluated against the same snapshot already listed by `adb_devices_find`.
+fn check_pick(seen: &crate::android_device::Seen, default: Option<&crate::android_device::DeviceRef>) -> Value {
     use crate::android_device::{Choice, choose_for_check};
-    let seen = super::emulator_tools::seen_now(ctx)?;
-    let chosen = choose_for_check(&seen, default);
-    Ok(match chosen.choice {
+    let chosen = choose_for_check(seen, default);
+    match chosen.choice {
         Choice::Use { serial, avd, how } => json!({"serial": serial, "avd": avd, "how": how, "default_missing": chosen.default_missing}),
         Choice::Start { avd, how } => json!({"start": avd, "how": how, "default_missing": chosen.default_missing}),
         // A check's rule always settles several; kept for completeness.
         Choice::Choose { candidates } => json!({"choose": candidates, "default_missing": chosen.default_missing}),
         Choice::None { why } => json!({"none": why, "message": why.error().message, "default_missing": chosen.default_missing}),
-    })
+    }
 }
 
 fn adb_devices_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -708,16 +708,17 @@ fn adb_devices_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let adb = adb_for(ctx)?;
     let devices = adb.devices()?;
     let online = devices.iter().filter(|d| d.is_online()).count();
-    // This computer's default device (adb_default_device_set), and whether it is online: by its
-    // serial, or, for an emulator kept by name, by the virtual device a running emulator says it
-    // runs (asked only then, since each emulator's console is one more question).
+    // This computer's default device (adb_default_device_set), and whether it is online: evaluated
+    // against this single `devices` snapshot so `devices`, `default_online` and `check_pick` can
+    // never disagree.
     let default = crate::android_device::load(&crate::android_device::path_in(&ctx.session.config_dir())).file.default;
+    let needs_seen = p.for_check || matches!(default, Some(crate::android_device::DeviceRef::Avd(_)));
+    let seen = needs_seen.then(|| super::emulator_tools::seen_from_devices(ctx, &adb, devices.clone()));
     let default_online = default.as_ref().is_some_and(|d| {
         devices.iter().any(|x| x.is_online() && x.serial == d.text())
-            || (matches!(d, crate::android_device::DeviceRef::Avd(_))
-                && super::emulator_tools::seen_now(ctx).is_ok_and(|seen| crate::android_device::default_online(&seen, d)))
+            || seen.as_ref().is_some_and(|s| crate::android_device::default_online(s, d))
     });
-    let pick = if p.for_check { Some(check_pick(ctx, default.as_ref())?) } else { None };
+    let pick = if p.for_check { seen.as_ref().map(|s| check_pick(s, default.as_ref())) } else { None };
     let summary = format!("{} device(s) attached, {online} online.", devices.len());
     let locations: Vec<Location> = devices.iter().map(|d| Location::new("device", &d.serial).with_label(d.state.clone())).collect();
     let e = EvidenceBuilder::new("adb_devices_find", Subject { kind: "engine".into(), sha256: None, name: Some("adb".into()) }, device_env(ctx))

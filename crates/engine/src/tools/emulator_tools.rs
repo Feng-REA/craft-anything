@@ -60,10 +60,10 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             START_TOOL,
             "Start a virtual device",
-            "Start an Android virtual device by name with the SDK's emulator and wait until it has finished booting (`sys.boot_completed`), up to wait_seconds (default 240, at most 900). Returns its adb serial. A device that is already running is not started again. The emulator keeps running after this returns; stop it with adb_emulator_stop. no_window runs it without a window; cold_boot ignores the saved quick-boot state. The result's boot_phase says whether adb never listed the device, listed it offline, or listed it booting. A device that stays offline for 90 s is stopped and started once more with a cold boot (cold_retry true); if that also stays offline the call fails.",
+            "Start an Android virtual device by name with the SDK's emulator and wait until it has finished booting (`sys.boot_completed`), up to wait_seconds (default 240, at most 900). Returns its adb serial. A device that is already running is not started again. The emulator keeps running after this returns; stop it with adb_emulator_stop. no_window runs it without a window; cold_boot ignores the saved quick-boot state. The result's boot_phase says whether adb never listed the device, listed it offline, or listed it booting. A device that stays offline for 90 s is stopped and started once more with a cold boot (cold_retry true); if that also stays offline the call fails. Changes the device state (starts a virtual device).",
             "Switch on a virtual Android phone and wait until it is ready.",
             Adb,
-            read | Effects::WRITES_FILESYSTEM,
+            read | Effects::WRITES_FILESYSTEM | Effects::MUTATES_DEVICE,
             Requires::Engine("adb"),
             schema_of::<StartParams>,
             adb_emulator_start,
@@ -377,15 +377,31 @@ pub(crate) fn stop_verified_headless(ctx: &mut Ctx<'_>, serial: &str, expected_a
     Ok(true)
 }
 
+/// Build [`crate::android_device::Seen`] from an already-fetched `devices` snapshot, probing AVD
+/// names only for online emulator serials present in `devices` (no second `adb devices` call and
+/// no boot-status probes).
+pub(crate) fn seen_from_devices(ctx: &Ctx<'_>, adb: &Adb, devices: Vec<adb::Device>) -> crate::android_device::Seen {
+    let quick = adb.clone().timeout(QUICK).idle_timeout(QUICK);
+    let running_avds = devices
+        .iter()
+        .filter(|d| d.is_online() && emulator::is_emulator_serial(&d.serial))
+        .take(64)
+        .filter_map(|d| {
+            let name = quick.targeted(&d.serial, ["emu", "avd", "name"]).ok().and_then(|o| emulator::parse_avd_name(&o.stdout_text()))?;
+            Some((d.serial.clone(), name))
+        })
+        .collect();
+    let places = places(ctx.session, None, None);
+    let avds = android_sdk::find_avds(&places.avd_homes).map(|a| a.devices.into_iter().filter(|d| d.usable).map(|d| d.name).collect()).unwrap_or_default();
+    crate::android_device::Seen { devices, running_avds, avds }
+}
+
 /// What adb and the SDK see now, for choosing a device: every attached device, the virtual device
 /// each running emulator runs, and the virtual devices this computer can start.
 pub(crate) fn seen_now(ctx: &Ctx<'_>) -> Result<crate::android_device::Seen, ToolError> {
     let adb = quick_adb(ctx).ok_or_else(adb_missing)?;
     let devices = adb.devices()?;
-    let running_avds = running(&adb)?.into_iter().filter_map(|r| Some((r.serial, r.name?))).collect();
-    let places = places(ctx.session, None, None);
-    let avds = android_sdk::find_avds(&places.avd_homes).map(|a| a.devices.into_iter().filter(|d| d.usable).map(|d| d.name).collect()).unwrap_or_default();
-    Ok(crate::android_device::Seen { devices, running_avds, avds })
+    Ok(seen_from_devices(ctx, &adb, devices))
 }
 
 /// Whether a device says it finished booting; `None` when it didn't answer.
@@ -556,7 +572,25 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
     let mut seen = already.clone();
     let mut polled_this_attempt = already.is_some();
     loop {
-        ctx.cancel.check()?;
+        if let Err(err) = ctx.cancel.check() {
+            // Stop any still-running emulator child this call launched on cancellation, or retain
+            // a detached headless launch in `HeadlessEmulators` so Play still knows it is headless.
+            if let Some(l) = launched.take() {
+                if l.ended().is_none() {
+                    l.stop();
+                } else if options.no_window
+                    && l.ended().is_some_and(|e| e.code == Some(0))
+                    && let Some(serial) = seen.as_ref().map(|r| r.serial.clone()).or_else(|| owned_serial.clone())
+                {
+                    headless(ctx)
+                        .0
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(serial, HeadlessRecord { avd_name: name.to_string(), boot_id: None, launched: l });
+                }
+            }
+            return Err(err);
+        }
         // Check launcher exit before inspecting `seen` or accepting `Booted`: if a concurrent
         // launch won the port race on `owned_serial`, our launcher fails to bind and exits
         // non-zero even though a foreign row appears at `owned_serial`. A launcher that handed
@@ -606,7 +640,7 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
                     .with_remediation(format!("Stop it with adb_emulator_stop (serial {serial}) and start it again with cold_boot true.")));
                 };
                 ctx.report(None, format!("{name} stayed offline for {offline_s} s; stopping it."));
-                end_emulator(ctx, &adb, l, &serial, owned_serial.as_deref())?;
+                end_emulator(ctx, &adb, l, &serial, owned_serial.as_deref(), overall_deadline)?;
                 if options.cold_boot {
                     return Err(ToolError::new(
                         ErrorCode::ProgramFailed,
@@ -673,16 +707,30 @@ pub(crate) fn start_emulator(ctx: &mut Ctx<'_>, name: &str, options: StartOption
     let pid = launched.as_ref().map(|l| l.pid());
     let had_launch = launched.is_some();
     // Kept so Play knows a device it would show was started where nobody can see it, bound to
-    // this exact launch instance and boot ID.
+    // this exact launch instance and boot ID — even when a short `wait_seconds` ended before adb
+    // listed `owned_serial`. If neither `seen` nor `owned_serial` is known, stop the untracked
+    // child so a headless process is never leaked.
     if options.no_window
-        && let (Some(l), Some(r)) = (launched, &seen)
+        && let Some(l) = launched
     {
-        let boot_id = r.online().then(|| emulator_boot_id(&adb, &r.serial)).flatten();
-        headless(ctx)
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(r.serial.clone(), HeadlessRecord { avd_name: name.to_string(), boot_id, launched: l });
+        let record_serial = seen.as_ref().map(|r| r.serial.clone()).or(owned_serial);
+        if let Some(serial) = record_serial {
+            let boot_id = seen.as_ref().filter(|r| r.online()).and_then(|r| {
+                let rem = overall_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return None;
+                }
+                let budget = rem.min(QUICK);
+                emulator_boot_id(&adb.clone().timeout(budget).idle_timeout(budget), &r.serial)
+            });
+            headless(ctx)
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(serial, HeadlessRecord { avd_name: name.to_string(), boot_id, launched: l });
+        } else {
+            l.stop();
+        }
     }
     Ok(Started {
         serial: seen.as_ref().map(|r| r.serial.clone()),
@@ -758,10 +806,17 @@ fn wait_until_gone(ctx: &mut Ctx<'_>, adb: &Adb, serial: &str, deadline: Instant
 }
 
 /// End an emulator this call started and wait until adb no longer lists `serial`, so a second
-/// start doesn't meet the first. The console is asked first only when `serial` matches our bound
-/// `owned_serial`, then the launcher is stopped.
-fn end_emulator(ctx: &mut Ctx<'_>, adb: &Adb, launched: &Launched, serial: &str, owned_serial: Option<&str>) -> Result<(), ToolError> {
-    let deadline = Instant::now() + STOP_WAIT;
+/// start doesn't meet the first. Bounded by both [`STOP_WAIT`] and the caller's `overall_deadline`.
+/// The console is asked first only when `serial` matches our bound `owned_serial`, then the launcher is stopped.
+fn end_emulator(
+    ctx: &mut Ctx<'_>,
+    adb: &Adb,
+    launched: &Launched,
+    serial: &str,
+    owned_serial: Option<&str>,
+    overall_deadline: Instant,
+) -> Result<(), ToolError> {
+    let deadline = (Instant::now() + STOP_WAIT).min(overall_deadline);
     if owned_serial == Some(serial) && emulator::is_emulator_serial(serial) {
         let step_timeout = deadline.saturating_duration_since(Instant::now()).min(QUICK);
         if !step_timeout.is_zero() {
@@ -774,7 +829,7 @@ fn end_emulator(ctx: &mut Ctx<'_>, adb: &Adb, launched: &Launched, serial: &str,
     }
     Err(ToolError::new(
         ErrorCode::ProgramFailed,
-        format!("{serial} stayed offline and was still listed in adb {} s after it was asked to stop.", STOP_WAIT.as_secs()),
+        format!("{serial} stayed offline and was still listed in adb when the stop wait budget ended."),
     )
     .with_remediation("Close the emulator's window or end its process, then start the device again with cold_boot true."))
 }
@@ -956,22 +1011,33 @@ mod tests {
         assert!(codes.contains(&"no_avd_folder"), "{codes:?}");
     }
 
+    fn consented_err(e: &Engine, tool: &str, params: Value) -> ToolError {
+        e.call(tool, params, CallOptions::new(Caller::Mcp).with_consent(crate::Consent::Granted)).unwrap_err()
+    }
+
+    #[test]
+    fn start_changes_a_device_so_it_asks_first() {
+        let (_sdk, adb) = sdk_with_programs();
+        let err = call_err(&engine_with_adb(&adb), START_TOOL, json!({"name": "Phone"}));
+        assert_eq!(err.code, ErrorCode::ConsentRequired);
+    }
+
     #[test]
     fn start_refuses_a_bad_name_or_wait_before_looking_for_anything() {
         let (_sdk, adb) = sdk_with_programs();
         let e = engine_with_adb(&adb);
         for name in ["", "-no-window", "a b", "a;rm"] {
-            assert_eq!(call_err(&e, START_TOOL, json!({"name": name})).code, ErrorCode::BadInput, "{name:?}");
+            assert_eq!(consented_err(&e, START_TOOL, json!({"name": name})).code, ErrorCode::BadInput, "{name:?}");
         }
-        assert_eq!(call_err(&e, START_TOOL, json!({"name": "Phone", "wait_seconds": MAX_WAIT_SECS + 1})).code, ErrorCode::BadInput);
-        assert_eq!(call_err(&e, START_TOOL, json!({"name": "Phone", "avd_home": "/x"})).code, ErrorCode::BadInput, "an unknown field");
+        assert_eq!(consented_err(&e, START_TOOL, json!({"name": "Phone", "wait_seconds": MAX_WAIT_SECS + 1})).code, ErrorCode::BadInput);
+        assert_eq!(consented_err(&e, START_TOOL, json!({"name": "Phone", "avd_home": "/x"})).code, ErrorCode::BadInput, "an unknown field");
     }
 
     #[test]
     fn start_without_an_emulator_says_the_emulator_is_missing() {
         let (sdk, adb) = sdk_with_programs();
         fs::remove_file(sdk.path().join("emulator").join(if cfg!(windows) { "emulator.exe" } else { "emulator" })).unwrap();
-        let err = call_err(&engine_with_adb(&adb), START_TOOL, json!({"name": "Phone"}));
+        let err = consented_err(&engine_with_adb(&adb), START_TOOL, json!({"name": "Phone"}));
         assert_eq!(err.code, ErrorCode::EngineMissing);
         assert!(err.message.contains("emulator"), "{}", err.message);
     }
@@ -980,7 +1046,7 @@ mod tests {
     fn start_of_an_unknown_device_is_not_found_and_starts_nothing() {
         let (sdk, adb) = sdk_with_programs();
         let e = engine_with_adb(&adb);
-        let err = call_err(&e, START_TOOL, json!({"name": "Nope"}));
+        let err = consented_err(&e, START_TOOL, json!({"name": "Nope"}));
         assert_eq!(err.code, ErrorCode::NotFound);
         assert!(err.message.contains("Nope"), "{}", err.message);
         assert!(!e.session().config_dir().join("logs").join("emulator-Nope.log").exists(), "no emulator was started");
@@ -1059,8 +1125,7 @@ mod tests {
     #[test]
     fn start_and_stop_need_adb() {
         let e = Engine::new(crate::testing::session());
-        assert_eq!(call_err(&e, START_TOOL, json!({"name": "Phone"})).code, ErrorCode::EngineMissing);
-        let err = e.call(STOP_TOOL, json!({"serial": "emulator-5554"}), CallOptions::new(Caller::Mcp).with_consent(crate::Consent::Granted)).unwrap_err();
-        assert_eq!(err.code, ErrorCode::EngineMissing);
+        assert_eq!(consented_err(&e, START_TOOL, json!({"name": "Phone"})).code, ErrorCode::EngineMissing);
+        assert_eq!(consented_err(&e, STOP_TOOL, json!({"serial": "emulator-5554"})).code, ErrorCode::EngineMissing);
     }
 }
