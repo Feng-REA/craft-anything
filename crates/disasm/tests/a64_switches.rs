@@ -197,6 +197,15 @@ fn a_case_after_the_next_function_still_belongs_to_the_switch() {
 }
 
 #[test]
+fn only_a_sum_of_64_bits_is_an_address() {
+    // The code of `with_table`, but with `add w8, w9, w8, lsl #2`.
+    let words = [0x5100_1c0a, 0x7100_115f, 0x5400_00a2, 0x1000_03a9, 0x38aa_4928, 0x0b08_0928, 0xd61f_0100, RET];
+    let p = analyze(&[(BASE, code(&words)), cases(4), (0x1080, vec![0xf0, 0xf1, 0xf2, 0xf3])], &[]);
+    let f = &p.functions[&BASE];
+    assert!(f.jump_tables.is_empty() && f.unresolved_indirect_jumps == 1, "{f:?}");
+}
+
+#[test]
 fn a_table_is_not_used_in_part() {
     let leads_out_of_the_code = with_table([0xf0, 0xf1, 0x70, 0xf3], &[]);
     // cmp w0, #3; b.hi 0x1020; mov w8, w0; adr x9, 0x10fe; adr x10, 0x1040; ldrb w11, [x9, x8];

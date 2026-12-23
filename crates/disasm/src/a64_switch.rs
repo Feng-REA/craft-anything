@@ -246,7 +246,11 @@ pub(crate) fn find(img: &Image, entry: u64, insns: &Insns, branches: &Branches, 
     };
     let Some(Op::Reg(target)) = jmp.ops.first() else { return None };
     let (sum, add) = written(path.len(), target)?;
-    let (Kind::Add, [_, Op::Reg(one), other]) = (add.kind, add.ops.as_slice()) else { return None };
+    let (Kind::Add, [Op::Reg(to), Op::Reg(one), other]) = (add.kind, add.ops.as_slice()) else { return None };
+    // `add w8, …` loses the upper half of an address.
+    if to != target {
+        return None;
+    }
     let (other, extend, amount) = match other {
         Op::Reg(r) => (r, Shift::Lsl, 0),
         Op::Shifted { reg, shift, amount } => (reg, *shift, *amount),
