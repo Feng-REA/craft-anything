@@ -11,6 +11,7 @@ pub mod activity_box;
 pub mod approvals;
 pub mod builders;
 pub mod chat;
+mod closing;
 pub mod demo;
 pub mod detect_tabs;
 pub mod engine_ui;
@@ -715,6 +716,9 @@ pub struct CraftApp {
     /// Whether a text field had keyboard focus as the last frame ended. egui lets go of focus on
     /// Esc as a frame begins, before [`Self::shortcuts`] runs, so that frame can't ask (#2434).
     text_was_focused: bool,
+    /// Whether [`Self::background`] ran in this frame's `App::logic`, so the frame's
+    /// [`Self::tick`] doesn't run it again.
+    background_done: bool,
     /// Distinguish repeated error occurrences without changing the persisted toast representation.
     pub(crate) toast_error_revision: u64,
     settings_dirty: bool,
@@ -730,6 +734,8 @@ pub struct CraftApp {
     roles_wanted: Vec<(craft_anything_ai::Role, Option<String>)>,
     /// The job saving role choices, while one runs.
     roles_job: Option<u64>,
+    /// The request each rail list waits for or shows: any other answer, come late, isn't shown.
+    rail_jobs: std::collections::HashMap<RailKind, u64>,
     /// A Start that waits for role choices to be saved, so the build uses them.
     start_after_roles: Option<state::MakeDraft>,
     /// Jobs started before the last role save ended have this smaller id: their list of AIs may
@@ -833,6 +839,7 @@ impl CraftApp {
             extractor: None,
             roles_wanted: Vec::new(),
             roles_job: None,
+            rail_jobs: std::collections::HashMap::new(),
             start_after_roles: None,
             roles_floor: 0,
             missing_key: Default::default(),
@@ -895,6 +902,7 @@ impl CraftApp {
             ghidra: Default::default(),
             toast_at: Vec::new(),
             text_was_focused: false,
+            background_done: false,
             toast_error_revision: 0,
             settings_dirty: false,
             save_due: None,
@@ -1235,6 +1243,13 @@ impl CraftApp {
         };
         drop(s);
         self.view = view;
+        if self.view_project_root != project_root {
+            // Another project may have as many records: read its list, from the newest.
+            self.state.lists.remove(&RailKind::Saved);
+            self.rail_jobs.remove(&RailKind::Saved);
+            self.state.saved_offset = 0;
+            self.state.saved_turned = Some(false);
+        }
         self.view_project_root = project_root;
         self.view_dirty = false;
         self.last_view = Some(Instant::now());
@@ -1304,6 +1319,7 @@ impl CraftApp {
         let title = spec.title.to_string();
         self.log(false, format!("Running {id}"));
         let chat = matches!(route, Route::Chat { .. });
+        let rail = if let Route::Rail(k) = &route { Some(*k) } else { None };
         let writes = self.changes_project_list(tool, &params);
         let job = self.jobs.spawn(title, true, move |j| {
             let detached_no_target = if detach_workspace {
@@ -1332,6 +1348,9 @@ impl CraftApp {
         }
         if chat {
             self.chat_jobs.push(job);
+        }
+        if let Some(k) = rail {
+            self.rail_jobs.insert(k, job);
         }
     }
 
@@ -1429,7 +1448,7 @@ impl CraftApp {
                 Ok(_),
             ) => self.assets_changed(),
             (craft_anything_engine::tools::project_tools::USAGE_RESET_TOOL, r) => self.usage_reset(r),
-            ("rebuild_question_ask", r) => self.question_done(r),
+            ("rebuild_question_ask", r) => self.question_done(job, r),
             ("project_build_finish", Ok(v)) => {
                 if let Some(ws) = self.workspace.as_mut().filter(|w| v["project"].as_str().is_some_and(|p| w.root == std::path::Path::new(p))) {
                     let _ = ws.reload();
@@ -1557,7 +1576,7 @@ impl CraftApp {
                 }
                 if widgets::secondary(ui, None, "Restart").clicked() {
                     match craft_anything_platform::process::start_another_copy() {
-                        Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                        Ok(_) => closing::quit(ctx),
                         Err(e) => self.toast(e.message, true),
                     }
                 }
@@ -1678,9 +1697,10 @@ impl CraftApp {
 
     pub fn load_rail(&mut self, kind: RailKind) {
         if kind == RailKind::Saved {
-            self.load_saved();
+            self.load_saved(self.state.saved_offset);
             return;
         }
+        self.rail_jobs.remove(&kind);
         let target = self.view.active_target().map(|t| (t.kind, t.path.display().to_string()));
         let Some(tool) = self.first_tool(kind.tools(target.as_ref().map(|t| t.0))) else {
             self.state.lists.insert(kind, Fill::Unavailable(i18n::trf("{name} isn't available yet in this build.", &[("name", &tr(kind.title()))])));
@@ -1695,15 +1715,24 @@ impl CraftApp {
         self.run_tool(tool, params, Route::Rail(kind), Consent::NotAsked);
     }
 
-    /// Read one kind of saved findings (`core_evidence_groups_list`) into the Saved findings list.
-    pub fn load_saved(&mut self) {
+    /// Another target: its lists are still to be read.
+    fn clear_lists(&mut self) {
+        self.state.lists.clear();
+        self.rail_jobs.clear();
+    }
+
+    /// Read one kind of saved findings (`core_evidence_groups_list`) into the Saved findings list,
+    /// a page at a time: the page starts `offset` records after the newest one.
+    pub fn load_saved(&mut self, offset: usize) {
         use craft_anything_engine::tools::evidence_groups::GROUPS_TOOL;
         self.state.saved_seen = Some(self.view.ledger_len);
+        self.state.saved_offset = offset;
+        self.rail_jobs.remove(&RailKind::Saved);
         if let Some(blocked) = self.blocked(GROUPS_TOOL) {
             self.state.lists.insert(RailKind::Saved, blocked);
             return;
         }
-        let params = json!({"group": self.state.saved_group, "offset": 0, "limit": 500});
+        let params = json!({"group": self.state.saved_group, "offset": offset, "limit": 500});
         self.run_tool(GROUPS_TOOL, params, Route::Rail(RailKind::Saved), Consent::NotAsked);
     }
 
@@ -1920,8 +1949,10 @@ impl CraftApp {
                 }
                 // The AI that was picked didn't start (it may be turned off), so the error is the
                 // answer; an AI is set up, so the built-in engines' "no AI brain" line would be wrong.
+                // It never got the message, so the attached item waits for the next one.
                 Err(e) => {
                     self.state.chat.push(ChatItem::Error { message: e.message, remediation: e.remediation, log: None });
+                    self.state.chat_attachment = attachment;
                     return;
                 }
             }
@@ -2202,6 +2233,15 @@ impl CraftApp {
                     }
                 }
                 self.conversation_job_failed(job);
+                // An earlier answer isn't shown in place of a list's latest: say why there is none.
+                if let Some(kind) = self.rail_jobs.iter().find_map(|(kind, id)| (*id == job).then_some(*kind)) {
+                    self.state.lists.insert(kind, Fill::Error(e.clone(), None));
+                }
+                // A question whose worker failed says why where its answer would be.
+                if let Some(asked) = self.asked.values_mut().flatten().find(|a| a.job == Some(job)) {
+                    asked.settle(Err(e));
+                    return;
+                }
                 // A Game files job that failed in the worker settles only its own request; one a
                 // newer pick replaced is logged above and says nothing.
                 if let Some(pending) = self.state.game.finish(job) {
@@ -2291,7 +2331,7 @@ impl CraftApp {
                         streaming: false,
                     });
                 } else {
-                    self.tool_done(tool, params, route, result, detach_workspace);
+                    self.tool_done(job, tool, params, route, result, detach_workspace);
                 }
             }
             Done::Acted { tool, params, result } => self.acted(job, tool, &params, result),
@@ -2310,7 +2350,7 @@ impl CraftApp {
                     self.settings.recent.insert(0, path.clone());
                     self.settings.recent.truncate(12);
                     self.settings_changed();
-                    self.state.lists.clear();
+                    self.clear_lists();
                     self.state.views.clear();
                     self.state.selection = None;
                     self.view_dirty = true;
@@ -2541,7 +2581,7 @@ impl CraftApp {
         }
     }
 
-    fn tool_done(&mut self, tool: String, params: Value, route: Route, result: Result<ToolOutput, ToolError>, detach: bool) {
+    fn tool_done(&mut self, job: u64, tool: String, params: Value, route: Route, result: Result<ToolOutput, ToolError>, detach: bool) {
         self.view_dirty = true;
         let fill = match &result {
             Ok(ToolOutput::Evidence(e)) => Fill::Ready(e.clone()),
@@ -2556,7 +2596,9 @@ impl CraftApp {
         }
         match route {
             Route::Rail(k) => {
-                self.state.lists.insert(k, fill);
+                if self.rail_jobs.get(&k) == Some(&job) {
+                    self.state.lists.insert(k, fill);
+                }
             }
             Route::View(t) => {
                 self.state.views.insert(t, fill);
@@ -2630,13 +2672,12 @@ impl CraftApp {
             theme::apply(ctx, want);
             self.applied_theme = Some(want);
         }
-        self.take_finished_jobs();
         if let Some(url) = self.open_url.take() {
             ctx.open_url(egui::OpenUrl::new_tab(url));
         }
-        guard("conversation", || self.poll_conversation());
-        guard("rebuild", || self.poll_run());
-        guard("pins", || self.poll_pins(ctx));
+        if !std::mem::take(&mut self.background_done) {
+            self.background(ctx);
+        }
         // Back from another window: projects may have been added, moved or removed meanwhile.
         if !self.headless && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
             self.refresh_projects();
@@ -2649,25 +2690,10 @@ impl CraftApp {
             self.refresh_side_panel();
         }
         self.read_facts(ctx);
-        self.flush_settings(ctx);
-        // Work ended or a question came while the window is behind others: flash it in the taskbar,
-        // and say what happened.
-        let (asked, mut notices) = (std::mem::take(&mut self.attention), std::mem::take(&mut self.notices));
-        if (asked || !notices.is_empty()) && !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
-            notices.dedup();
-            if self.system_notices && !notices.is_empty() {
-                craft_anything_platform::notify::show(notices.join("\n"));
-            }
-        }
         self.refresh_view();
         // A busy session needs another snapshot attempt even when the workbench is empty.
-        // A conversation and jobs are checked on a timer; runs repaint the window themselves
-        // (`RunOptions::wake`), so only a slow check covers them.
-        if self.view_dirty || self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() || !self.ending.is_empty() {
+        if self.view_dirty {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if self.runs.any_busy() || (self.chat_pending > 0 && self.conversation.is_some()) {
-            ctx.request_repaint_after(Duration::from_secs(1));
         }
         // Dropped pictures go to the prompt box on Make or a project (videos too, on a project);
         // anything else opens.
@@ -2685,9 +2711,42 @@ impl CraftApp {
         }
     }
 
+    /// The work that draws nothing and reads no input: finished jobs, the conversation, builds
+    /// (a queued one starts as another ends, and a question asks for attention), notices, pins,
+    /// saving settings and the update worker. It
+    /// runs in `App::logic`, so it goes on while the window is hidden, when eframe skips
+    /// `App::ui`.
+    pub fn background(&mut self, ctx: &egui::Context) {
+        self.take_finished_jobs();
+        guard("conversation", || self.poll_conversation());
+        guard("rebuild", || self.poll_run());
+        // Work ended or a question came while the window is behind others or hidden: flash it in the
+        // taskbar, or bounce it in the Dock, and say what happened.
+        let (asked, mut notices) = (std::mem::take(&mut self.attention), std::mem::take(&mut self.notices));
+        if (asked || !notices.is_empty()) && !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            notices.dedup();
+            if self.system_notices && !notices.is_empty() {
+                craft_anything_platform::notify::show(notices.join("\n"));
+            }
+        }
+        guard("pins", || self.poll_pins(ctx));
+        self.flush_settings(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.updates.poll(ctx);
+        // A conversation and jobs are checked on a timer; runs repaint the window themselves
+        // (`RunOptions::wake`), so only a slow check covers them.
+        if self.conversation.as_ref().is_some_and(|c| c.is_busy()) || self.jobs.busy() || !self.ending.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.runs.any_busy() || (self.chat_pending > 0 && self.conversation.is_some()) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
     /// Whether an update may install now: it closes the app, so not while work is running or
     /// unsaved, nor while a sign-in window is open (its job is invisible, and closing would lose
-    /// the sign-in before the browser profile is saved).
+    /// the sign-in before the browser profile is saved), nor while a project is being created (its
+    /// job is invisible too, and its build would start and then stop as the app closes).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn safe_to_install(&self) -> bool {
         !self.jobs.busy()
@@ -2698,6 +2757,7 @@ impl CraftApp {
             && self.save_due.is_none()
             && self.saving.is_none()
             && self.signing_in.is_none()
+            && self.creating.is_none()
     }
 
     /// Draw the whole interface.
@@ -3000,6 +3060,11 @@ pub fn guard_ui(ui: &mut egui::Ui, what: &str, f: impl FnOnce(&mut egui::Ui)) {
 }
 
 impl eframe::App for CraftApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.background(ctx);
+        self.background_done = true;
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // This frame is being built, so the ones before it have been shown.
         if let Some(f) = self.first_frames.as_mut() {
@@ -3013,6 +3078,9 @@ impl eframe::App for CraftApp {
                 ui.ctx().request_repaint();
             }
         }
+        // macOS: the close button hides the app, which keeps running in the Dock.
+        #[cfg(target_os = "macos")]
+        closing::keep_running(ui.ctx(), craft_anything_platform::window::hide_this_app);
         self.show(ui);
     }
 
@@ -3741,6 +3809,59 @@ mod backend_snapshot_tests {
         assert_eq!(app.view.ledger[0].id, ev_c.id, "refreshed view reloads when head id changes with the same project and count");
     }
 
+    /// Answers a request for the Saved findings list that `load_saved` started.
+    fn answer_saved(app: &mut CraftApp, job: u64, offset: usize) {
+        app.tool_done(job, "t".into(), json!({}), Route::Rail(RailKind::Saved), Ok(ToolOutput::Value(json!({ "offset": offset }))), false);
+    }
+
+    /// Another kind of saved finding, page or target can be asked for before the last answer came.
+    #[test]
+    fn a_list_shows_the_answer_to_its_latest_request() {
+        let mut app = demo::app(demo::engine(Mode::Experienced, true));
+        app.load_saved(500);
+        let first = app.rail_jobs[&RailKind::Saved];
+        app.load_saved(0);
+        let second = app.rail_jobs[&RailKind::Saved];
+        answer_saved(&mut app, second, 0);
+        answer_saved(&mut app, first, 500);
+        assert!(matches!(app.state.lists.get(&RailKind::Saved), Some(Fill::Value(v)) if v["offset"] == 0), "{:?}", app.state.lists.get(&RailKind::Saved));
+        app.load_saved(1_000);
+        let third = app.rail_jobs[&RailKind::Saved];
+        app.handle_done(jobs::Finished { job: third, result: Err("It stopped.".into()) });
+        answer_saved(&mut app, second, 0);
+        assert!(matches!(app.state.lists.get(&RailKind::Saved), Some(Fill::Error(why, _)) if why == "It stopped."), "not left loading");
+        app.clear_lists();
+        answer_saved(&mut app, third, 1_000);
+        assert!(!app.state.lists.contains_key(&RailKind::Saved), "it was asked for before another target was picked");
+    }
+
+    /// Two projects can hold as many records, so their number doesn't say that they are others, and
+    /// the list of the one before can still come when the next one is open.
+    #[test]
+    fn another_projects_saved_findings_replace_the_ones_shown() {
+        use craft_anything_engine::project::{Project, Purpose};
+        let dir = tempfile::Builder::new().prefix("ca").tempdir().unwrap();
+        let engine = demo::engine(Mode::Experienced, true);
+        let mut app = demo::app(engine.clone());
+        let mut asked = None;
+        for name in ["one", "two"] {
+            engine.session().open_project(Project::create(&dir.path().join(name), name, Purpose::default()).unwrap()).unwrap();
+            app.mark_dirty();
+            app.refresh_view();
+            if let Some(job) = asked {
+                answer_saved(&mut app, job, 500);
+            }
+            assert!(!app.state.lists.contains_key(&RailKind::Saved), "{name}: its list is still to be read");
+            assert_eq!((app.state.saved_offset, app.state.saved_turned.take()), (0, Some(false)), "{name}: from the newest record, at its top");
+            app.load_saved(500);
+            asked = app.rail_jobs.get(&RailKind::Saved).copied();
+            app.mark_dirty();
+            app.refresh_view();
+            assert!(app.state.lists.contains_key(&RailKind::Saved), "{name}: the list stays while its project does");
+            assert_eq!(app.state.saved_turned, None, "{name}: where it was scrolled to");
+        }
+    }
+
     /// Local loopback HTTP server that answers every request with HTTP 500 so `ApiConversation`
     /// finishes a turn quickly without depending on closed-port timeout behaviour.
     struct MockApiServer {
@@ -4031,6 +4152,42 @@ mod notice_tests {
         fn is_busy(&self) -> bool {
             false
         }
+    }
+
+    /// An AI that passes on each message it is sent.
+    struct Heard(std::sync::mpsc::Sender<String>);
+
+    impl Conversation for Heard {
+        fn send(&mut self, text: &str) {
+            self.0.send(text.to_string()).unwrap();
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            Vec::new()
+        }
+        fn answer_consent(&mut self, _call_id: &str, _allow: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+
+    /// The message never reached an AI that couldn't start, so asking again once it works must
+    /// still say which saved finding the question is about.
+    #[test]
+    fn an_attached_finding_waits_for_an_ai_that_could_not_start() {
+        let finding = state::ChatAttachment { evidence_id: "ev-7".into(), operation: "native_function_pseudocode".into(), label: "main".into(), item: None };
+        let mut app = demo::app(demo::engine(Mode::Experienced, true));
+        app.state.backend = Some("Not set up".into());
+        app.state.chat_attachment = Some(finding.clone());
+        app.send("What calls this?", false);
+        assert!(matches!(app.state.chat.last(), Some(ChatItem::Error { .. })), "{:?}", app.state.chat);
+        assert_eq!(app.state.chat_attachment.as_ref(), Some(&finding));
+
+        let (tx, heard) = std::sync::mpsc::channel();
+        app.conversation = Some(Box::new(Heard(tx)));
+        app.send("What calls this?", false);
+        assert!(heard.try_recv().unwrap().contains(&finding.evidence_id));
+        assert_eq!(app.state.chat_attachment, None, "it goes with one message");
     }
 
     #[test]
