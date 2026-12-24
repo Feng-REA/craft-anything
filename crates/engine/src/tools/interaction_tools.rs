@@ -690,7 +690,7 @@ fn kinds_of_from(ws: Option<&Workspace>, tool: &str, input: &Value, from: Option
     let command = input.get("command").and_then(Value::as_str).unwrap_or_default();
     let c = command.to_ascii_lowercase();
     let mut kinds = Vec::new();
-    if publishes(&c) {
+    if publishes(command) {
         kinds.push(ActionKind::Publish);
     }
     // A command that only reads the records (`head -c 100 craft.json`, #2484) changes nothing; one
@@ -743,14 +743,17 @@ pub fn never_unasked(ws: Option<&Workspace>, tool: &str, input: &Value) -> Optio
     (kind.default_in(true) == Approval::Refuse).then(|| refusal(kind, false))
 }
 
-/// Whether a lower-cased command pushes or publishes anywhere in it: `git push` (also
+/// Whether a command pushes or publishes anywhere in it, in any case: `git push` (also
 /// `git -C app push`), publishing a package or an image, and `gh` commands that change something
 /// on GitHub. Each command the shell would run is read on its own: after `;`, `&&`, `|`, a newline,
 /// inside `$(…)`, backticks or `bash -c "…"`. `gh … view`, `list`, `clone` and the like only read,
 /// and are commands like any other.
-fn publishes(c: &str) -> bool {
-    c.split([';', '&', '|', '\n', '(', ')', '`', '{', '}', '<', '>']).any(|part| {
-        let words: Vec<&str> = part.split_whitespace().map(|w| w.trim_matches(|ch: char| matches!(ch, '"' | '\'' | '$'))).filter(|w| !w.is_empty()).collect();
+fn publishes(command: &str) -> bool {
+    command.split([';', '&', '|', '\n', '(', ')', '`', '{', '}', '<', '>']).any(|part| {
+        let typed = part.split_whitespace().map(|w| w.trim_matches(|ch: char| matches!(ch, '"' | '\'' | '$'))).filter(|w| !w.is_empty());
+        // Lower-cased, except `-C`: git's `-C dir` is another option than `-c key=value`.
+        let lowered: Vec<String> = typed.map(|w| if w == "-C" { w.to_string() } else { w.to_ascii_lowercase() }).collect();
+        let words: Vec<&str> = lowered.iter().map(String::as_str).collect();
         words.iter().enumerate().any(|(i, w)| publishes_with(program_name(w), words.get(i + 1..).unwrap_or_default()))
     })
 }
@@ -996,15 +999,15 @@ fn publishes_with(program: &str, rest: &[&str]) -> bool {
     let has = |w: &str| rest.contains(&w);
     match program {
         "git" => {
-            // Past git's own options to the subcommand; `-C dir` and `-c key=value` (both `-c`
-            // here, lower-cased) take a value, as do the long options below written without `=`.
+            // Past git's own options to the subcommand; `-C dir` and `-c key=value` take a value,
+            // as do the long options below written without `=`.
             let mut j = 0;
             while let Some(o) = rest.get(j).filter(|o| o.starts_with('-')) {
                 // `-c alias.p=push` (or `--config-env=alias.p=VAR`) makes `p` run a push, so an alias defined here counts as publishing.
                 if o.starts_with("--config-env=alias.") || (matches!(*o, "-c" | "--config-env") && rest.get(j + 1).is_some_and(|v| v.starts_with("alias."))) {
                     return true;
                 }
-                j += if matches!(*o, "-c" | "--config-env" | "--git-dir" | "--work-tree" | "--namespace" | "--attr-source") { 2 } else { 1 };
+                j += if matches!(*o, "-C" | "-c" | "--config-env" | "--git-dir" | "--work-tree" | "--namespace" | "--attr-source") { 2 } else { 1 };
             }
             rest.get(j) == Some(&"push")
         }
@@ -2424,6 +2427,8 @@ mod tests {
             "git --config-env alias.p=PUSH_ALIAS p origin HEAD",
             "git --git-dir .git -c alias.p=push p origin HEAD",
             "git --git-dir .git --work-tree . push",
+            "git -C alias.repo push",
+            "GIT -c Alias.p=push p",
             "ANICRAFT_FIRST_PUBLISH=1 git push origin main v0.1.0",
             "/usr/bin/git push",
             "npm publish --access public",
@@ -2473,6 +2478,7 @@ mod tests {
             "git status",
             "git -c user.name=x status",
             "git --git-dir .git status",
+            "git -C alias.repo status",
             "npm run publish-docs",
             "gh repo clone storytold/craft-anything",
             "gh pr checkout 12",
