@@ -48,11 +48,13 @@ pub const PIN_FILE: &str = "pin.json";
 /// Where a pin keeps a program it copied from outside the app (a moved Cargo target directory).
 const PIN_PROGRAM: &str = "pin-program";
 /// The current `pin.json` format version.
-pub const PIN_VERSION: u32 = 3;
+pub const PIN_VERSION: u32 = 4;
 /// Version 2 remembers the program selected for an argument-free launch inside the copied app.
 /// Version 3 marks a website's pin (`site`): a build that doesn't know it would take the pin for
 /// a program and save it as one.
-const PIN_STEPS: &[versioned::Step<Value>] = &[pin_v1_to_v2, pin_v2_to_v3];
+/// Version 4 records launched process identities (`runs`: PID + start time) so a restart can
+/// verify and stop a pin's running process without touching a reused PID.
+const PIN_STEPS: &[versioned::Step<Value>] = &[pin_v1_to_v2, pin_v2_to_v3, pin_v3_to_v4];
 
 fn pin_v1_to_v2(doc: &mut Value) -> Result<(), String> {
     let object = doc.as_object_mut().ok_or_else(|| "a pin must be an object".to_string())?;
@@ -63,6 +65,12 @@ fn pin_v1_to_v2(doc: &mut Value) -> Result<(), String> {
 fn pin_v2_to_v3(doc: &mut Value) -> Result<(), String> {
     let object = doc.as_object_mut().ok_or_else(|| "a pin must be an object".to_string())?;
     object.insert("site".into(), Value::Bool(false));
+    Ok(())
+}
+
+fn pin_v3_to_v4(doc: &mut Value) -> Result<(), String> {
+    let object = doc.as_object_mut().ok_or_else(|| "a pin must be an object".to_string())?;
+    object.insert("runs".into(), Value::Array(Vec::new()));
     Ok(())
 }
 const _: () = assert!(PIN_STEPS.len() as u32 + 1 == PIN_VERSION, "one step per pin.json version after the first");
@@ -111,6 +119,16 @@ impl PinMode {
     }
 }
 
+/// A launched process recorded for a program pin so a later session can verify and stop it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PinRun {
+    pub pid: u32,
+    /// OS process start time captured when launched; entries without it lack identity and are
+    /// treated as unknown / not running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<String>,
+}
+
 /// One pin (`pinned/<id>/pin.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Pin {
@@ -139,6 +157,9 @@ pub struct Pin {
     /// A website: its copy is the built site, served rather than started.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub site: bool,
+    /// Launched program processes recorded with their PID and OS start time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<PinRun>,
 }
 
 impl Pin {
@@ -605,6 +626,7 @@ pub fn create(ws: &Workspace, mode: PinMode, name: Option<&str>, godot: Option<&
         copied_shared_bytes: 0,
         program: recorded_program,
         site,
+        runs: Vec::new(),
     };
     let made = (|| {
         let files = planned(ws, &built, &pin.app_dir(ws))?;
@@ -892,6 +914,152 @@ impl Runs {
         let list = self.0.lock().unwrap_or_else(PoisonError::into_inner).remove(&key(dir)).unwrap_or_default();
         list.iter().filter(|l| l.is_running()).filter(|l| l.stop()).count()
     }
+}
+
+/// Read the OS start time for `pid` when the process is alive and not a zombie.
+pub fn process_start_time(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rparen = stat.rfind(')')?;
+        let mut fields = stat[rparen + 1..].split_ascii_whitespace();
+        let state = fields.next()?;
+        if matches!(state, "Z" | "X" | "x") {
+            return None;
+        }
+        // Field 3 (`state`) is index 0 after `)`; field 22 (`starttime`) is index 19.
+        let ticks = fields.nth(18)?.parse::<u64>().ok()?;
+        match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+            Ok(boot_id) if !boot_id.trim().is_empty() => Some(format!("{}:{ticks}", boot_id.trim())),
+            _ => Some(ticks.to_string()),
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let out = craft_anything_platform::Process::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "state=,lstart="])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .timeout(Duration::from_secs(2))
+            .run()
+            .ok()?;
+        if !out.success {
+            return None;
+        }
+        let line = out.stdout_text();
+        let (state, rest) = line.trim().split_once(char::is_whitespace)?;
+        if state.starts_with('Z') {
+            return None;
+        }
+        let lstart = rest.trim();
+        if lstart.is_empty() { None } else { Some(lstart.to_string()) }
+    }
+    #[cfg(windows)]
+    {
+        let cmd = format!("(Get-Process -Id {pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()");
+        let out = craft_anything_platform::Process::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", cmd.as_str()])
+            .timeout(Duration::from_secs(2))
+            .run()
+            .ok()?;
+        if !out.success {
+            return None;
+        }
+        let s = out.stdout_text().trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+fn process_matches(pid: u32, expected_start_time: &str) -> bool {
+    process_start_time(pid).as_deref() == Some(expected_start_time)
+}
+
+/// Persisted runs for `pin` whose PID and OS start time both match a currently live process.
+/// Legacy entries without a recorded `start_time` are excluded.
+pub fn verified_runs(pin: &Pin) -> Vec<PinRun> {
+    pin.runs.iter().filter(|r| r.start_time.as_deref().is_some_and(|st| process_matches(r.pid, st))).cloned().collect()
+}
+
+/// Record a newly started `pid` and its OS start time in `pin.json`.
+pub fn record_run(ws: &Workspace, id: u32, pid: u32) -> Result<(), ToolError> {
+    let Some(start_time) = process_start_time(pid) else {
+        return Ok(());
+    };
+    let mut pin = get(ws, id)?;
+    if pin.version > PIN_VERSION {
+        return Ok(());
+    }
+    pin.runs.retain(|r| r.start_time.as_deref().is_some_and(|st| process_matches(r.pid, st)));
+    if !pin.runs.iter().any(|r| r.pid == pid && r.start_time.as_deref() == Some(start_time.as_str())) {
+        pin.runs.push(PinRun { pid, start_time: Some(start_time) });
+    }
+    save(ws, &pin)
+}
+
+fn stop_verified_process(pid: u32, start_time: &str) -> bool {
+    if !process_matches(pid, start_time) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let _ = craft_anything_platform::Process::new("kill").args(["-TERM", &pid.to_string()]).timeout(Duration::from_secs(2)).run();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while std::time::Instant::now() < deadline {
+            if !process_matches(pid, start_time) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !process_matches(pid, start_time) {
+            return true;
+        }
+        let _ = craft_anything_platform::Process::new("kill").args(["-KILL", &pid.to_string()]).timeout(Duration::from_secs(2)).run();
+        let kill_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < kill_deadline {
+            if !process_matches(pid, start_time) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        !process_matches(pid, start_time)
+    }
+    #[cfg(windows)]
+    {
+        let _ = craft_anything_platform::Process::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).timeout(Duration::from_secs(2)).run();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if !process_matches(pid, start_time) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        !process_matches(pid, start_time)
+    }
+}
+
+/// Stop any verified pre-restart processes recorded on `pin` and update `pin.json`.
+/// Legacy entries without a recorded `start_time` are never stopped.
+pub fn stop_persisted_runs(ws: &Workspace, id: u32) -> Result<usize, ToolError> {
+    let mut pin = get(ws, id)?;
+    if pin.runs.is_empty() {
+        return Ok(0);
+    }
+    let mut stopped = 0usize;
+    for r in &pin.runs {
+        if let Some(start_time) = r.start_time.as_deref()
+            && stop_verified_process(r.pid, start_time)
+        {
+            stopped += 1;
+        }
+    }
+    pin.runs.retain(|r| r.start_time.as_deref().is_some_and(|st| process_matches(r.pid, st)));
+    if pin.version <= PIN_VERSION {
+        save(ws, &pin)?;
+    }
+    Ok(stopped)
 }
 
 /// Pinned websites served in this session, by the folder they're served from: each on a loopback
@@ -1642,6 +1810,9 @@ mod tests {
         let program = read_pin(br#"{"version":2,"id":4,"name":"A","mode":"frozen","created_ms":5,"program":"snake"}"#).unwrap();
         assert_eq!((program.version, program.site), (PIN_VERSION, false), "a version 2 pin is a program's");
         assert_eq!(program.program.as_deref(), Some(Path::new("snake")), "the step keeps what version 2 recorded");
+        let v3 = read_pin(br#"{"version":3,"id":5,"name":"A","mode":"frozen","created_ms":5,"site":false,"runs":"formerly-unknown"}"#).unwrap();
+        assert_eq!(v3.version, PIN_VERSION);
+        assert!(v3.runs.is_empty(), "migrating version 3 clears any unknown runs field");
         for bad in ["4294967296", "-1", "\"2\"", "null", "1.5"] {
             let text = format!(r#"{{"version":{bad},"id":2,"name":"A","mode":"frozen","created_ms":5}}"#);
             assert!(read_pin(text.as_bytes()).is_err(), "version {bad} isn't read as version 1");

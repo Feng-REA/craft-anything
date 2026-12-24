@@ -3073,8 +3073,9 @@ to the project next.
       — in PR #2239
 - [ ] A pinned website keeps one address: each open takes a free port, so what the browser keeps
       for a site (its storage, a sign-in) doesn't carry over to the next time it's opened
-- [ ] A pin started before the app restarted shows as running (keep its process id and start
+- [x] A pin started before the app restarted shows as running (keep its process id and start
       time in the pin, and check both), and can be stopped
+      — claimed: lcasarin-maker, branch bugfix/r2.10-pin-pid-start-time (#3306)
 - [x] Cap a run's log (`last-run.log`, `play.log`): it grows as long as the program prints. The
       program keeps writing straight to an append-only file, and while we are alive a watcher cuts
       that file back to empty once it passes 1 MiB, so its writes never fail or block and a program
