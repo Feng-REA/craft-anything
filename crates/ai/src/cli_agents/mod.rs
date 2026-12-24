@@ -1332,6 +1332,89 @@ fn nothing_done(backend: &str) -> AgentEvent {
 /// builder turn, since a hung hook alone never touches stdout again to reset it).
 const RESULT_GRACE: Duration = Duration::from_secs(5);
 
+/// Poll interval while an agent CLI runs, so long silent tool calls can surface live activity.
+const TOOL_ACTIVITY_POLL: Duration = Duration::from_millis(200);
+/// How long an active tool may sit silent before we report what is running.
+const TOOL_ACTIVITY_QUIET: Duration = Duration::from_millis(250);
+/// Minimum interval between repeated status updates for the same running command.
+const TOOL_ACTIVITY_REPEAT: Duration = Duration::from_secs(2);
+
+struct ActiveToolState {
+    active: Vec<(String, String, std::time::Instant)>,
+    last_event: std::time::Instant,
+}
+
+impl ActiveToolState {
+    fn new() -> Self {
+        Self { active: Vec::new(), last_event: std::time::Instant::now() }
+    }
+
+    fn note_events(&mut self, events: &[AgentEvent]) {
+        if !events.is_empty() {
+            self.last_event = std::time::Instant::now();
+        }
+        for e in events {
+            match e {
+                AgentEvent::ToolStarted { call_id, tool, .. } => {
+                    self.active.push((call_id.clone(), tool.clone(), std::time::Instant::now()));
+                }
+                AgentEvent::ToolFinished { call_id, .. } => {
+                    self.active.retain(|(id, _, _)| id != call_id);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn run_with_tool_activity(
+    proc: Process,
+    tool_state: &Arc<Mutex<ActiveToolState>>,
+    tx: &Sender<AgentEvent>,
+    inspect_children: bool,
+) -> Result<craft_anything_platform::Output, ToolError> {
+    let mut running = proc.spawn()?;
+    drop(running.take_stdin());
+    let mut last_reported: Option<(String, std::time::Instant)> = None;
+    loop {
+        if running.wait_timeout(TOOL_ACTIVITY_POLL).is_some() {
+            return running.wait();
+        }
+        let (active_tool, last_event) = {
+            let state = tool_state.lock().unwrap_or_else(PoisonError::into_inner);
+            (state.active.last().map(|(_, tool, at)| (tool.clone(), *at)), state.last_event)
+        };
+        let Some((tool, started_at)) = active_tool else {
+            last_reported = None;
+            continue;
+        };
+        if last_event.elapsed() < TOOL_ACTIVITY_QUIET {
+            continue;
+        }
+        let secs = started_at.elapsed().as_secs();
+        let child = if inspect_children { running.descendants().into_iter().last() } else { None };
+        let (key, text) = match child {
+            Some(c) => {
+                let cmd = if c.command.trim().is_empty() { c.name } else { c.command };
+                let msg = if secs > 0 { format!("Running `{cmd}` ({secs}s)…") } else { format!("Running `{cmd}`…") };
+                (cmd, msg)
+            }
+            None => {
+                let msg = if secs > 0 { format!("Running {tool} ({secs}s)…") } else { format!("Running {tool}…") };
+                (tool, msg)
+            }
+        };
+        let should_send = match &last_reported {
+            None => true,
+            Some((prev_key, at)) => prev_key != &key || at.elapsed() >= TOOL_ACTIVITY_REPEAT,
+        };
+        if should_send {
+            let _ = tx.send(AgentEvent::Status { text });
+            last_reported = Some((key, std::time::Instant::now()));
+        }
+    }
+}
+
 /// One message as one run of the agent's program (here or over SSH), its events sent on `tx`
 /// as they come. Returns the `TurnDone` that ends the turn, whatever happened, for the caller to
 /// send once the conversation can take the next message. The session it reports is kept for the
@@ -1518,7 +1601,9 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     let held: Arc<Mutex<Option<Option<unfinished::Held>>>> = Arc::new(Mutex::new(None));
     let (held2, agent2, program2, host2) = (held.clone(), agent.clone(), program.clone(), remote.clone());
     let parser = Arc::new(Mutex::new(StreamParser::new(adapter.clone())));
+    let tool_state = Arc::new(Mutex::new(ActiveToolState::new()));
     let (p2, tx2, tx_err, lost2, failure2) = (parser.clone(), tx.clone(), tx.clone(), lost.clone(), failure.clone());
+    let (tool_state_out, tool_state_err) = (tool_state.clone(), tool_state.clone());
     let (stderr_parser, stderr_lost) = (parser.clone(), lost.clone());
     let failed_tools = Arc::new(AtomicBool::new(false));
     let (failed_tools2, failed_tools3) = (failed_tools.clone(), failed_tools.clone());
@@ -1571,6 +1656,8 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                     *seen = Some(std::time::Instant::now());
                 }
             }
+            drop(p);
+            tool_state_out.lock().unwrap_or_else(PoisonError::into_inner).note_events(&events);
             for e in events {
                 let _ = tx2.send(e);
             }
@@ -1584,10 +1671,12 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                 stderr_lost.store(true, Ordering::SeqCst);
             }
             drop(p);
+            tool_state_err.lock().unwrap_or_else(PoisonError::into_inner).note_events(&events);
             for event in events {
                 let _ = tx_err.send(event);
             }
             if !l.trim().is_empty() {
+                tool_state_err.lock().unwrap_or_else(PoisonError::into_inner).last_event = std::time::Instant::now();
                 let _ = tx_err.send(AgentEvent::Output { text: l.to_string() });
             }
         })
@@ -1598,7 +1687,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     if adapter.prompt_on_stdin() {
         proc = proc.stdin_bytes(adapter.stdin_text(&preamble, text));
     }
-    let result = proc.run();
+    let result = run_with_tool_activity(proc, &tool_state, tx, remote.is_none());
     let p = parser.lock().unwrap_or_else(PoisonError::into_inner);
     if p.session_missing {
         // The id it reported is the one it couldn't find: the next message starts a new session.
@@ -4233,6 +4322,104 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         }
         let bad = |e: &AgentEvent| matches!(e, AgentEvent::Error { .. }) || matches!(e, AgentEvent::Status { text } if text == "Stopped.");
         assert!(!events.iter().any(bad), "a result parsed before the wall deadline must not be reported as a failure: {events:?}");
+    }
+
+    #[cfg(unix)]
+    fn runs_tool_until_released(dir: &std::path::Path, release: &std::path::Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("claude");
+        let start =
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo build"}}]},"session_id":"s1"}"#;
+        let finish = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"ok"}]},"session_id":"s1"}"#;
+        let done = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s1"}"#;
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{start}'\nsh -c 'while [ ! -f \"$1\" ]; do sleep 0.05; done' _ '{}'\nprintf '%s\\n' '{finish}'\nprintf '%s\\n' '{done}'\n",
+                release.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    #[cfg(windows)]
+    fn runs_tool_until_released(dir: &std::path::Path, release: &std::path::Path) -> PathBuf {
+        let program = dir.join("claude.cmd");
+        let start =
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo build"}}]},"session_id":"s1"}"#;
+        let finish = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"ok"}]},"session_id":"s1"}"#;
+        let done = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s1"}"#;
+        std::fs::write(
+            &program,
+            format!(
+                "@echo off\r\necho {start}\r\n:wait\r\nif not exist \"{}\" (\r\n  ping -n 1 127.0.0.1 >nul\r\n  goto wait\r\n)\r\necho {finish}\r\necho {done}\r\n",
+                release.display()
+            ),
+        )
+        .unwrap();
+        program
+    }
+
+    #[test]
+    fn claude_tool_reports_activity_before_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        let program = runs_tool_until_released(dir.path(), &release);
+        let config =
+            BackendConfig { name: "Claude".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let options = BackendOptions { command: Some(program.display().to_string()), ..Default::default() };
+        let mut spec = CliSpec::new(config, options, false, None);
+        spec.preamble = Some("P:".into());
+        let mut c = CliConversation::new(spec);
+        c.send("go");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut events = Vec::new();
+        loop {
+            events.extend(c.poll());
+            let started = events.iter().any(|e| matches!(e, AgentEvent::ToolStarted { tool, .. } if tool == "Bash"));
+            let activity = events.iter().any(|e| matches!(e, AgentEvent::Status { text } if text.starts_with("Running ")));
+            assert!(
+                !events.iter().any(|e| matches!(e, AgentEvent::ToolFinished { .. } | AgentEvent::TurnDone { .. })),
+                "tool completed before release: {events:?}"
+            );
+            if started && activity {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "expected live tool activity before completion: {events:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        std::fs::write(&release, "go").unwrap();
+
+        let done_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut after_finish = Vec::new();
+        let mut saw_finish = false;
+        loop {
+            for e in c.poll() {
+                if matches!(e, AgentEvent::ToolFinished { .. }) {
+                    saw_finish = true;
+                } else if saw_finish {
+                    after_finish.push(e.clone());
+                }
+                events.push(e);
+            }
+            if events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })) {
+                break;
+            }
+            assert!(std::time::Instant::now() < done_deadline, "no TurnDone after releasing tool: {events:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(saw_finish, "expected ToolFinished: {events:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        after_finish.extend(c.poll());
+        assert!(
+            !after_finish.iter().any(|e| matches!(e, AgentEvent::Status { text } if text.starts_with("Running "))),
+            "activity continued after tool finished: {after_finish:?}"
+        );
     }
 
     /// #91: a Mac app with no CLI beside it reached Claude Code, which stopped with a stack trace.
