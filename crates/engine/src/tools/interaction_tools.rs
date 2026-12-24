@@ -997,14 +997,14 @@ fn publishes_with(program: &str, rest: &[&str]) -> bool {
     match program {
         "git" => {
             // Past git's own options to the subcommand; `-C dir` and `-c key=value` (both `-c`
-            // here, lower-cased) take a value.
+            // here, lower-cased) take a value, as do the long options below written without `=`.
             let mut j = 0;
             while let Some(o) = rest.get(j).filter(|o| o.starts_with('-')) {
                 // `-c alias.p=push` (or `--config-env=alias.p=VAR`) makes `p` run a push, so an alias defined here counts as publishing.
-                if o.starts_with("--config-env=alias.") || (*o == "-c" && rest.get(j + 1).is_some_and(|v| v.starts_with("alias."))) {
+                if o.starts_with("--config-env=alias.") || (matches!(*o, "-c" | "--config-env") && rest.get(j + 1).is_some_and(|v| v.starts_with("alias."))) {
                     return true;
                 }
-                j += if *o == "-c" { 2 } else { 1 };
+                j += if matches!(*o, "-c" | "--config-env" | "--git-dir" | "--work-tree" | "--namespace" | "--attr-source") { 2 } else { 1 };
             }
             rest.get(j) == Some(&"push")
         }
@@ -2421,6 +2421,9 @@ mod tests {
             "git -c alias.p=push p",
             "git -c user.name=x -c alias.p=push p origin",
             "git --config-env=alias.p=PUSH_ALIAS p",
+            "git --config-env alias.p=PUSH_ALIAS p origin HEAD",
+            "git --git-dir .git -c alias.p=push p origin HEAD",
+            "git --git-dir .git --work-tree . push",
             "ANICRAFT_FIRST_PUBLISH=1 git push origin main v0.1.0",
             "/usr/bin/git push",
             "npm publish --access public",
@@ -2469,6 +2472,7 @@ mod tests {
             "git log --oneline -5",
             "git status",
             "git -c user.name=x status",
+            "git --git-dir .git status",
             "npm run publish-docs",
             "gh repo clone storytold/craft-anything",
             "gh pr checkout 12",
