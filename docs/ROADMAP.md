@@ -2881,8 +2881,9 @@ Gaps found while using the app for real projects.
       came from the person's own browser. A restricted MCP server refuses it. Tested against a
       stand-in endpoint; not run with a real browser
       — PR #2242; claimed: rmsff, branch feature/r2.9-study-running-browser
-- [ ] Offer the person's own running browser in the app and in `craft-anything-cli rebuild`: only
+- [x] Offer the person's own running browser in the app and in `craft-anything-cli rebuild`: only
       `web_site_open` takes `cdp_endpoint`, so Make's study still uses a private browser
+      — claimed: lcasarin-maker, branch feature/r2.9-browser-cdp-endpoint (#3310)
 - [ ] A browser that serves only a `ws://` browser address and no `/json` list can't be used for
       a study yet: the tab is found through `/json/list`
 - [ ] Sign in once with `web_site_sign_in` on a real site behind a login (and with the Ubuntu

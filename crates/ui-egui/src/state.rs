@@ -77,6 +77,12 @@ pub struct MakeDraft {
     /// whether the path is a folder (an app can be a folder too).
     #[serde(default)]
     pub game: bool,
+    /// Use the person's own running browser (loopback CDP endpoint) when studying a website.
+    #[serde(default)]
+    pub use_own_browser: bool,
+    /// Loopback debugging port or address for the person's own running browser.
+    #[serde(default)]
+    pub cdp_endpoint: String,
 }
 
 impl Default for MakeDraft {
@@ -100,6 +106,8 @@ impl Default for MakeDraft {
             remember_existing: false,
             ai: None,
             game: false,
+            use_own_browser: false,
+            cdp_endpoint: String::new(),
         }
     }
 }

@@ -432,6 +432,18 @@ fn own_endpoint(given: &str) -> Result<Endpoint, ToolError> {
     }
 }
 
+/// Validate a person-provided `cdp_endpoint` (bare port, loopback HTTP discovery origin, or
+/// loopback browser WebSocket). Returns the trimmed endpoint string when non-empty, or `None`
+/// when blank. Rejects non-loopback or malformed endpoints.
+pub fn validate_cdp_endpoint(given: &str) -> Result<Option<String>, ToolError> {
+    let trimmed = given.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    own_endpoint(trimmed)?;
+    Ok(Some(trimmed.to_string()))
+}
+
 /// Largest answer to a browser-level command (a tab id, nothing bigger).
 const BROWSER_MAX_MESSAGE: usize = 1 << 20;
 
