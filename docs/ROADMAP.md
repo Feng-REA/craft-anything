@@ -4842,6 +4842,12 @@ Owner: open · Status: in progress
       invalid ("unsupported special type"): `_$s13IDEConsoleKit0A5ThemeC22infoTypeThumbnailImageSo7NSImageCvgAFyXEfU_`
       is `closure #1 () -> __C.NSImage in IDEConsoleKit.IDEConsoleTheme.infoTypeThumbnailImage.getter : __C.NSImage`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-special-types
+- [x] Swift existential types with primary associated types decode. Every symbol that names an
+      `any Collection<Int>` was reported invalid ("unsupported requirement kind"):
+      `_$s6crates4keptAA5Crate_pSi4ItemAaCPRts_XPvp` is
+      `crates.kept : any crates.Crate<Self.crates.Crate.Item == Swift.Int>`. The type of such a type or
+      of a function is in parentheses.
+      — claimed: haranishi, branch bugfix/r3.12-swift-constrained-existentials
 - [x] Python 3.5.0, 3.5.1 and 3.5.2 wrote magic number 3350 into their `.pyc` files, and 3.5.3
       moved to 3351. A file with 3350 is reported as a 3.5 pre-release (`is_release: false`), with
       a note that its code layout may differ. Count 3350 and 3351 as releases of 3.5.
