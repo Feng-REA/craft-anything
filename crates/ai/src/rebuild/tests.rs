@@ -6549,6 +6549,27 @@ fn logs_leave_out_the_credentials_in_an_address() {
     }
 }
 
+/// A site that won't open again is logged as a warning, but a stop the person asked for is not a failure.
+#[test]
+fn a_cancelled_reopen_is_not_logged_as_a_failure() {
+    let _one_at_a_time = LOG_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = log::set_logger(&LOG);
+    log::set_max_level(log::LevelFilter::Trace);
+    // An address only this test uses, so a reopen another test logs at the same time cannot match.
+    let url = "http://127.0.0.1:1/a-cancelled-reopen/";
+    let failed = format!("Opening {} again failed", crate::detect::shown_address(url));
+
+    LOG.0.lock().unwrap().clear();
+    super::study::log_reopen_failure(url, &ToolError::new(ErrorCode::Cancelled, "stopped"));
+    let logged = LOG.0.lock().unwrap().join("\n");
+    assert!(!logged.contains(&failed), "a cancellation is logged as a failure: {logged}");
+
+    LOG.0.lock().unwrap().clear();
+    super::study::log_reopen_failure(url, &ToolError::new(ErrorCode::ProgramFailed, "no"));
+    let logged = LOG.0.lock().unwrap().join("\n");
+    assert!(logged.contains(&failed), "a real failure is logged: {logged}");
+}
+
 /// The notes go to the builder whether the step that says so was cancelled or its status couldn't be
 /// saved, and the log tells the two apart: a cancellation is not a failure, and a failed save is
 /// logged without the project's folder, the raw error or the note's text.
