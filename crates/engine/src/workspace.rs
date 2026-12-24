@@ -98,7 +98,7 @@ pub const GHIDRA_STOPPED: &str = "ghidra-stopped";
 pub const GHIDRA_STOP_LOCK: &str = "ghidra-stop.lock";
 
 /// The current `craft.json` format version. Bumping it means appending a step to [`MANIFEST_STEPS`].
-pub const MANIFEST_VERSION: u32 = 10;
+pub const MANIFEST_VERSION: u32 = 11;
 
 /// The steps that bring an older `craft.json` forward; step `i` goes from version `i` to `i + 1`.
 const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
@@ -112,6 +112,7 @@ const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
     manifest_v7_to_v8,
     manifest_v8_to_v9,
     manifest_v9_to_v10,
+    manifest_v10_to_v11,
 ];
 const _: () = assert!(MANIFEST_STEPS.len() == MANIFEST_VERSION as usize, "one step per craft.json version");
 
@@ -196,6 +197,13 @@ fn manifest_v9_to_v10(doc: &mut Value) -> Result<(), String> {
         obj.insert("limits_to_tell".into(), Value::from("changed"));
     }
     Ok(())
+}
+
+/// Version 11 adds the stage of the build method the next run works on (`build_stage`, #2186),
+/// none by default: the whole method, as before. The number is new so an older build, which would
+/// drop the person's stage when it saves, opens such a project read-only instead.
+fn manifest_v10_to_v11(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
 }
 
 /// Read a `craft.json` document of any version this build understands. A newer manifest is read
@@ -509,6 +517,47 @@ pub enum WebsiteLanguage {
     Requested { tag: String },
 }
 
+/// One stage of the build method (#2186), in the order a build goes through them. A later build
+/// run with no saved session to carry on is told only its stage's part of the method; the first
+/// build, and a project with no stage recorded, get the whole method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildStage {
+    /// Study the evidence and settle the open questions.
+    Investigate,
+    /// Plan the work as a checklist.
+    Map,
+    /// Write the code.
+    Code,
+    /// Make it build.
+    Compile,
+    /// Check it against the original.
+    Test,
+}
+
+impl BuildStage {
+    /// Every stage, in the order a build goes through them.
+    pub const ALL: [BuildStage; 5] = [BuildStage::Investigate, BuildStage::Map, BuildStage::Code, BuildStage::Compile, BuildStage::Test];
+
+    /// The stage's name in plain words.
+    pub fn label(self) -> &'static str {
+        match self {
+            BuildStage::Investigate => "investigate",
+            BuildStage::Map => "map",
+            BuildStage::Code => "code",
+            BuildStage::Compile => "compile",
+            BuildStage::Test => "test",
+        }
+    }
+}
+
+/// A recorded stage, or none when it names one this build doesn't know (a newer build's), so the
+/// project still opens and the run falls back to the whole method.
+fn known_stage<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BuildStage>, D::Error> {
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
 /// A workspace's manifest (`craft.json`): what the person asked for, the target, status and history.
 /// Its schema is published in `docs/schemas/craft.schema.json` (`cargo xtask schemas`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -523,6 +572,12 @@ pub struct Manifest {
     /// None predates this record or means no language was explicitly requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub website_language: Option<WebsiteLanguage>,
+    /// The stage of the build method the next build run without a saved session works on (#2186).
+    /// The person sets it; nothing moves it on by itself. None, or a stage this build doesn't
+    /// know: the whole method, as before stages were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "known_stage")]
+    #[schemars(with = "Option<BuildStage>")]
+    pub build_stage: Option<BuildStage>,
     pub target: TargetRef,
     /// The stack chosen for the build ("React + TypeScript (Vite)", "Rust + Bevy"…).
     #[serde(default)]
@@ -648,6 +703,7 @@ impl Manifest {
             name: name.trim().to_string(),
             request: request.trim().to_string(),
             website_language: None,
+            build_stage: None,
             target,
             stack: String::new(),
             status: Status::New,
@@ -710,6 +766,7 @@ impl Manifest {
         self.approvals.clone_from(&other.approvals);
         self.name.clone_from(&other.name);
         self.website_language.clone_from(&other.website_language);
+        self.build_stage = other.build_stage;
     }
 }
 
@@ -771,6 +828,80 @@ pub struct ProjectUsage {
     /// The highest build attempt id given out. A new run's tally takes the next one, so a live
     /// tally can be told apart from an older attempt even when their figures happen to match.
     pub last_attempt: u64,
+    /// The plan's usage limits as the coding agent of the last recorded turn reported them (#941).
+    /// `None` until a turn is recorded. It is a snapshot replaced by later turns, not a count, so
+    /// an older build that drops it when it saves loses nothing the next turn doesn't bring back;
+    /// the format version stays the same for that reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanUsage>,
+}
+
+/// What a coding agent said about its plan's usage limits, read from what it already reports
+/// during a run (Claude Code's `rate_limit_event`); nothing is asked of any service for it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanUsage {
+    /// The backend whose turns these limits are from.
+    pub agent: String,
+    /// One entry per limit window, as last reported. Empty means this agent hasn't reported any
+    /// in this project: either it never does, or its plan has no such limits.
+    pub windows: Vec<LimitWindow>,
+    /// When the agent last reported a window, in Unix seconds.
+    pub reported_at: Option<u64>,
+}
+
+/// One usage-limit window of a plan, such as the 5-hour session limit or the weekly limit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitWindow {
+    /// The agent's own name for the window (`five_hour`, `seven_day`, `seven_day_opus`…).
+    pub window: String,
+    pub status: LimitStatus,
+    /// The fraction of the window used, 0 to 1; it can pass 1 when use runs past the cap. Absent
+    /// when the agent said only the window's status.
+    pub used: Option<f64>,
+    /// When the window starts again, in Unix seconds.
+    pub resets_at: Option<u64>,
+}
+
+/// Where a limit window stands, as the agent said it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitStatus {
+    Allowed,
+    /// Past the agent's warning threshold, still allowed.
+    Warning,
+    /// Used up: turns are refused until it resets.
+    Rejected,
+    /// A status this build doesn't know.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// The most windows kept for one agent; real plans have a handful. Readers of an agent's report
+/// return no more than this, so one report always fits.
+pub const MAX_LIMIT_WINDOWS: usize = 8;
+
+impl PlanUsage {
+    /// Take one turn of `agent`: the windows it reported (`reported`, possibly none) at `now`
+    /// (Unix seconds). Agents report a window only when it changes, so a turn of the same agent
+    /// that reports nothing keeps what it said before; a turn of another agent starts over, since
+    /// the earlier figures are another plan's.
+    pub fn record(previous: Option<PlanUsage>, agent: &str, reported: &[LimitWindow], now: u64) -> PlanUsage {
+        let mut plan = previous.filter(|p| p.agent == agent).unwrap_or_else(|| PlanUsage { agent: agent.to_string(), ..PlanUsage::default() });
+        for w in reported {
+            if let Some(known) = plan.windows.iter_mut().find(|k| k.window == w.window) {
+                *known = w.clone();
+            } else if plan.windows.len() < MAX_LIMIT_WINDOWS {
+                plan.windows.push(w.clone());
+            }
+        }
+        if !reported.is_empty() {
+            plan.reported_at = Some(now);
+        }
+        plan
+    }
 }
 
 /// What one build run's agent turns (the builder's and any extractor's) used, for the line beside
@@ -1352,6 +1483,7 @@ impl Workspace {
             }
         }
         copy.manifest.stack.clone_from(&m.stack);
+        copy.manifest.toolchain.clone_from(&m.toolchain);
         copy.manifest.checks.clone_from(&m.checks);
         copy.manifest.last_reply.clone_from(&m.last_reply);
         // Ready stays ready; anything else can carry on (with a new conversation).
@@ -1367,7 +1499,8 @@ impl Workspace {
             m.questions,
             m.approvals.clone(),
         );
-        let language = Workspace::open(&self.root)?.manifest.website_language;
+        let disk = Workspace::open(&self.root)?.manifest;
+        let (language, stage) = (disk.website_language, disk.build_stage);
         copy.set_person(|c| {
             c.asset_budget_usd = budget;
             c.build_budget_usd = build_budget;
@@ -1378,6 +1511,7 @@ impl Workspace {
             c.questions = questions;
             c.approvals = approvals;
             c.website_language = language;
+            c.build_stage = stage;
         })?;
         Ok(copy)
     }
@@ -1707,6 +1841,12 @@ impl Workspace {
 
 /// The coding agent's session, copied into the project ([`Workspace::agent_session_path`]).
 pub const AGENT_SESSION_FILE: &str = "agent-session.jsonl";
+
+/// What a person's own tests did before their request: the tests that already failed, so a check
+/// can tell them from what the build broke. It lives in inbox/, which Craft Anything already
+/// keeps for itself (so a person's own files are never claimed or removed for it) and which the
+/// builder never changes, or it could excuse its own failures.
+pub const OWN_TESTS_BASELINE: &str = "inbox/own-tests-baseline.json";
 
 /// The names Craft Anything keeps in a project folder beside app/. A folder the person picks
 /// mustn't already have any of them.
@@ -2877,6 +3017,39 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join(USAGE_FILE)).unwrap(), newer, "left as it was");
     }
 
+    /// #941: agents report a limit window only when it changes, so a quiet turn of the same agent
+    /// keeps what was known; another agent's turn starts over, since those figures were another
+    /// plan's; a window reported again replaces its old figures.
+    #[test]
+    fn plan_limits_carry_over_quiet_turns_of_the_same_agent_only() {
+        let w = |window: &str, used: f64| LimitWindow { window: window.into(), status: LimitStatus::Allowed, used: Some(used), resets_at: None };
+        let first = PlanUsage::record(None, "Claude Code", &[w("five_hour", 0.2), w("seven_day", 0.1)], 100);
+        let quiet = PlanUsage::record(Some(first.clone()), "Claude Code", &[], 200);
+        assert_eq!(quiet, first, "a turn that reports nothing keeps the figures and when they were said");
+        let moved = PlanUsage::record(Some(quiet), "Claude Code", &[w("five_hour", 0.6)], 300);
+        assert_eq!(moved.windows, [w("five_hour", 0.6), w("seven_day", 0.1)]);
+        assert_eq!(moved.reported_at, Some(300));
+        let other = PlanUsage::record(Some(moved), "Codex", &[], 400);
+        assert_eq!((other.agent.as_str(), other.windows.len(), other.reported_at), ("Codex", 0, None));
+    }
+
+    /// A usage.json from before #941 has no `plan`, and one with it survives being saved again.
+    #[test]
+    fn a_usage_record_keeps_its_plan_limits_and_reads_without_them() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(USAGE_FILE), br#"{"version":2,"work_ms":7}"#).unwrap();
+        assert_eq!(ProjectUsage::read(dir.path()).known().unwrap().plan, None);
+        let window = LimitWindow { window: "seven_day".into(), status: LimitStatus::Rejected, used: Some(1.0), resets_at: Some(9) };
+        ProjectUsage::update(dir.path(), |u| u.plan = Some(PlanUsage::record(None, "Claude Code", std::slice::from_ref(&window), 5))).unwrap();
+        ProjectUsage::update(dir.path(), |u| u.work_ms += 1).unwrap();
+        let plan = ProjectUsage::read(dir.path()).known().unwrap().plan.unwrap();
+        assert_eq!(plan.windows, [window]);
+        // A status a later agent adds is unknown here, not a failure to read the record.
+        std::fs::write(dir.path().join(USAGE_FILE), br#"{"version":2,"plan":{"agent":"a","windows":[{"window":"x","status":"paused"}]}}"#).unwrap();
+        let plan = ProjectUsage::read(dir.path()).known().unwrap().plan.unwrap();
+        assert_eq!(plan.windows[0].status, LimitStatus::Unknown);
+    }
+
     /// A build turn and a question can save their cost together: neither may overwrite the other.
     #[test]
     fn concurrent_usage_updates_all_count() {
@@ -3694,6 +3867,7 @@ mod tests {
         std::fs::create_dir_all(ws.reference_dir()).unwrap();
         std::fs::write(ws.reference_dir().join("picture-1.png"), "x").unwrap();
         ws.manifest.agent_session = Some("old".into());
+        ws.manifest.toolchain = Some("Gradle".into());
         ws.save().unwrap();
         std::fs::write(ws.agent_session_path(), "{}\n").unwrap();
         crate::feed::save(&ws.root, &mut crate::feed::load_for_write(&ws)).unwrap();
@@ -3713,6 +3887,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(copy.app_dir().join("src/main.rs")).unwrap(), "fn main() {}");
         assert!(copy.reference_dir().join("picture-1.png").is_file());
         assert!(!copy.app_dir().join("target").exists(), "compiler output is made again, not copied");
+        assert_eq!(copy.manifest.toolchain, ws.manifest.toolchain, "built with the same tool, whatever older manifest is in app/");
         assert!(copy.manifest.agent_session.is_none(), "a copy has its own conversation");
         assert!(!copy.agent_session_path().exists(), "and doesn't carry the original's");
         assert!(!copy.root.join(crate::feed::FEED_LOCK).exists(), "a copy does not share the original's feed lock");
@@ -3820,6 +3995,24 @@ mod tests {
             assert_eq!(copy.manifest.website_language, language);
             assert_eq!(Workspace::open(&copy.root).unwrap().manifest.website_language, language, "the copy persists the current choice");
         }
+    }
+
+    #[test]
+    fn a_runs_save_keeps_the_build_stage_the_person_set_meanwhile() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Site", "x", TargetRef::None).unwrap();
+        let mut person = Workspace::open(&ws.root).unwrap();
+        person.set_person(|m| m.build_stage = Some(BuildStage::Compile)).unwrap();
+        ws.save().unwrap();
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.build_stage, Some(BuildStage::Compile));
+    }
+
+    #[test]
+    fn a_build_stage_this_build_does_not_know_reads_as_none() {
+        let doc = br#"{"version":11,"name":"x","request":"x","target":{"kind":"none"},"created_ms":1,"updated_ms":1,"build_stage":"deploy"}"#;
+        assert_eq!(read_manifest(doc).unwrap().build_stage, None);
+        let doc = br#"{"version":11,"name":"x","request":"x","target":{"kind":"none"},"created_ms":1,"updated_ms":1,"build_stage":"code"}"#;
+        assert_eq!(read_manifest(doc).unwrap().build_stage, Some(BuildStage::Code));
     }
 
     #[test]
