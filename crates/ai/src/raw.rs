@@ -4,9 +4,9 @@
 //! tokens go without tailing logs.
 //!
 //! The record is kept in memory only and is never sent anywhere. It is capped (per entry, per
-//! agent, and in the number of agents) and every text is redacted the way the journal redacts:
-//! secret-named JSON fields by name ([`journal::redacted`]), and anything that looks like a
-//! credential in text by its form ([`journal::scrubbed_line`]).
+//! agent, and in the number of agents of each origin) and every text is redacted the way the
+//! journal redacts: secret-named JSON fields by name ([`journal::redacted`]), and anything that
+//! looks like a credential in text by its form ([`journal::scrubbed_line`]).
 //!
 //! Each agent has its own [`RawLog`]; [`RawStreams`] keeps one per agent, so the logs of agents
 //! running at once never mix. Front ends hand it the events they already poll
@@ -26,7 +26,7 @@ pub const ENTRY_BYTES: usize = 64 * 1024;
 pub const AGENT_BYTES: usize = 2 * 1024 * 1024;
 /// Most entries kept for one agent.
 pub const AGENT_ENTRIES: usize = 4000;
-/// Most agents kept at once. The one updated longest ago goes first.
+/// Most agents of one origin kept at once. The one updated longest ago goes first.
 pub const AGENTS: usize = 8;
 /// How far back a tool's result looks for its call (entries).
 const CALL_LOOKBACK: usize = 256;
@@ -349,7 +349,8 @@ impl RawLog {
     }
 }
 
-/// One raw record per agent, so agents running at once each keep their own.
+/// One raw record per agent and origin, so agents running at once each keep their own and a
+/// build's cap cannot evict a console AI's history.
 #[derive(Debug, Default)]
 pub struct RawStreams {
     /// In the order the agents first appeared, each with when it was last updated and where it
@@ -359,14 +360,14 @@ pub struct RawStreams {
 }
 
 impl RawStreams {
-    /// The record for `agent`, started if there is none. Past [`AGENTS`], the record updated
-    /// longest ago goes.
+    /// The record for `agent`, started if there is none. Past [`AGENTS`] of one origin, the
+    /// record of that origin updated longest ago goes.
     fn log_mut(&mut self, agent: &str, origin: RawStreamOrigin) -> Option<&mut RawLog> {
         self.clock = self.clock.saturating_add(1);
         let now = self.clock;
         if !self.logs.iter().any(|(_, l, o)| l.agent == agent && *o == origin) {
-            if self.logs.len() >= AGENTS
-                && let Some(oldest) = self.logs.iter().enumerate().min_by_key(|(_, (t, _, _))| *t).map(|(i, _)| i)
+            if self.logs.iter().filter(|(_, _, o)| *o == origin).count() >= AGENTS
+                && let Some(oldest) = self.logs.iter().enumerate().filter(|(_, (_, _, o))| *o == origin).min_by_key(|(_, (t, _, _))| *t).map(|(i, _)| i)
             {
                 self.logs.remove(oldest);
             }
@@ -587,5 +588,24 @@ mod tests {
         assert!(s.get_as("a0", RawStreamOrigin::Agent).is_some());
         assert!(s.get_as("a1", RawStreamOrigin::Agent).is_none());
         assert!(s.get_as("new", RawStreamOrigin::Agent).is_some());
+    }
+
+    #[test]
+    fn builds_and_console_ais_have_separate_caps() {
+        let mut s = RawStreams::default();
+        for i in 0..AGENTS {
+            s.record_sent(&format!("console-{i}"), "hi");
+        }
+        for i in 0..=AGENTS {
+            s.record_sent_as(&format!("Build: /p/{i}/snake"), RawStreamOrigin::Build, "build");
+        }
+        assert_eq!(s.streams().count(), 2 * AGENTS);
+        assert_eq!(s.streams().filter(|(_, origin)| *origin == RawStreamOrigin::Agent).count(), AGENTS);
+        assert_eq!(s.streams().filter(|(_, origin)| *origin == RawStreamOrigin::Build).count(), AGENTS);
+        for i in 0..AGENTS {
+            assert!(s.get_as(&format!("console-{i}"), RawStreamOrigin::Agent).is_some(), "build streams evicted a console AI");
+        }
+        assert!(s.get_as("Build: /p/0/snake", RawStreamOrigin::Build).is_none(), "the oldest build goes");
+        assert!(s.get_as(&format!("Build: /p/{AGENTS}/snake"), RawStreamOrigin::Build).is_some());
     }
 }
