@@ -135,6 +135,24 @@ impl SiteBrowser {
     fn handle(&self) -> Browser {
         Browser::attached(&self.endpoint, &self.product, &self.version)
     }
+
+    /// A non-owning stub browser cached in test sessions without launching Chromium or touching the
+    /// network; dropping it is a no-op because `own_tab` is `None` and `_owner` is attached.
+    pub(crate) fn stub() -> Result<SiteBrowser, ToolError> {
+        let endpoint = cdp::parse_endpoint("http://127.0.0.1:9222")?;
+        let owner = Browser::attached(&endpoint, "TestBrowser", "0");
+        Ok(SiteBrowser {
+            endpoint,
+            product: "TestBrowser".into(),
+            version: "0".into(),
+            shown: Mutex::new(ShownPage { tab: None, requested: "https://example.test/".into(), health: None }),
+            signed_in: None,
+            sign_in_revision: None,
+            own_tab: None,
+            tab_closed: AtomicBool::new(false),
+            _owner: Mutex::new(owner),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
