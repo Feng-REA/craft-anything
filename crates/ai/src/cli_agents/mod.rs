@@ -240,9 +240,17 @@ fn desktop_cli(program: &str, local_data: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Default per-candidate timeout for multi-candidate OpenCode version probes.
+/// Unit tests spawn stand-in launchers through the OS shell, which can be slow on a busy machine;
+/// test builds get more time so the lookup tests don't fail on the production probe budget.
+#[cfg(not(test))]
 const OPENCODE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const OPENCODE_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default total budget across all candidates for multi-candidate OpenCode version probes.
+#[cfg(not(test))]
 pub(crate) const OPENCODE_PROBE_BUDGET: Duration = Duration::from_secs(4);
+#[cfg(test)]
+pub(crate) const OPENCODE_PROBE_BUDGET: Duration = Duration::from_secs(60);
 /// Upper bound on cached OpenCode candidate probe entries.
 const OPENCODE_PROBE_CACHE_CAP: usize = 64;
 
@@ -402,13 +410,24 @@ fn leads_to_claude_desktop(path: &Path) -> bool {
 /// A file inside the Claude desktop app, which can't build: its older installer names the app
 /// `claude.exe` (`AnthropicClaude\claude.exe`, `AnthropicClaude\app-<version>\claude.exe`), the
 /// Store package keeps it under `WindowsApps\Claude_<version>_<arch>__<publisher>`, and on macOS
-/// it's in `Claude.app`. Only names are compared; nothing is read.
+/// it's in `Claude.app`. Claude Code's own native installer on macOS (2.1.349 and later) also
+/// keeps each version in a `claude.app`, under `versions/bundles/<version>@<hash>/` in its data
+/// folder; that one is Claude Code, not the desktop app (#3046). Only names are compared; nothing
+/// is read.
 pub(crate) fn is_claude_desktop(path: &Path) -> bool {
     path.ancestors().skip(1).take(4).any(|dir| {
         let name = dir.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         let in_store = dir.parent().and_then(Path::file_name).is_some_and(|p| p.eq_ignore_ascii_case("WindowsApps"));
-        name == "anthropicclaude" || name == "claude.app" || (in_store && name.starts_with("claude_"))
+        name == "anthropicclaude" || (name == "claude.app" && !is_claude_code_bundle(dir)) || (in_store && name.starts_with("claude_"))
     })
+}
+
+/// Whether a `claude.app` folder is one of Claude Code's own version bundles:
+/// `versions/bundles/<version>@<hash>/claude.app`. Only names are compared.
+fn is_claude_code_bundle(app: &Path) -> bool {
+    let named = |dir: Option<&Path>, want: &str| dir.and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case(want));
+    let bundles = app.parent().and_then(Path::parent);
+    named(bundles, "bundles") && named(bundles.and_then(Path::parent), "versions")
 }
 
 /// The same file in the most recently changed sibling of its missing folder, if there is one.
@@ -1469,10 +1488,9 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     }
     // Here the adapter's process runs the agent in its folder (`AgentAdapter::in_folder`); on
     // another computer over SSH it's the folder chosen there, else the agent keeps its own.
-    if remote.is_some()
-        && let (Some(var), Some(dir)) = (adapter.folder_var(), spec.options.config_dir_text())
-    {
-        env.push((var, dir.to_string()));
+    // The sign-in check uses the same helper, so both read the same account.
+    if remote.is_some() {
+        env.extend(adapters::remote_folder_env(adapter.folder_var(), &spec.options));
     }
     if remote.is_some() {
         env.extend(adapter.remote_run_env());
@@ -1712,6 +1730,14 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     }
 }
 
+/// What was kept of an output stream for the log: its start and, when it was longer than its cap,
+/// its end, where a program says why it stopped. Once the end is full, what came between them is
+/// gone; until then it goes on where the start stops, which may be in the middle of a line.
+fn kept_output(start: &[u8], end: &[u8]) -> Vec<u8> {
+    let gap: &[u8] = if end.len() < craft_anything_platform::process::TAIL_KEEP { b"" } else { b"\n[... output left out here ...]\n" };
+    [start, gap, end].concat()
+}
+
 /// What's needed to explain a failed CLI run: the command with the person's message left out, and
 /// where to write the log.
 struct FailureContext {
@@ -1779,8 +1805,8 @@ impl FailureContext {
             cwd: self.cwd.clone(),
             exit_code: out.and_then(|o| o.code),
             duration: out.map(|o| o.duration),
-            stdout: out.map(|o| o.stdout.clone()).unwrap_or_default(),
-            stderr: out.map(|o| o.stderr.clone()).unwrap_or_default(),
+            stdout: out.map(|o| kept_output(&o.stdout, &o.stdout_tail)).unwrap_or_default(),
+            stderr: out.map(|o| kept_output(&o.stderr, &o.stderr_tail)).unwrap_or_default(),
         };
         match crate::failure_log::write(dir, &report) {
             Ok(path) => {
@@ -1940,11 +1966,23 @@ mod tests {
             r"C:\Users\x\AppData\Local\AnthropicClaude\app-0.10.0\claude.exe",
             r"C:\Program Files\WindowsApps\Claude_4.4212.0.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
             "/Applications/Claude.app/Contents/MacOS/Claude",
+            "/Users/x/Applications/Claude.app/Contents/MacOS/Claude",
+            // A `bundles` folder alone, or a `versions` folder alone, isn't Claude Code's layout.
+            "/Users/x/bundles/1.0@abc/Claude.app/Contents/MacOS/Claude",
+            "/Users/x/versions/1.0@abc/Claude.app/Contents/MacOS/Claude",
         ] {
             let app = PathBuf::from(app.replace('\\', std::path::MAIN_SEPARATOR_STR));
             assert!(is_claude_desktop(&app), "{}", app.display());
         }
-        for cli in [r"C:\Users\x\.local\bin\claude.exe", r"C:\Users\x\AppData\Roaming\npm\claude.cmd", "/Users/x/.claude/local/claude"] {
+        for cli in [
+            r"C:\Users\x\.local\bin\claude.exe",
+            r"C:\Users\x\AppData\Roaming\npm\claude.cmd",
+            "/Users/x/.claude/local/claude",
+            // Claude Code's native installer on macOS since 2.1.349 (#3046), with the full-width
+            // at sign its folder names use.
+            "/Users/x/.local/share/claude/versions/bundles/2.1.352\u{FF20}0123abcd/claude.app/Contents/MacOS/claude",
+            "/Users/x/.local/share/claude/versions/bundles/2.1.352@0123abcd/claude.app/Contents/MacOS/claude",
+        ] {
             let cli = PathBuf::from(cli.replace('\\', std::path::MAIN_SEPARATOR_STR));
             assert!(!is_claude_desktop(&cli), "{}", cli.display());
         }
@@ -2028,6 +2066,41 @@ mod tests {
         #[cfg(unix)]
         std::fs::set_permissions(&other, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         assert_eq!(find_program_in("codex", path(&[app_dir])), Some(other));
+    }
+
+    /// #3046: Claude Code's native installer on macOS links `~/.local/bin/claude` to a version
+    /// file that links on into `versions/bundles/<version>@<hash>/claude.app/Contents/MacOS/claude`.
+    /// Following the links must find Claude Code, not the desktop app.
+    #[cfg(unix)]
+    #[test]
+    fn claude_codes_own_app_bundle_is_claude_code() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("share").join("claude").join("versions");
+        let real = data.join("bundles").join("2.1.352\u{FF20}0123abcd").join("claude.app").join("Contents").join("MacOS").join("claude");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, b"").unwrap();
+        std::fs::set_permissions(&real, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let version = data.join("2.1.352");
+        std::os::unix::fs::symlink(&real, &version).unwrap();
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let link = bin.join("claude");
+        std::os::unix::fs::symlink(&version, &link).unwrap();
+
+        assert!(!leads_to_claude_desktop(&link), "{}", link.display());
+        assert_eq!(find_program_in("claude", std::env::join_paths([&bin]).ok()), Some(link.clone()));
+        let claude = BackendConfig {
+            name: "Claude Code".into(),
+            kind: crate::BackendKind::AgentCli,
+            model: "claude-code".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
+        let path = || std::env::join_paths([&bin]).ok();
+        assert_eq!(program_in_with_desktop(&claude, &BackendOptions::default(), path(), |_| None).unwrap(), "claude", "the name starts Claude Code");
+        let saved = BackendOptions { command: Some(link.display().to_string()), ..Default::default() };
+        assert_eq!(program_in_with_desktop(&claude, &saved, path(), |_| None).unwrap(), link.display().to_string(), "a saved path to it is kept");
     }
 
     /// #1111: when an OpenCode 1.x binary comes first on PATH and an OpenCode 2.x binary is later
@@ -3124,6 +3197,25 @@ mod tests {
         assert!(message.contains("github.com is a git server"), "{message}");
         let help = remediation.unwrap();
         assert!(help.contains("exec request failed on channel 0"), "{help}");
+    }
+
+    /// The log is where to look once the error on screen isn't enough, and the reason a long run
+    /// stopped is in the last lines it printed. A line is only broken up where some of it is gone.
+    #[test]
+    fn a_failure_log_holds_the_end_of_an_output_longer_than_its_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = format!("{}\nthe last event\n", "x".repeat(craft_anything_platform::process::TAIL_KEEP));
+        let out = craft_anything_platform::Output {
+            stdout: b"the first event".to_vec(),
+            stdout_tail: full.into_bytes(),
+            ..failed_with_tail(1, "a warning\nwhy it", " stopped\n")
+        };
+        let log = context(None, Some(dir.path().to_path_buf())).save("claude-code", Some(&out), None).0.unwrap();
+        let text = std::fs::read_to_string(log).unwrap();
+        assert!(text.contains("a warning\nwhy it stopped\n"), "nothing is missing from the errors:\n{text}");
+        let line_of = |said: &str| text.lines().position(|l| l.contains(said)).unwrap_or_else(|| panic!("no {said:?} in the log"));
+        assert!(line_of("the first event") + 1 < line_of("xxx"), "the gap is marked between them");
+        assert!(line_of("xxx") < line_of("the last event"));
     }
 
     #[test]

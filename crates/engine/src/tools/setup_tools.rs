@@ -500,6 +500,8 @@ fn engines_list(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolErr
                 obj.insert("version".into(), json!(ghidra_st.install.as_ref().and_then(|i| i.version_hint.as_ref()).map(|v| v.to_string())));
                 obj.insert("upgrade_available".into(), json!(ghidra_st.state == GhidraState::Legacy));
                 obj.insert("java".into(), ghidra_java_json(&ghidra_st.java));
+                // What is wrong and how to fix it when Ghidra can't decompile on this computer.
+                obj.insert("decompiler_missing".into(), json!(ghidra_st.missing_decompiler.as_ref().map(|m| m.to_string())));
             }
             entry
         })
@@ -590,6 +592,9 @@ fn engines_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
             s.engines.ghidra.install_dir = None;
             s.save_to(&config)?;
         }
+        // Set up, but not able to decompile here yet: said now, not at the first decompile.
+        let missing = s.ghidra_status().missing_decompiler.map(|m| m.to_string());
+        return Ok(ToolOutput::Value(json!({"installed": id, "path": path.display().to_string(), "decompiler_missing": missing})));
     }
     Ok(ToolOutput::Value(json!({"installed": id, "path": path.display().to_string()})))
 }
@@ -666,6 +671,20 @@ mod tests {
         assert!(with_setting(&s, "version", json!(9)).is_err());
         assert!(with_setting(&s, "auto_mode.inner", json!(1)).is_err());
         assert!(with_setting(&s, "", json!(1)).is_err());
+    }
+
+    /// R2.7: the run of a person's own tests before their request is on, and `settings_set` (the
+    /// CLI, MCP and the app's own save all take this way) turns it off.
+    #[test]
+    fn the_tests_run_before_a_request_can_be_turned_off_by_their_key() {
+        let on = Settings::default();
+        assert!(on.build.baseline_own_tests, "the default holds the build only to what it breaks");
+        let off = with_setting(&on, "build.baseline_own_tests", json!(false)).unwrap();
+        assert!(!off.build.baseline_own_tests);
+        assert!(with_setting(&on, "build.baseline_own_tests", json!("no")).is_err(), "wrong type");
+        let saved = crate::settings::read_settings(&toml::to_string(&off).unwrap()).unwrap();
+        assert!(!saved.build.baseline_own_tests, "config.toml keeps it");
+        assert!(crate::settings::read_settings("version = 3\n").unwrap().build.baseline_own_tests, "a config from before it has it on");
     }
 
     /// R5.2: the renderer is chosen without the app, by the word the app's start reads; a word the
@@ -860,6 +879,15 @@ mod tests {
         assert_eq!(out["result"]["path"].as_str(), Some(launcher.display().to_string().as_str()));
         assert_eq!(e.session().settings.engines.ghidra.install_dir.as_deref(), Some(dir.path()), "the folder stays selected");
         assert!(!store.join("ghidra").exists(), "nothing was downloaded into the store");
+        assert!(out["result"]["decompiler_missing"].is_null(), "{out}");
+        // #2890: a setup that ends on a Ghidra that can't decompile here says so, as the listing does.
+        std::fs::create_dir_all(dir.path().join("ghidra_12.2_PUBLIC/Ghidra/Features/Decompiler/os/another_system")).unwrap();
+        let out = e.call("engines_install", json!({"engine": "ghidra"}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        let missing = &out["result"]["decompiler_missing"];
+        assert!(missing.as_str().is_some_and(|m| m.contains("buildNatives")), "{out}");
+        let list = e.call("engines_list", json!({}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        let ghidra = list["result"]["engines"].as_array().unwrap().iter().find(|v| v["id"] == "ghidra").unwrap();
+        assert_eq!(&ghidra["decompiler_missing"], missing);
     }
 
     #[test]

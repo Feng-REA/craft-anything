@@ -507,6 +507,7 @@ fn ghidra_is_looked_up_once_and_again_only_when_asked() {
             state: GhidraState::Ready,
             install: Some(GhidraInstall { launcher: found, source: GhidraSource::UserFolder, version_hint: None }),
             java: GhidraJava::Missing,
+            missing_decompiler: None,
         });
         a
     });
@@ -534,6 +535,66 @@ fn jdk(at: &std::path::Path, version: &str) -> std::path::PathBuf {
     std::fs::write(at.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), b"").unwrap();
     std::fs::write(at.join("release"), format!("JAVA_VERSION=\"{version}\"\n")).unwrap();
     at.to_path_buf()
+}
+
+/// #2890: Ghidra's public macOS downloads have no decompiler program, so a finished setup doesn't
+/// say Ghidra is ready: the message, the dialog and Settings say what is left, until it is built.
+#[test]
+fn a_ghidra_without_its_decompiler_is_not_called_ready_until_it_is_built() {
+    use craft_anything_ui_egui::state::{Modal, SettingsTab};
+    let d = tempfile::tempdir().unwrap();
+    let store = d.path().join("engines");
+    let root = store.join("ghidra").join("ghidra_12.2_PUBLIC");
+    let new = ghidra_folder(&root);
+    let programs = root.join("Ghidra/Features/Decompiler/os");
+    std::fs::create_dir_all(programs.join("another_system")).unwrap();
+    let java = jdk(&d.path().join("jdk-25"), "25.0.1");
+    let mut h = harness_sized(egui::vec2(1280.0, 1000.0), move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.settings.deep_mode = true;
+        a.settings.engines.store_dir = Some(store);
+        a.settings.engines.only_configured = true;
+        a.settings.engines.ghidra.java_home = Some(java);
+        a
+    });
+    h.run_steps(2);
+    h.state_mut().ghidra_got(new);
+    let missing = h.state_mut().ghidra_status_cached().and_then(|st| st.missing_decompiler.clone()).unwrap();
+    let toasts = std::mem::take(&mut h.state_mut().state.toasts);
+    assert!(toasts.iter().any(|(said, _)| said.contains(&missing.command)), "{toasts:?}");
+    assert!(!toasts.iter().any(|(said, _)| said.contains("Ghidra is ready")), "{toasts:?}");
+
+    h.state_mut().state.modal = Some(Modal::Ghidra);
+    h.run_steps(3);
+    assert!(h.query_by_label("Ghidra is ready").is_none());
+    h.get_by_label_contains(&missing.command);
+    let folder = missing.folder.display().to_string();
+    h.get_by_label_contains(&folder);
+    h.get_by_label("Copy the command").click();
+    h.step();
+    let whole = |t: &str| t.contains(&missing.command) && t.contains(&folder);
+    let copied = h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if whole(t)));
+    assert!(copied, "a keyboard gets the command too");
+
+    h.state_mut().state.modal = None;
+    h.state_mut().state.settings_open = true;
+    h.state_mut().state.settings_tab = SettingsTab::Engines;
+    h.run_steps(3);
+    assert!(h.query_by_label("Installed").is_none());
+    h.get_by_label_contains(&missing.command);
+
+    let (system, exe) = match std::env::consts::OS {
+        "macos" => ("mac_arm_64", "decompile"),
+        "windows" => ("win_x86_64", "decompile.exe"),
+        _ if cfg!(target_arch = "aarch64") => ("linux_arm_64", "decompile"),
+        _ => ("linux_x86_64", "decompile"),
+    };
+    std::fs::create_dir_all(programs.join(system)).unwrap();
+    std::fs::write(programs.join(system).join(exe), b"").unwrap();
+    h.get_by_label("Check again").click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains(&missing.command).is_none());
+    h.get_by_label("Installed");
 }
 
 /// Confirming an upgrade makes the release just set up the one Deep mode uses: a Settings folder
@@ -896,6 +957,67 @@ fn a_project_page_changes_its_build_limits_through_their_tools() {
     h.get_by_label("30 min").click();
     assert!(wait(&mut h, |a| a.workspace.as_ref().is_some_and(|w| w.manifest.command_limit_minutes.is_some())));
     assert_eq!(saved(&root).command_limit_minutes, Some(30));
+}
+
+/// R5.3: a remote builder whose agent can be asked says the limit holds it; one that can't be
+/// asked keeps the old warning. The answer itself is read at the next build.
+#[test]
+fn a_project_page_says_which_remote_builders_the_limit_can_hold() {
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    for (name, model) in [("Claude Code", "claude-code"), ("Codex", "codex")] {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+        ws.set_person(|m| m.builder = Some(name.into())).unwrap();
+        let mut h = harness_sized(egui::vec2(1280.0, 1400.0), move || {
+            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            a.backends = vec![BackendConfig {
+                name: name.into(),
+                kind: BackendKind::AgentCli,
+                model: model.into(),
+                base_url: None,
+                ssh_host: Some("box".into()),
+                enabled: true,
+            }];
+            a.open_workspace(ws);
+            a
+        });
+        h.run_steps(2);
+        let note = format!(
+            "{name} runs on another computer over SSH. When a build starts, Craft Anything asks it what it is billed to: if it uses an API key, its reported spending counts against this limit (checked between the builder's turns, so one turn may go over; an agent that takes a budget cap also stops itself at what is left). Builds on a plan don't count."
+        );
+        assert!(h.query_by_label(&note).is_some(), "a remote {name} build is checked at the start");
+    }
+}
+
+/// R5.3: a remote builder whose adapter cannot read billing keeps the old warning, so the page
+/// never promises a limit it cannot hold.
+#[test]
+fn a_project_page_keeps_the_warning_for_a_remote_builder_that_cannot_be_asked() {
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+    ws.set_person(|m| m.builder = Some("Gemini CLI".into())).unwrap();
+    let mut h = harness_sized(egui::vec2(1280.0, 1400.0), move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.backends = vec![BackendConfig {
+            name: "Gemini CLI".into(),
+            kind: BackendKind::AgentCli,
+            model: "gemini-cli".into(),
+            base_url: None,
+            ssh_host: Some("box".into()),
+            enabled: true,
+        }];
+        a.open_workspace(ws);
+        a
+    });
+    h.run_steps(2);
+    assert!(
+        h.query_by_label(
+            "Gemini CLI runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds."
+        )
+        .is_some(),
+        "an adapter with no remote billing check keeps the warning"
+    );
 }
 
 #[test]
@@ -1601,6 +1723,30 @@ fn a_question_the_builder_cannot_answer_is_refused_before_it_is_sent() {
     assert!(h.state().state.toasts.iter().any(|(t, err)| *err && t.starts_with("Codex can't be kept to only reading")), "{:?}", h.state().state.toasts);
     assert_eq!(h.state().state.project_input, "/btw where are the latest files", "it stays in the box");
     assert!(h.state().asked.get(&root).is_none_or(Vec::is_empty), "nothing was asked");
+
+    // #3102: with an AI for chat that can answer (a local server, no key), that one is asked.
+    let local = BackendConfig {
+        name: "Local".into(),
+        kind: BackendKind::OpenaiCompatible,
+        model: "test".into(),
+        base_url: Some("http://127.0.0.1:9/v1".into()),
+        ssh_host: None,
+        enabled: true,
+    };
+    h.state_mut().backends.push(local);
+    h.state_mut().state.backend = Some("Local".into());
+    // Not while its key is missing: the question stays in the box.
+    h.state_mut().missing_key.insert("Local".into());
+    h.run_steps(1);
+    h.get_by_label("Send (Enter)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().state.project_input, "/btw where are the latest files", "it stays in the box");
+    h.state_mut().missing_key.clear();
+    h.run_steps(1);
+    h.get_by_label("Send (Enter)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().state.project_input, "", "it was sent");
+    assert_eq!(h.state().asked.get(&root).map(Vec::len), Some(1));
 }
 
 #[test]
@@ -3245,6 +3391,9 @@ fn settings_controls_change_builds_art_and_studying() {
     h.run_steps(2);
     assert_eq!(h.state().settings.build.picture_good_enough, Some(80.0));
     h.get_by_label("Budget for a new project");
+    h.get_by_label(
+        "A build stops and asks once API keys were billed this much for it. Only builds billed to an API key count. A coding agent on an API key is checked between its turns, so one turn may go over. When a build starts, Craft Anything asks an agent over SSH what it is billed to: if it uses an API key, its reported spending counts against this limit (an agent that takes a budget cap also stops itself at what is left); where Craft Anything can't ask whether it uses an API key or can't read the answer, this limit doesn't hold its builds. Each project keeps its own once created.",
+    );
     h.get_by_label("Plugins").click();
     h.run_steps(2);
     h.get_by_label("No plugins yet.");
@@ -4347,6 +4496,63 @@ fn the_builders_open_questions_show_beside_the_project() {
     h.get_by_label("Open questions");
     h.get_by_label("May the original's logo and text be reused, or must they be placeholders?");
     h.get_by_label("Answer any of them in a message below.");
+}
+
+/// Past the first five, the rest of the open questions unfold in place and fold back, by keyboard
+/// or click; the disclosure says whether it is open; a long question wraps inside the panel (#3104).
+#[test]
+fn the_open_questions_past_the_first_five_unfold_in_place() {
+    use egui_kittest::kittest::NodeT;
+    let long = format!("Should the {} be kept as it is?", ["sign-in page's wording and the footer's links"; 6].join(", and the "));
+    let questions: Vec<String> = (1..=6).map(|i| format!("Open question number {i}?")).chain([long.clone()]).collect();
+    let size = egui::vec2(1920.0, 1152.0);
+    let mut h = harness_sized(size, move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        demo::fill_project(&mut a);
+        a.facts.open_questions = questions;
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("Open question number 5?");
+    assert!(h.query_by_label("Open question number 6?").is_none(), "the sixth waits behind the disclosure");
+    let more = h.get_by_label("Show 2 more");
+    assert_eq!(more.accesskit_node().role(), egui::accesskit::Role::DisclosureTriangle);
+    assert_eq!(more.accesskit_node().data().is_expanded(), Some(false), "it says it is folded");
+    more.focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(10);
+    h.get_by_label("Open question number 6?");
+    h.get_by_label(&long);
+    let fewer = h.get_by_label("Show fewer");
+    assert_eq!(fewer.accesskit_node().data().is_expanded(), Some(true), "it says it is open");
+    // The long question wraps inside the panel rather than widening it (docs/pitfalls.md, #2943).
+    let shapes = &h.output().shapes;
+    let side = shapes
+        .iter()
+        .find_map(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Progress").then_some(s.clip_rect.min.x))
+        .expect("the side panel is shown beside the feed");
+    let wrapped = shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == long && t.galley.rows.len() > 1));
+    assert!(wrapped, "the long question wraps");
+    for s in shapes.iter().filter(|s| s.clip_rect.min.x >= side) {
+        let right = s.shape.visual_bounding_rect().max.x;
+        assert!(right <= size.x + 0.5, "the side panel draws to x = {right}");
+    }
+    h.get_by_label("Show fewer").click();
+    h.run_steps(10);
+    assert!(h.query_by_label("Open question number 6?").is_none(), "folded again");
+    // Unfolded, they stay unfolded when the window narrows and the details move above the feed.
+    h.get_by_label("Show 2 more").click();
+    h.run_steps(10);
+    h.set_size(egui::vec2(760.0, 820.0));
+    // Sizes measured on one frame are used on the next.
+    h.run_steps(5);
+    h.get_by_label("Project details").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(10);
+    h.get_by_label("Open question number 6?");
+    h.get_by_label("Show fewer");
 }
 
 #[test]
@@ -6296,4 +6502,95 @@ fn saved_findings_are_browsed_and_asked_about_by_keyboard() {
         h.state().state.chat.iter().any(|i| matches!(i, ChatItem::User(t) if t.starts_with("What calls this?") && t.contains("Attached:"))),
         "the message shows its attachment"
     );
+}
+
+/// More records of one kind than a page holds are all reached, by keyboard or a screen reader's
+/// press, and stay reached while a study saves more; with fewer records the newest are shown again.
+#[test]
+fn older_saved_findings_are_reached_a_page_at_a_time() {
+    use craft_anything_engine::evidence::{Environment, EvidenceBuilder, Subject};
+    use craft_anything_engine::tools::evidence_groups::Group;
+    use craft_anything_ui_egui::state::Fill;
+    const OPERATION: &str = "native_library_calls_list";
+    fn record(engine: &craft_anything_engine::Engine, n: usize) {
+        let e = EvidenceBuilder::new(OPERATION, Subject::default(), Environment::builtin(false))
+            .summary(format!("Calls {n}"))
+            .result(serde_json::json!({ "n": n }));
+        engine.session().record(e.build().unwrap()).unwrap();
+    }
+    let mut h = harness(|| {
+        let engine = demo::engine(Mode::Experienced, true);
+        for n in 0..1_001 {
+            record(&engine, n);
+        }
+        let mut a = demo::app(engine);
+        a.state.rail = RailKind::Saved;
+        a.state.saved_group = Group::Imports;
+        a
+    });
+    let page_at = |h: &mut Harness<'static, CraftApp>, offset: u64, total: u64| {
+        let there = |a: &CraftApp| matches!(a.state.lists.get(&RailKind::Saved), Some(Fill::Value(v)) if v["offset"] == offset && v["total"] == total);
+        assert!(wait(h, there), "the page {offset} records in, of {total}");
+        h.run_steps(2);
+    };
+    let ids = |h: &Harness<'static, CraftApp>| -> Vec<String> {
+        let Some(Fill::Value(v)) = h.state().state.lists.get(&RailKind::Saved) else { panic!("the list isn't read") };
+        v["records"].as_array().unwrap().iter().map(|r| r["evidence_id"].as_str().unwrap().to_string()).collect()
+    };
+    let press = |h: &mut Harness<'static, CraftApp>, link: &str| {
+        h.get_by_label(link).scroll_to_me();
+        h.get_by_label(link).focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+    };
+    page_at(&mut h, 0, 1_001);
+    let mut reached = ids(&h);
+    press(&mut h, "… 501 older");
+    page_at(&mut h, 500, 1_001);
+    assert!(h.get_by_label("… 500 newer").is_focused(), "the keyboard is on the page it turned to");
+    let top = h.get_by_label("… 500 newer").rect();
+    reached.extend(ids(&h));
+    // A screen reader presses a link while the keyboard is somewhere else.
+    h.get_by_label("… 1 older").scroll_to_me();
+    h.get_by_label("Reload").focus();
+    h.run_steps(2);
+    h.get_by_label("… 1 older").click_accesskit();
+    page_at(&mut h, 1_000, 1_001);
+    assert!(h.get_by_label("… 1000 newer").is_focused(), "and so is a screen reader");
+    reached.extend(ids(&h));
+    assert!(h.query_by_label_contains(" older").is_none(), "nothing is older than the last page");
+    let saved: Vec<String> = h.state().engine.session().ledger().filter(|e| e.operation == OPERATION).map(|e| e.id.clone()).collect();
+    assert_eq!(reached, saved, "every record once, newest first");
+
+    // A study saves one more: the page in front of the person stays.
+    record(&h.state().engine, 1_001);
+    h.state_mut().mark_dirty();
+    page_at(&mut h, 1_000, 1_002);
+    press(&mut h, "… 1000 newer");
+    page_at(&mut h, 500, 1_002);
+    let newer = h.get_by_label("… 500 newer");
+    assert!(newer.is_focused() && newer.rect() == top, "back on a page left at its end, its start is in view");
+    newer.click();
+    page_at(&mut h, 0, 1_002);
+    h.get_by_label("… 502 older").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("… 502 older").click();
+    page_at(&mut h, 500, 1_002);
+    assert_eq!(h.get_by_label("… 500 newer").rect(), top, "with the mouse too");
+
+    // Reload, pressed before the older page has come, asks for that page again.
+    let engine = h.state().engine.clone();
+    let busy = engine.session();
+    h.state_mut().load_saved(1_000);
+    h.run_steps(2);
+    h.get_by_label("Reload").click();
+    h.run_steps(2);
+    drop(busy);
+    page_at(&mut h, 1_000, 1_002);
+
+    engine.session().clear_ledger();
+    record(&engine, 0);
+    h.state_mut().mark_dirty();
+    page_at(&mut h, 0, 1);
+    assert_eq!(ids(&h).len(), 1);
 }

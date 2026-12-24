@@ -331,6 +331,11 @@ pub struct BuildSettings {
     /// and Change (R5.3). Turned off by that card's "use these for every new project"; then the
     /// build's feed names them instead.
     pub limits_before_first_build: bool,
+    /// Before a request on a project of the person's own, run its tests once and keep what failed
+    /// (R2.7). Tests that already failed then aren't held against the build, and the builder isn't
+    /// sent to fix them; a test that fails now and didn't before still is. Off, every failing
+    /// test counts as the build's, and nothing runs before the builder starts.
+    pub baseline_own_tests: bool,
 }
 
 /// An amount of dollars, or no limit. TOML has no null, so no limit is kept as the word `"none"`
@@ -387,6 +392,7 @@ impl Default for BuildSettings {
             spending_limit_usd: Some(crate::workspace::BUILD_BUDGET_USD),
             command_limit_minutes: 120,
             limits_before_first_build: true,
+            baseline_own_tests: true,
         }
     }
 }
@@ -897,7 +903,9 @@ impl Settings {
             _ => self.clone(),
         };
         let text = toml::to_string_pretty(&written).map_err(|e| bad(e.to_string()))?;
-        craft_anything_platform::write_atomic_private(path, text.as_bytes())?;
+        // A config.toml that is a symbolic link stays one: the file it leads to is written. A
+        // link without its target was already refused by `on_disk_for_save`.
+        craft_anything_platform::write_atomic_private(&craft_anything_platform::follow_links(path)?, text.as_bytes())?;
         self.saved = SavedView::of(self);
         Ok(())
     }
@@ -1851,6 +1859,22 @@ default = "Claude Code"
         assert_eq!(Settings::load_from(&path), Settings::default());
         std::fs::write(&path, "language = \"de\"\n").unwrap();
         assert_eq!(link_without_target(&path), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_through_a_config_link_updates_its_target_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("away")).unwrap();
+        let target = dir.path().join("away").join("config.toml");
+        std::fs::write(&target, "language = \"fr\"\n").unwrap();
+        let path = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let mut s = Settings::load_from(&path);
+        s.language = "de".into();
+        s.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
+        assert_eq!(Settings::load_from(&target).language, "de");
     }
 
     /// The same through a real link: it used to load as plain defaults, and the next save, or a
