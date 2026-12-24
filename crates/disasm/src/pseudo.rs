@@ -1393,7 +1393,11 @@ impl Lifter<'_> {
         };
         let (a, b) = (typed(a), number.unwrap_or_else(|| typed(b)));
         match src.kind {
-            Kind::Cmp if wraps => format!("(int{}_t)({a} - {b}) {op} 0", 8 * width),
+            Kind::Cmp if wraps => {
+                // C subtracts bytes and words as `int`, which has room for the difference.
+                let first = if width < 4 || a.starts_with("*(uint") { a } else { format!("(uint{}_t){a}", 8 * width) };
+                format!("(int{}_t)({first} - {b}) {op} 0", 8 * width)
+            }
             Kind::Cmp if sign && !less_zero => format!("{a} - {b} {op} 0"),
             Kind::Cmp => format!("{a} {op} {b}{unsigned}"),
             Kind::Test => {
@@ -2218,9 +2222,11 @@ mod tests {
             (&[0x81, 0xff, 0x18, 0xfc, 0xff, 0xff, 0x0f, 0x97, 0xc0, 0xc3], &["al = edi > 0xfffffc18 /* unsigned */;"]),
             // cmp r9w, 0x8000; setl al; ret
             (&[0x66, 0x41, 0x81, 0xf9, 0x00, 0x80, 0x0f, 0x9c, 0xc0, 0xc3], &["al = r9w < -0x8000;"]),
-            // cmp byte [rdi], 0x80; sets al; ret, and cmp edi, esi; setns al; ret
+            // cmp byte [rdi], 0x80, or cmp dil, sil, or cmp rdi, rsi; sets al; ret, and cmp edi, esi; setns al; ret
             (&[0x80, 0x3f, 0x80, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int8_t)(*(uint8_t*)(rdi) - 0x80) < 0;"]),
-            (&[0x39, 0xf7, 0x0f, 0x99, 0xc0, 0xc3], &["al = (int32_t)(edi - esi) >= 0;"]),
+            (&[0x40, 0x38, 0xf7, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int8_t)(dil - sil) < 0;"]),
+            (&[0x48, 0x39, 0xf7, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int64_t)((uint64_t)rdi - rsi) < 0;"]),
+            (&[0x39, 0xf7, 0x0f, 0x99, 0xc0, 0xc3], &["al = (int32_t)((uint32_t)edi - esi) >= 0;"]),
             // cmp dword [rdi], 1, or cmp qword [rdi], -0x80000000; sets al; ret: the smallest number wraps
             (&[0x83, 0x3f, 1, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int32_t)(*(uint32_t*)(rdi) - 1) < 0;"]),
             (&[0x48, 0x81, 0x3f, 0, 0, 0, 0x80, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int64_t)(*(uint64_t*)(rdi) - INT32_MIN) < 0;"]),
