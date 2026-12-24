@@ -2552,9 +2552,10 @@ Gaps found while using the app for real projects.
       screen it came from (upstream rust-windowing/winit#4041, fixed only for 0.31 in #4341):
       `vendor/winit` backports #4341. Not run on two screens with different scaling here
       — claimed: justinjohn0306, branch bugfix/r2.9-window-across-scaled-screens
-- [ ] Show a command's output while it runs: Claude Code reports a tool's result only when it
+- [x] Show a command's output while it runs: Claude Code reports a tool's result only when it
       ends, so a long `cargo build` is one quiet line until then. Watching the agent's child
       processes from outside could say what's running and for how long
+      — claimed: lcasarin-maker, branch feature/r2.9-cli-live-command-output (#3307)
 - [x] Release the keep-awake helper before a rebuild reports `Finished`, waiting up to five seconds
       for its supervised cleanup and logging a timeout. Real subprocess stand-ins checked on Linux (#541)
       — claimed: Afloat16, branch bugfix/r2.9-keep-awake-cleanup-20261103

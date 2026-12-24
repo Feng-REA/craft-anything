@@ -97,6 +97,15 @@ impl std::fmt::Debug for Process {
     }
 }
 
+/// A live descendant process observed under a running [`RunningProcess`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildProcess {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    pub command: String,
+}
+
 /// What a finished run produced.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Output {
@@ -749,6 +758,135 @@ impl RunningProcess {
         self.pull(Some(d));
         self.result.as_ref()
     }
+
+    /// Live descendant processes currently running under this process, in breadth-first order.
+    pub fn descendants(&self) -> Vec<ChildProcess> {
+        if self.result.is_some() {
+            return Vec::new();
+        }
+        descendants_of(self.pid)
+    }
+}
+
+fn descendants_of(root_pid: u32) -> Vec<ChildProcess> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let proc_dir = entry.path();
+            let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat")) else {
+                continue;
+            };
+            let Some((ppid, name)) = parse_proc_stat(&stat) else {
+                continue;
+            };
+            let command = std::fs::read(proc_dir.join("cmdline")).ok().and_then(|bytes| format_proc_cmdline(&bytes)).unwrap_or_else(|| name.clone());
+            rows.push((pid, ppid, name, command));
+        }
+        rows.sort_by_key(|row| row.0);
+        collect_descendants(root_pid, &rows)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let Ok(out) = Process::new("/bin/ps").args(["-A", "-o", "pid=,ppid=,stat=,comm="]).timeout(Duration::from_secs(2)).run() else {
+            return Vec::new();
+        };
+        if !out.success {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut rows: Vec<(u32, u32, String, String)> = text
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let pid = parts.next()?.parse::<u32>().ok()?;
+                let ppid = parts.next()?.parse::<u32>().ok()?;
+                let stat = parts.next()?;
+                if stat.starts_with('Z') {
+                    return None;
+                }
+                let rest = parts.collect::<Vec<_>>().join(" ");
+                if rest.is_empty() {
+                    return None;
+                }
+                let name = std::path::Path::new(&rest).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| rest.clone());
+                let command = truncate_command(&rest, 120);
+                Some((pid, ppid, name, command))
+            })
+            .collect();
+        rows.sort_by_key(|row| row.0);
+        collect_descendants(root_pid, &rows)
+    }
+    #[cfg(windows)]
+    {
+        let _ = root_pid;
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_stat(stat: &str) -> Option<(u32, String)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let name = stat[open + 1..close].to_string();
+    let mut rest = stat.get(close + 1..)?.split_whitespace();
+    let state = rest.next()?;
+    if state == "Z" {
+        return None;
+    }
+    let ppid = rest.next()?.parse::<u32>().ok()?;
+    Some((ppid, name))
+}
+
+#[cfg(target_os = "linux")]
+fn format_proc_cmdline(bytes: &[u8]) -> Option<String> {
+    let parts: Vec<&[u8]> = bytes.split(|&b| b == 0).filter(|p| !p.is_empty()).collect();
+    let (&prog, args) = parts.split_first()?;
+    let prog = String::from_utf8_lossy(prog);
+    let args: Vec<String> = args.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    let cmd = printable_command(OsStr::new(prog.as_ref()), &args);
+    Some(truncate_command(&cmd, 120))
+}
+
+#[cfg(unix)]
+fn truncate_command(cmd: &str, max_chars: usize) -> String {
+    if cmd.chars().count() <= max_chars {
+        cmd.to_string()
+    } else {
+        let kept: String = cmd.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{kept}…")
+    }
+}
+
+#[cfg(unix)]
+fn collect_descendants(root_pid: u32, rows: &[(u32, u32, String, String)]) -> Vec<ChildProcess> {
+    let mut by_ppid: std::collections::HashMap<u32, Vec<&(u32, u32, String, String)>> = std::collections::HashMap::new();
+    for row in rows {
+        by_ppid.entry(row.1).or_default().push(row);
+    }
+    let mut out = Vec::new();
+    let mut visited = std::collections::HashSet::from([root_pid]);
+    let mut queue = std::collections::VecDeque::from([root_pid]);
+    while let Some(parent) = queue.pop_front() {
+        if let Some(children) = by_ppid.get(&parent) {
+            for &&(pid, ppid, ref name, ref command) in children {
+                if pid != 0 && visited.insert(pid) {
+                    out.push(ChildProcess { pid, ppid, name: name.clone(), command: command.clone() });
+                    queue.push_back(pid);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// An app quits as if the person chose Quit; anything else gets SIGTERM. Returns whether the
@@ -2289,5 +2427,27 @@ mod tests {
         let after = count.load(Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(count.load(Ordering::SeqCst), after, "child kept printing after drop");
+    }
+
+    #[test]
+    fn collect_descendants_is_breadth_first_and_cycle_safe() {
+        let rows = vec![
+            (20, 10, "sh".into(), "sh -c build".into()),
+            (30, 20, "cargo".into(), "cargo build".into()),
+            (10, 30, "cycle".into(), "cycle".into()),
+            (0, 10, "zero".into(), "zero".into()),
+            (40, 99, "unrelated".into(), "unrelated".into()),
+        ];
+        let got = super::collect_descendants(10, &rows);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].pid, 20);
+        assert_eq!(got[1].pid, 30);
+    }
+
+    #[test]
+    fn descendants_returns_empty_after_process_exits() {
+        let mut p = Process::new("sh").args(["-c", "true"]).spawn().unwrap();
+        assert!(p.wait_timeout(Duration::from_secs(5)).is_some());
+        assert!(p.descendants().is_empty());
     }
 }
