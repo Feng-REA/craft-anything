@@ -284,14 +284,20 @@ fn project_pins_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
             copied_bytes = copied_bytes.saturating_add(pin.bytes);
             let running = runs.running(&pin.app_dir(ws));
             let url = sites.url(&pin.app_dir(ws));
+            let mut pids: Vec<u32> = running.iter().map(|l| l.pid()).collect();
+            for r in pins::verified_runs(&pin) {
+                if !pids.contains(&r.pid) {
+                    pids.push(r.pid);
+                }
+            }
             out.push(json!({
                 "project": ws.root.display().to_string(),
                 "project_name": ws.manifest.name,
                 "pin": pin,
                 "folder": pin.dir(ws).display().to_string(),
-                "running": !running.is_empty() || url.is_some(),
+                "running": !pids.is_empty() || url.is_some(),
                 "url": url,
-                "pids": running.iter().map(|l| l.pid()).collect::<Vec<_>>(),
+                "pids": pids,
             }));
         }
     }
@@ -318,7 +324,27 @@ fn project_pin_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         return Ok(ToolOutput::Value(json!({"pin": pin.id, "already_running": already_running, "url": url})));
     }
     let launch = pin.launch(&ws, godot(ctx).as_deref(), &ctx.session.cargo())?;
+    if !p.another
+        && runs(ctx).running(&pin.app_dir(&ws)).is_empty()
+        && let Some(first) = pins::verified_runs(&pin).into_iter().next()
+    {
+        let brought_to_front = craft_anything_platform::window::bring_to_front(first.pid);
+        let program = crate::outputs::absolute_program(&launch.0);
+        return Ok(ToolOutput::Value(json!({
+            "pin": pin.id,
+            "already_running": true,
+            "brought_to_front": brought_to_front,
+            "pid": first.pid,
+            "started": program.display().to_string(),
+        })));
+    }
     let mut out = start_program(ctx, &pin.app_dir(&ws), &pin.log_path(&ws), Again { another: p.another, to_front: true }, &pin.name, launch)?;
+    if out["already_running"] == false
+        && out["closed_at_once"].is_null()
+        && let Some(pid) = out["pid"].as_u64().and_then(|v| u32::try_from(v).ok())
+    {
+        pins::record_run(&ws, pin.id, pid)?;
+    }
     if let Some(o) = out.as_object_mut() {
         o.insert("pin".into(), json!(pin.id));
     }
@@ -329,7 +355,8 @@ fn project_pin_stop(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let p: PinParams = parse_params(params)?;
     let ws = open_project(&p.project)?;
     let pin = pins::get(&ws, p.pin)?;
-    let stopped = runs(ctx).stop(&pin.app_dir(&ws)) + sites(ctx).stop(&pin.app_dir(&ws));
+    let mut stopped = runs(ctx).stop(&pin.app_dir(&ws)) + sites(ctx).stop(&pin.app_dir(&ws));
+    stopped += pins::stop_persisted_runs(&ws, pin.id)?;
     Ok(ToolOutput::Value(json!({"pin": pin.id, "stopped": stopped})))
 }
 
@@ -348,7 +375,7 @@ fn project_pin_delete(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let pin = pins::get(&ws, p.pin)?;
     // An old live pin runs the project's app: what's running there isn't the pin's to keep.
     let served = sites(ctx).url(&pin.app_dir(&ws)).is_some();
-    if pin.mode.keeps_copy() && (served || !runs(ctx).running(&pin.app_dir(&ws)).is_empty()) {
+    if pin.mode.keeps_copy() && (served || !runs(ctx).running(&pin.app_dir(&ws)).is_empty() || !pins::verified_runs(&pin).is_empty()) {
         return Err(ToolError::invalid(format!("{} is open.", pin.name)).with_remediation("Close it (project_pin_stop), then remove it."));
     }
     pins::delete(&ws, p.pin)?;
@@ -622,5 +649,91 @@ mod tests {
         let details = err.details.as_ref().expect("an estimate open error names its project");
         assert_eq!(details["project"].as_str(), root.to_str());
         assert_eq!(details["estimate"].as_bool(), Some(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pin_recovers_process_only_when_pid_and_start_time_match() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Runner", "a long-lived app", TargetRef::None).unwrap();
+        let build = ws.app_dir().join("Build");
+        std::fs::create_dir_all(&build).unwrap();
+        let prog = build.join("runner");
+        std::fs::write(&prog, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let call = |e: &Engine, id: &str, params: Value| {
+            e.call(id, params, CallOptions::new(Caller::Cli).with_consent(Consent::Granted)).map(|out| out.to_json()["result"].clone())
+        };
+
+        let e1 = Engine::new(crate::testing::session());
+        let made = call(&e1, "project_pin_create", json!({"project": ws.root})).unwrap();
+        let id = made["pin"]["id"].as_u64().unwrap() as u32;
+
+        // 1. Opening a program pin persists its PID and OS start time.
+        let opened = call(&e1, "project_pin_open", json!({"project": ws.root, "pin": id})).unwrap();
+        let pid = opened["pid"].as_u64().unwrap() as u32;
+        assert_eq!(opened["already_running"], false);
+        let saved = pins::get(&ws, id).unwrap();
+        assert_eq!(saved.runs.len(), 1);
+        assert_eq!(saved.runs[0].pid, pid);
+        assert!(saved.runs[0].start_time.is_some());
+
+        // 2. Simulate app restart with a fresh Engine (empty in-memory Runs).
+        drop(e1);
+        let e2 = Engine::new(crate::testing::session());
+        let listed = call(&e2, "project_pins_list", json!({"project": ws.root})).unwrap();
+        assert_eq!(listed["pins"][0]["running"], true);
+        assert_eq!(listed["pins"][0]["pids"], json!([pid]));
+
+        // Re-opening without `another` recognizes the pre-restart running process.
+        let reopened = call(&e2, "project_pin_open", json!({"project": ws.root, "pin": id})).unwrap();
+        assert_eq!(reopened["already_running"], true);
+        assert_eq!(reopened["pid"], pid);
+
+        // 3. project_pin_stop stops the verified pre-restart process.
+        let stopped = call(&e2, "project_pin_stop", json!({"project": ws.root, "pin": id})).unwrap();
+        assert_eq!(stopped["stopped"], 1);
+        let listed_after_stop = call(&e2, "project_pins_list", json!({"project": ws.root})).unwrap();
+        assert_eq!(listed_after_stop["pins"][0]["running"], false);
+        assert_eq!(listed_after_stop["pins"][0]["pids"], json!([]));
+
+        // 4. PID reuse / mismatched start_time: must report not running and never stop the unrelated process.
+        let mut reused = ChildGuard(std::process::Command::new("sleep").arg("30").spawn().unwrap());
+        let reused_pid = reused.0.id();
+        let pin_file = saved.dir(&ws).join(pins::PIN_FILE);
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&pin_file).unwrap()).unwrap();
+        doc["runs"] = json!([{"pid": reused_pid, "start_time": "0"}]);
+        std::fs::write(&pin_file, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+
+        let listed_reused = call(&e2, "project_pins_list", json!({"project": ws.root})).unwrap();
+        assert_eq!(listed_reused["pins"][0]["running"], false);
+        assert_eq!(listed_reused["pins"][0]["pids"], json!([]));
+        let stop_reused = call(&e2, "project_pin_stop", json!({"project": ws.root, "pin": id})).unwrap();
+        assert_eq!(stop_reused["stopped"], 0);
+        assert!(reused.0.try_wait().unwrap().is_none(), "unrelated process with reused PID must not be stopped");
+
+        // 5. Legacy entry without start_time identity: reports unknown/not running and is never stopped.
+        let mut legacy = ChildGuard(std::process::Command::new("sleep").arg("30").spawn().unwrap());
+        let legacy_pid = legacy.0.id();
+        doc["runs"] = json!([{"pid": legacy_pid}]);
+        std::fs::write(&pin_file, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+
+        let listed_legacy = call(&e2, "project_pins_list", json!({"project": ws.root})).unwrap();
+        assert_eq!(listed_legacy["pins"][0]["running"], false);
+        assert_eq!(listed_legacy["pins"][0]["pids"], json!([]));
+        let stop_legacy = call(&e2, "project_pin_stop", json!({"project": ws.root, "pin": id})).unwrap();
+        assert_eq!(stop_legacy["stopped"], 0);
+        assert!(legacy.0.try_wait().unwrap().is_none(), "legacy entry without start_time must not stop any process");
     }
 }
