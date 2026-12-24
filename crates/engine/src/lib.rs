@@ -285,7 +285,7 @@ impl Engine {
     }
 
     pub fn availability(&self, spec: &ToolSpec, session: &Session) -> Availability {
-        if let Some(no) = clean_room::availability(spec.id, session.clean_room()) {
+        if let Some(no) = clean_room::availability(spec.id, self.registry.is_plugins(spec.id), session.clean_room()) {
             return no;
         }
         match spec.requires {
@@ -402,7 +402,7 @@ impl Engine {
             session.ext.insert(keys);
         }
         if session.clean_room() && !clean_room::allows(spec.id) {
-            return Err(clean_room::refusal(spec.id));
+            return Err(clean_room::refusal(spec.id, self.registry.is_plugins(spec.id)));
         }
         let avail = self.availability(&spec, &session);
         if !avail.available {
@@ -455,8 +455,10 @@ impl Engine {
             self.record_sign_in(spec.id, &output, started_in.as_ref(), &cancel)?;
             return Ok(output);
         }
-        let output = Self::finished(spec.id, spec.title, invoke(&mut session))?;
-        if let ToolOutput::Evidence(ev) = &output {
+        let mut output = Self::finished(spec.id, spec.title, invoke(&mut session))?;
+        if let ToolOutput::Evidence(ev) = &mut output {
+            // The record says it itself, since other tools and reports show it again later.
+            ev.carries_target_content |= spec.effects.contains(Effects::CARRIES_TARGET_CONTENT);
             session.record((**ev).clone())?;
         }
         Ok(output)
