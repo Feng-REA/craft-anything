@@ -187,10 +187,10 @@ fn raw_picker_keeps_distinct_labels_in_english(parent: &Path) {
     // Long collision labels stay reachable in a narrow panel through the horizontal scroller.
     let narrow = parent.join("raw-picker-narrow");
     std::fs::create_dir_all(&narrow).unwrap();
-    let first_root = Path::new("/very/long/project/root/one/snake");
-    let second_root = Path::new("/very/long/project/root/two/snake");
+    let first_root = Path::new("/very/long/project/directory/account/workspace/one/snake");
+    let second_root = Path::new("/very/long/project/directory/account/workspace/two/snake");
     let settings = Settings { mode: Mode::Experienced, first_run_done: true, language: "en".into(), ..Default::default() };
-    let mut narrow_h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_eframe(move |cc| {
+    let mut narrow_h = Harness::builder().with_size(egui::vec2(800.0, 900.0)).with_max_steps(32).build_eframe(move |cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         let engine = demo::engine(Mode::Experienced, true);
         {
@@ -208,12 +208,18 @@ fn raw_picker_keeps_distinct_labels_in_english(parent: &Path) {
         app
     });
     narrow_h.run_steps(4);
-    let first_label = "Build: /very/long/project/root/one/snake";
-    narrow_h.get_by_label(first_label).scroll_to_me();
+    let screen = narrow_h.ctx.content_rect();
+    let second_label = "Build: /very/long/project/directory/account/workspace/two/snake";
+    let initial = narrow_h.get_by_label(second_label).rect();
+    assert!(initial.center().x > screen.max.x, "the second collision label starts off-screen: {initial:?} in {screen:?}");
+    narrow_h.get_by_label(second_label).scroll_to_me();
     narrow_h.run();
-    narrow_h.get_by_label(first_label).click();
+    let scrolled = narrow_h.get_by_label(second_label).rect();
+    assert!(screen.contains(scrolled.center()), "scrolling brings the label into view: {scrolled:?} in {screen:?}");
+    narrow_h.get_by_label(second_label).click();
     narrow_h.run_steps(2);
-    assert_eq!(narrow_h.state().state.raw_agent, Some((build_agent(first_root), RawStreamOrigin::Build)));
+    assert_eq!(narrow_h.state().state.raw_agent, Some((build_agent(second_root), RawStreamOrigin::Build)));
+    assert_eq!(narrow_h.get_by_label(second_label).rect(), scrolled, "selection keeps the picker's scroll position");
 }
 
 /// Run alongside the other locale checks in this test, never concurrently with them.

@@ -187,7 +187,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
             let keys: Vec<String> = streams.iter().map(|(a, origin)| stream_key(a, *origin)).collect();
             let options: Vec<(&str, &str)> = keys.iter().map(String::as_str).zip(labels.iter().map(String::as_str)).collect();
             let sel = streams.iter().position(|key| *key == current).unwrap_or(0);
-            egui::ScrollArea::horizontal().id_salt(("raw-picker", &current)).max_width(ui.available_width()).show(ui, |ui| {
+            egui::ScrollArea::horizontal().id_salt("raw-picker").max_width(ui.available_width()).show(ui, |ui| {
                 if let Some(i) = widgets::segmented_keyed(ui, &options, sel, theme::ControlSize::Small) {
                     app.state.raw_agent = streams.get(i).cloned();
                 }
