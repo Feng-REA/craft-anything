@@ -164,7 +164,7 @@ fn put_back(taken: &Path, path: &Path) -> std::io::Result<()> {
 
 /// Take a note back before the builder read it: true when it was still waiting.
 pub fn take_back(dir: &Path, id: u64) -> bool {
-    std::fs::remove_file(pending(dir, id)).is_ok()
+    crate::fsio::present(std::fs::remove_file(pending(dir, id)), "Taking a note back").is_some()
 }
 
 /// The builder has read the note (it was claimed).
@@ -187,7 +187,7 @@ pub fn clear(dir: &Path) {
 /// For the agent's hook: claim every waiting note, oldest first, and return their texts. A note
 /// another claimer (or "take back") got first is skipped.
 pub fn claim(dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let Some(entries) = crate::fsio::present(std::fs::read_dir(dir), "Listing the waiting notes") else { return Vec::new() };
     let mut ids: Vec<u64> =
         entries.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u64>().ok())).collect();
     ids.sort_unstable();

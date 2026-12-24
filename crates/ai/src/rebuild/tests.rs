@@ -60,6 +60,9 @@ fn stack_choice() {
     assert_eq!(choose("A snake game using unity", &TargetRef::None).1, "Unity");
     assert_eq!(choose("A pirate game in rustic colours", &TargetRef::None).1, "Unity", "a word that only starts like an engine doesn't count");
     assert_eq!(choose("A racing game, made in Rust.", &TargetRef::None).1, "Rust + macroquad");
+    assert_eq!(choose("A racing game in Rust with Bevy", &TargetRef::None), ("game", "Bevy"), "the library says more than its language");
+    assert_eq!(choose("Rewrite my game made with Phaser in Rust with Bevy", &TargetRef::None), ("game", "Bevy"), "the one it moves away from doesn't");
+    assert_eq!(choose("A racing game in Rust, with React for the menus", &TargetRef::None).1, "Rust + macroquad", "not another language's library");
     assert_eq!(choose("a landing page for my bakery", &TargetRef::None).0, "website");
     // The request names how to build: that wins over every kind's default.
     assert_eq!(choose("A notes app in Electron", &TargetRef::None), ("app", "Electron"));
@@ -542,9 +545,12 @@ fn an_engine_default_still_follows_what_the_request_asks_for() {
     assert_eq!(stack("A console program that prints a multiplication table", "rust"), "Rust (console)");
     assert_eq!(stack("A command-line tool that renames photos", "rust"), "Rust (console)");
     assert_eq!(stack("A notes app", "rust"), "Rust + egui (eframe)");
+    assert_eq!(stack("A snake game with Bevy", "rust"), "Bevy");
     // Anything else keeps the engine's game default.
     assert_eq!(stack("Make something", "rust"), "Rust + macroquad");
     assert_eq!(stack("A snake game", "rust"), "Rust + macroquad");
+    assert_eq!(stack("A snake game with Phaser", "rust"), "Rust + macroquad", "not another language's library");
+    assert_eq!(stack("My snake game is made with Phaser. Rewrite it using Bevy", "rust"), "Bevy");
     assert_eq!(stack("A snake game", "unreal"), "Unreal Engine");
     assert_eq!(stack("A snake game", "godot"), "Godot");
     // A stack named in full is kept as it is.
@@ -6059,6 +6065,21 @@ fn a_sign_in_that_stopped_working_is_called_that() {
     assert_eq!(not_signed_in("claude-code", true), "Claude Code's sign-in on this computer has expired or was signed out.");
 }
 
+/// #2890: a Ghidra with no decompiler program for this computer answers nothing, so the builder
+/// isn't told its values come from Ghidra.
+#[test]
+fn a_ghidra_that_cannot_decompile_here_is_not_promised_to_the_builder() {
+    let d = tempfile::tempdir().unwrap();
+    let support = d.path().join("support");
+    std::fs::create_dir_all(&support).unwrap();
+    std::fs::write(support.join(if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" }), "").unwrap();
+    let mut s = craft_anything_engine::testing::session();
+    s.settings.engines.ghidra.install_dir = Some(d.path().to_path_buf());
+    assert!(decompiles_with_ghidra(&s.settings));
+    std::fs::create_dir_all(d.path().join("Ghidra/Features/Decompiler/os/another_system")).unwrap();
+    assert!(!decompiles_with_ghidra(&s.settings));
+}
+
 /// A Deep-mode worker for a project in `d`, whose program another process is already analysing
 /// (a fresh lock beside its saved analysis), so the analysis waits until `limit_secs`.
 fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync::mpsc::Receiver<RunEvent>, Workspace, PathBuf) {
@@ -6430,6 +6451,7 @@ impl log::Log for CapturedLog {
         // Only this crate's lines; the HTTP library's own trace output is not ours to change.
         if record.target().starts_with("craft_anything_ai") {
             self.0.lock().unwrap().push(format!("{}", record.args()));
+            THIS_THREAD_LOG.with_borrow_mut(|lines| lines.push(format!("{}", record.args())));
         }
     }
     fn flush(&self) {}
@@ -6438,6 +6460,10 @@ impl log::Log for CapturedLog {
 /// The one log capture both log tests share, and a lock so they don't read each other's lines.
 static LOG: CapturedLog = CapturedLog(Mutex::new(Vec::new()));
 static LOG_TESTS: Mutex<()> = Mutex::new(());
+// The same lines kept per thread, for a test that expects silence: tests without the lock log too.
+thread_local! {
+    static THIS_THREAD_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// A filesystem failure is logged with a fixed description and the error kind only: neither the
 /// private path nor the raw error text reaches the log, and a missing path logs nothing.
@@ -6466,6 +6492,54 @@ fn filesystem_diagnostics_leave_out_the_path_and_the_raw_error() {
     let missing = crate::fsio::present(std::fs::read(d.path().join("absent.md")), "Reading a note file");
     assert!(missing.is_none());
     assert!(LOG.0.lock().unwrap().is_empty(), "a missing file is silent");
+}
+
+/// Listings and removals that fail for a reason other than "not there" are logged with the error
+/// kind only, and a missing folder stays silent.
+#[test]
+fn failed_listings_and_note_removals_are_logged_and_missing_ones_are_not() {
+    let _one_at_a_time = LOG_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = log::set_logger(&LOG);
+    log::set_max_level(log::LevelFilter::Trace);
+    let d = tempfile::tempdir().unwrap();
+    let not_a_folder = d.path().join("private-client-folder");
+    std::fs::write(&not_a_folder, b"a file, not a folder").unwrap();
+    // A folder where the note file should be can't be removed as a file, and that isn't "not found" anywhere.
+    let notes_dir = d.path().join("private-client-folder-notes");
+    std::fs::create_dir_all(notes_dir.join("1.json")).unwrap();
+
+    THIS_THREAD_LOG.with_borrow_mut(Vec::clear);
+    assert!(notes::claim(&not_a_folder).is_empty());
+    assert!(!notes::take_back(&notes_dir, 1));
+    assert!(locate::main_program(&not_a_folder).is_none());
+    let _ = locate::inventory(&not_a_folder);
+    assert!(stacks::found_in(&not_a_folder).is_none());
+    assert!(question::recent_files(&not_a_folder).is_empty());
+    let logged = THIS_THREAD_LOG.with_borrow(|lines| lines.join("\n"));
+    let expected = [
+        "Listing the waiting notes",
+        "Taking a note back",
+        "Listing a program folder",
+        "Listing a game folder",
+        "Listing a project folder",
+        "Listing an app folder",
+    ];
+    for what in expected {
+        let line = format!("{what} failed");
+        assert!(logged.contains(&line), "{line}: {logged}");
+    }
+    assert!(!logged.contains("private-client-folder"), "the path is logged: {logged}");
+
+    THIS_THREAD_LOG.with_borrow_mut(Vec::clear);
+    let absent = d.path().join("absent");
+    assert!(notes::claim(&absent).is_empty());
+    assert!(!notes::take_back(&absent, 1));
+    assert!(locate::main_program(&absent).is_none());
+    let _ = locate::inventory(&absent);
+    assert!(stacks::found_in(&absent).is_none());
+    assert!(question::recent_files(&absent).is_empty());
+    let logged = THIS_THREAD_LOG.with_borrow(|lines| lines.join("\n"));
+    assert!(logged.is_empty(), "a missing folder is silent: {logged}");
 }
 
 /// A site or model address with a password and a key in it never reaches the log, nor does an error

@@ -1919,8 +1919,12 @@ Owner: open · Status: in progress
 - [x] Windows: setup and doctor take the user profile (USERPROFILE) for home, as the apps do,
       not HOME, which MSYS2 and Cygwin shells point at their own folder.
       — claimed: Plastic-time, branch bugfix/r2.2-windows-home-is-the-user-profile
-- [ ] CI runs the tests on Ubuntu only, so `cfg(windows)` tests (search paths, consoles, Job
-      Objects) are checked only on contributors' machines: run them on a Windows runner too
+- [x] Run the locked `craft-anything-platform` suite on Windows Server 2022 through the
+      shared CI gate. PRs select Windows for platform/build changes;
+      pushes to main and manual runs include it. [Upstream shared-gate result](https://github.com/storytold/craft-anything/actions/runs/47176957550/job/144505634259).
+      The shared selector also supports `full-ci` once a maintainer adds that label here.
+      This covers the platform package, not the full Windows workspace or desktop UI.
+      — claimed: Afloat16, branch test/r2.2-windows-platform-ci
 - [x] "Claude Code on <ssh host>" is offered for any SSH host, whether or not it has Claude Code
       (#62). Done: the suggestions stay, but adding one in Settings → AI or the CLI runs
       `ssh <host> -- <program> --version` with the program named by the suggestion or the one the
@@ -1973,11 +1977,13 @@ Owner: open · Status: in progress
       shows how; find where the app lives on macOS and Linux
 - [x] Apply repeated client selections and aliases once, preserving their first selection order.
       — claimed: Plastic-time, branch rrfz/bugfix-r2.2-deduplicate-clients
-- [ ] `setup` writes the plain `mcp` command, so it drops an `--all-tools` an entry already has, and
+- [x] `setup` writes the plain `mcp` command, so it drops an `--all-tools` an entry already has, and
       `doctor` then calls that entry "a different copy or shape of the command" and suggests the very
       command that breaks it. The installed skill now warns against running `setup` on such an entry;
-      `doctor` and `setup` should keep the person's extra arguments instead
+      `doctor` and `setup` should keep the person's extra arguments instead. Done: both keep what
+      follows `mcp`, `--restricted` included, for every app; the skill's warning is gone
       — claimed: 18923837179wjt-dot, branch fix/setup-skill-warns-before-setup-drops-all-tools
+      — claimed: haranishi, branch bugfix/r2.2-setup-keeps-arguments
 - [x] Windows: a `.cmd` that only runs one `.exe` by its full path (`"C:\…\codex.exe" %*`, written
       by hand or by another tool) was started through `cmd.exe`, which refuses an argument with a
       line break ("batch file arguments are invalid"), expands `%` and caps the line at 8191
@@ -3574,6 +3580,13 @@ Owner: open · Status: in progress
 - [x] `core_archives_compare` reports `rows_capped` and a partial-coverage limitation when the
       added, removed, changed or moved lists are cut at `max_rows`, while its counts stay complete.
       — claimed: AlexJoaquimPereira, branch bugfix/r3.11-archive-compare-rows
+- [x] An archive that could not be read (half a download, a damaged directory) was listed by
+      `core_archive_show` as one that holds 0 files, with complete coverage; `core_archives_compare`
+      counted all its files as removed, or two such archives as identical, and the app graphs said
+      it was no app. The listing now says why it could not be read, the others stop with that
+      reason, and a broken archive inside another one or in a folder is named. A list cut short by a
+      limit has partial coverage, too
+      — claimed: haranishi, branch bugfix/r3.11-archives-that-cannot-be-read
 - [x] `core_archive_show` on a folder added every folder and link before any file, so when
       `max_entries` cut the list, folders pushed files out: a folder with 5 files and 2,001
       subfolders read "0 files in 100 entries". Folders, links and files are now one list in path
@@ -3621,6 +3634,8 @@ Owner: open · Status: in progress
 - [x] Keep quoted Flutter marker strings as weak hints without identifying an unrelated native
       program as Flutter or directing the reader to its supposed Dart code (#2738).
       — claimed: Afloat16, branch bugfix/r3.12-flutter-marker-triage
+- [x] Mark capped native-layout sources as partial and preserve source limits and coverage when browsing saved or inline evidence, without changing retained-page cursors (#2740).
+      — claimed: Afloat16, branch bugfix/r3.12-native-layout-evidence-caps
 - [x] Look up demangled names once per native function search instead of rescanning the symbol
       inventory for every function, preserving the first alias, user names and returned evidence (#2743).
       — claimed: Afloat16, branch bugfix/r3.12-native-search-symbol-lookup
@@ -3717,6 +3732,10 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.12-js-app-tail-order-and-html-refs
 - [x] Treat any URL scheme of two or more characters (`data:`, `blob:`; one letter before `:` is read as a Windows drive) in `js_app` HTML refs and remote window loads as external, read HTML `src`/`href` without surrounding spaces, normalise exact tails before lookup, keep files in a `node_modules` directory segment out of tail matches, and look tails up in one index per analysis instead of scanning the inventory per reference (#2113).
       — claimed: Plastic-time, branch bugfix/r3.12-js-app-tail-resolution
+- [x] List the routes of a web server made or imported in the same file (`const app = express()`,
+      `express.Router()`, `require('fastify')()`), whatever the variable is called for a known
+      package.
+      — claimed: haranishi, branch bugfix/r3.12-routes-of-express-servers
 - [x] Read `file://localhost/` window loads as `file:///`, and treat a final `.` or `..` segment as a folder for `resolve_path` callers and HTML modulepreload references (#2113 follow-up).
       — claimed: Plastic-time, branch bugfix/r3.12-js-app-file-localhost-dot-folders
 - [x] Preserve webpack factory parameter names when direct eval can read them.
@@ -4116,6 +4135,12 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.12-macho-complete-command-paths
 - [x] Keep Mach-O load-command facts within their command.
       — claimed: Afloat16, branch bugfix/r3.12-macho-load-command-framing-20261105
+- [x] `apple_dylibs_resolve` no longer calls a library missing that the loader may find outside the
+      bundle. One left to a run path in a system folder, such as `/usr/lib/swift`, is a system
+      library, and one in any other outside folder is undetermined: those folders are not opened, so
+      the answer is the same on every computer. A framework reached through its links looks for its
+      own libraries next to the real file and is loaded once.
+      — claimed: haranishi, branch bugfix/r3.12-dylib-lookup-outside-the-bundle
 - [x] Resolve Mach-O UNIXTHREAD entry points from a complete state record for the image CPU, including later state records.
       — claimed: Afloat16, branch bugfix/r3.12-macho-thread-state-20261109
 - [x] A Mach-O library with more than one option, or a delayed one, is no longer a plain `load`. The
@@ -4595,6 +4620,9 @@ Owner: open · Status: in progress
 - [x] Reject Java Long and Double constants without their reserved constant-pool slot, including the maximum u16 pool boundary.
       — claimed: Afloat16, branch bugfix/r3.12-java-wide-pool-slot-20261109
       Source `e0dbc3a5b60b`; [full Linux gate](https://github.com/Afloat16/craft-anything/actions/runs/42629757277) passed.
+- [x] `java_archive_show` counts the Java version of every class, not of the first 512, and says how
+      many it could not read. Only the first bytes of each class are unpacked for it.
+      — claimed: haranishi, branch bugfix/r3.12-java-versions-of-every-class
 - [x] Borrow Java attribute names from the constant pool so repeated references cannot multiply temporary parser memory.
       — claimed: Afloat16, branch bugfix/r3.12-java-attribute-name-borrowing-20261110
 - [x] Unfold JAR manifest attributes as bytes before UTF-8 decoding, preserve value whitespace, and recognize every specified line ending so entry digests use the original filenames.
@@ -4814,6 +4842,10 @@ Owner: open · Status: in progress
       and record `strings`, `ipc`, `exposed`, and literal `endpoints` in `truncated` when capped in
       JavaScript lexer fallback facts.
       — claimed: Plastic-time, branch bugfix/r3.12-js-fallback-caps-and-truncation
+- [x] An application graph counts the rows that its lists of endpoints, routes, API operations,
+      storage uses and effects leave out past 10,000 each, reports them as `list_cap`, and
+      `js_app_map` is partial then.
+      — claimed: haranishi, branch bugfix/r3.12-app-graph-lists-cut
 - [x] Update or invalidate tracked JavaScript constants and module aliases on reassignment,
       compound/update operations, destructuring or loop bindings, and conditional or loop writes
       so later calls do not report stale literal endpoints or module calls.
