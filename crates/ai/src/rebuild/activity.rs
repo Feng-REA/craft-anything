@@ -14,6 +14,9 @@ use std::ops::Range;
 
 /// Lines kept in memory for the screen; the log has them all.
 const KEPT_LINES: usize = 1000;
+/// Most lines of printed output one turn shows on the screen, so a long stack trace doesn't push
+/// out everything else. The log and the run's sense of activity still take every line.
+const OUTPUT_LINES_SHOWN: usize = 200;
 /// The longest line kept, in characters: room for a finished tool's action, how long it took and
 /// its result all together, so a long command never takes the result's room.
 const LONGEST_LINE: usize = LONGEST_WORDS + LONGEST_RESULT + 100;
@@ -157,6 +160,8 @@ struct State {
     last: Option<Action>,
     /// What the builder has said since the last full line.
     said: String,
+    /// Lines of printed output this turn has had, shown or not ([`OUTPUT_LINES_SHOWN`]).
+    output_lines: usize,
 }
 
 /// When a run last had anything to say and what it's on, readable while drawing: its one lock is
@@ -210,10 +215,21 @@ impl Activity {
         self.lines_for(e, &mut state, &mut new);
         let lines: Vec<ActivityLine> = new.into_iter().map(|(kind, text)| ActivityLine { at, kind, text: logged(&text) }).collect();
         for l in &lines {
+            let mut shown = l.clone();
+            if l.kind == LineKind::Output {
+                state.output_lines = state.output_lines.saturating_add(1);
+                match state.output_lines.cmp(&(OUTPUT_LINES_SHOWN + 1)) {
+                    std::cmp::Ordering::Less => {}
+                    std::cmp::Ordering::Equal => {
+                        shown = ActivityLine { at, kind: LineKind::Note, text: format!("The builder printed more; the rest is in {ACTIVITY_LOG}") };
+                    }
+                    std::cmp::Ordering::Greater => continue,
+                }
+            }
             if state.lines.len() >= KEPT_LINES {
                 state.lines.pop_front();
             }
-            state.lines.push_back(l.clone());
+            state.lines.push_back(shown);
         }
         lines
     }
@@ -256,6 +272,7 @@ impl Activity {
                 AgentEvent::ConsentNeeded { title, .. } => new.push((LineKind::Note, format!("Asking permission: {title}"))),
                 AgentEvent::TurnDone { .. } => {
                     state.going.clear();
+                    state.output_lines = 0;
                     new.extend(agent_line(a));
                 }
                 AgentEvent::Error { message, remediation, log } => {
@@ -664,6 +681,44 @@ mod tests {
         a.record(&RunEvent::Agent(AgentEvent::Status { text: "é".repeat(LONGEST_LINE * 2) }));
         let last = a.lines_in(KEPT_LINES - 1..KEPT_LINES).remove(0);
         assert_eq!(last.text.chars().count(), LONGEST_LINE + 1);
+    }
+
+    /// A long stack on stderr (ZCode prints one per failure) shows its start and one note on the
+    /// screen, while the log keeps every line and every line still counts as activity. The next
+    /// turn's output is shown again.
+    #[test]
+    fn a_turns_long_output_shows_its_start_on_the_screen_and_all_of_it_in_the_log() {
+        let output = |i: usize| RunEvent::Agent(AgentEvent::Output { text: format!("    at frame {i}") });
+        let turn_done = RunEvent::Agent(AgentEvent::TurnDone {
+            backend: "x".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            tokens_unknown: true,
+            cost_usd: None,
+            cost_is_estimate: false,
+        });
+        let a = Activity::new(Vec::new());
+        let printed = OUTPUT_LINES_SHOWN * 3;
+        let mut logged = 0;
+        for i in 0..printed {
+            if i == printed - 1 {
+                std::thread::sleep(Duration::from_millis(20));
+                let before = a.quiet_for();
+                logged += a.record(&output(i)).len();
+                assert!(a.quiet_for() < before, "a line past the cap still counts as activity");
+            } else {
+                logged += a.record(&output(i)).len();
+            }
+        }
+        assert_eq!(logged, printed, "the log gets every line");
+        let texts: Vec<String> = a.lines_in(0..a.len()).into_iter().map(|l| l.text).collect();
+        let start: Vec<String> = (0..OUTPUT_LINES_SHOWN).map(|i| format!("at frame {i}")).collect();
+        assert_eq!(texts[..OUTPUT_LINES_SHOWN], start[..], "the start is kept, in order");
+        assert_eq!(texts.len(), OUTPUT_LINES_SHOWN + 1, "then exactly one note");
+        assert!(texts[OUTPUT_LINES_SHOWN].contains(ACTIVITY_LOG), "the note says where the rest is");
+        a.record(&turn_done);
+        a.record(&output(0));
+        assert_eq!(a.lines_in(a.len() - 1..a.len())[0].text, "at frame 0", "the next turn shows its output again");
     }
 
     #[test]

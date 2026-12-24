@@ -862,6 +862,9 @@ pub struct StreamParser {
     /// The stream line that ended the turn ([`Self::saw_result`]), as printed: an empty turn's log
     /// keeps it, and not the rest of the stream, which may echo the person's message (#2431).
     pub result_line: Option<String>,
+    /// Errors this turn's stderr already sent: an agent that prints the same diagnostic on every
+    /// line would otherwise fill the feed with copies of one card.
+    stderr_errors: std::collections::HashSet<String>,
 }
 
 fn short_tool(name: &str) -> String {
@@ -913,7 +916,20 @@ impl StreamParser {
             did_work: false,
             said_error: false,
             result_line: None,
+            stderr_errors: std::collections::HashSet::new(),
         }
+    }
+
+    /// Events for one stderr line, each distinct error sent once per turn.
+    pub fn stderr_line(&mut self, line: &str) -> Vec<AgentEvent> {
+        let adapter = self.adapter.clone();
+        let mut events = adapter.parse_stderr(self, line);
+        self.note(&events);
+        events.retain(|e| match e {
+            AgentEvent::Error { message, .. } => self.stderr_errors.insert(message.clone()),
+            _ => true,
+        });
+        events
     }
 
     /// Keep what `events`, parsed from this run's output, say about the turn (see
@@ -1577,9 +1593,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
         })
         .on_stderr_line(move |l| {
             let mut p = stderr_parser.lock().unwrap_or_else(PoisonError::into_inner);
-            let adapter = p.adapter.clone();
-            let events = adapter.parse_stderr(&mut p, l);
-            p.note(&events);
+            let events = p.stderr_line(l);
             if p.session_missing {
                 stderr_lost.store(true, Ordering::SeqCst);
             }
@@ -1911,6 +1925,17 @@ impl Drop for CliConversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent that repeats one diagnostic on every stderr line (ZCode's "no model yet") shows
+    /// one error card for the turn, not one per line.
+    #[test]
+    fn a_repeated_stderr_diagnostic_shows_once_per_turn() {
+        let mut p = StreamParser::new(Arc::new(adapters::ZCode::new()));
+        let line = "Error: Select a model before sending a message";
+        let errors = (0..600).flat_map(|_| p.stderr_line(line)).filter(|e| matches!(e, AgentEvent::Error { .. })).count();
+        assert_eq!(errors, 1);
+        assert!(p.said_error, "the turn still knows it went wrong");
+    }
 
     /// #721: Codex's desktop app keeps its CLI in `bin/<build>/codex.exe` and moves it on every
     /// update; a backend set to the old path kept failing on a file that was gone.
