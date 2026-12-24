@@ -269,8 +269,17 @@ fn kind_env_key(kind: BackendKind, base: Option<&str>) -> Option<String> {
 
 /// [`kind_env_key`] with the environment passed in, so tests need no process state.
 fn kind_env_key_with(kind: BackendKind, base: Option<&str>, get: impl Fn(&str) -> Option<String>) -> Option<String> {
-    // The hosted OpenAI-style services get theirs by address (`providers::env_key`); this kind isn't one.
-    let own = |b: &str| kind == BackendKind::Anthropic && anthropic::is_anthropic_api(b);
+    // A service's own address typed in full is still its own: https, on the same host as the default.
+    let own = |b: &str| {
+        let official = match kind {
+            BackendKind::Anthropic => return anthropic::is_anthropic_api(b),
+            BackendKind::Openai => openai::OPENAI_BASE,
+            BackendKind::Openrouter => openai::OPENROUTER_BASE,
+            BackendKind::Gemini => openai::GEMINI_BASE,
+            _ => return false,
+        };
+        openai::https_host_path(b).zip(openai::https_host_path(official)).is_some_and(|((host, _), (expected, _))| host.eq_ignore_ascii_case(expected))
+    };
     if base.is_some_and(|b| !b.trim().is_empty() && !own(b)) {
         return None;
     }
