@@ -3762,6 +3762,12 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-generic-specialization-expected-a-generi
 - [x] Decode the "generic not re-abstracted" specialization (`TG`) in Swift symbols, including as the operand of partial apply forwarders, so symbols such as `$ss11_StringGutsV11withCStringyxxSPys4Int8VGKXEKlFxSRyAEGKXEfU_Si_TG5TA` read as `partial apply forwarder for generic not re-abstracted specialization <Swift.Int> of closure #1 …`, instead of `unsupported thunk or specialization`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-partial-apply-forwarder-unsupported-thun
+- [x] Swift's conversion thunks and completion handler blocks decode. The compiler names them after
+      function types in its own notation (`I` … `_`), an unsupported operator until now, so
+      `_$sSbIegy_10ObjectiveC8ObjCBoolVIeyBy_TR` is `reabstraction thunk helper from @escaping
+      @callee_guaranteed (@unowned Swift.Bool) -> () to @escaping @callee_unowned
+      @convention(block) (@unowned ObjectiveC.ObjCBool) -> ()`.
+      — claimed: haranishi, branch bugfix/r3.12-swift-lowered-function-types
 - [x] Decode Swift protocol metatypes (`pm`) as `P.Protocol` instead of `P.Type`; a metatype of an existential from `p` is a protocol metatype.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-metatype-protocol
 - [x] Decode Swift generic types whose generic signature follows the base type by attaching the trailing signature (`u`), so init symbols like `$sSBsEyxqd__cSBRd__lufC` render `(extension in Swift):Swift.BinaryFloatingPoint.init<A where A1: Swift.BinaryFloatingPoint>(A1) -> A`.
