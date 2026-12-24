@@ -183,6 +183,37 @@ fn raw_picker_keeps_distinct_labels_in_english(parent: &Path) {
     assert_eq!(h.query_all_by_label("Build: /p/two/snake").count(), 1);
     assert_eq!(h.query_all_by_label("Build: snake (console AI)").count(), 1);
     assert_eq!(h.query_all_by_label("Build: notes").count(), 1);
+
+    // Long collision labels stay reachable in a narrow panel through the horizontal scroller.
+    let narrow = parent.join("raw-picker-narrow");
+    std::fs::create_dir_all(&narrow).unwrap();
+    let first_root = Path::new("/very/long/project/root/one/snake");
+    let second_root = Path::new("/very/long/project/root/two/snake");
+    let settings = Settings { mode: Mode::Experienced, first_run_done: true, language: "en".into(), ..Default::default() };
+    let mut narrow_h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_eframe(move |cc| {
+        CraftApp::setup_context(&cc.egui_ctx);
+        let engine = demo::engine(Mode::Experienced, true);
+        {
+            let mut session = engine.session();
+            *session = Session::isolated(&narrow);
+            session.settings = settings;
+        }
+        let mut app = demo::app(engine);
+        demo::fill_workbench(&mut app);
+        app.state.show_raw = true;
+        app.state.bottom = BottomTab::Raw;
+        app.raw.record_sent_as(&build_agent(first_root), RawStreamOrigin::Build, "one");
+        app.raw.record_sent_as(&build_agent(second_root), RawStreamOrigin::Build, "two");
+        app.raw.record_sent("Build: snake", "console");
+        app
+    });
+    narrow_h.run_steps(4);
+    let first_label = "Build: /very/long/project/root/one/snake";
+    narrow_h.get_by_label(first_label).scroll_to_me();
+    narrow_h.run();
+    narrow_h.get_by_label(first_label).click();
+    narrow_h.run_steps(2);
+    assert_eq!(narrow_h.state().state.raw_agent, Some((build_agent(first_root), RawStreamOrigin::Build)));
 }
 
 /// Run alongside the other locale checks in this test, never concurrently with them.
