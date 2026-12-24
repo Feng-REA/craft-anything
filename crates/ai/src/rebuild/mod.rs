@@ -1162,6 +1162,7 @@ impl Worker {
             }
         }
         self.attach(ws)?;
+        self.engine.reload_settings_if_changed();
         let run_deep = !self.engine.session().clean_room();
         std::fs::create_dir_all(ws.app_dir()).map_err(|e| ToolError::io(ws.app_dir().display(), e))?;
         let no_kind = || {
@@ -1327,6 +1328,7 @@ impl Worker {
             self.start_own_tests_baseline(ws, !only_check && baseline::begins_request(ws, new_request, kept))?;
         }
         loop {
+            self.engine.reload_settings_if_changed();
             if !std::mem::take(&mut only_check) {
                 progress = BuildProgress::load(&ws.root)?;
                 if let Some(fingerprint) = self.progress_fingerprint(ws, &mut progress, &mut progress_available, &mut fingerprints)? {
