@@ -247,3 +247,5 @@ Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are foun
 … {n} newer
 Show {n} more
 Show fewer
+Set up the Rust toolchain
+rustup is on this computer. Run `rustup default stable` in a terminal.
