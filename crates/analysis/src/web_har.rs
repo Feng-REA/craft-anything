@@ -462,7 +462,8 @@ fn body_outline(
 fn holds_credential(v: &str) -> bool {
     let v = v.trim();
     let scheme = v.split_once(char::is_whitespace).map(|(s, rest)| (s.to_ascii_lowercase(), rest.trim()));
-    matches!(scheme, Some((s, rest)) if (s == "bearer" || s == "basic") && !rest.is_empty()) || v.split_whitespace().any(crate::standin::looks_secret)
+    matches!(scheme, Some((s, rest)) if (s == "bearer" || s == "basic") && !rest.is_empty())
+        || v.split(|c: char| !crate::standin::is_token_char(c) || matches!(c, '/' | '=')).any(crate::standin::looks_secret)
 }
 
 fn headers_view(h: &[(String, String)], pointer: &str, red: &mut Redactor) -> Vec<Value> {
@@ -858,15 +859,16 @@ mod tests {
            "request":{"method":"GET","url":"https://api.example.test/x","headers":[
              {"name":"X-Auth","value":"Bearer abc123"},{"name":"X-Proxy","value":"basic dXNlcjpwdw=="},
              {"name":"X-Upstream","value":"Bearer abc123"},{"name":"X-Api-Token","value":"plain"},{"name":"X-Forward","value":"ghp_abcdefghijklmnop"},
+             {"name":"X-Quoted","value":"\"ghp_abcdefghijklmnop\""},{"name":"X-Pair","value":"key=ghp_abcdefghijklmnop"},
              {"name":"X-Trace","value":"trace-1"}]},
            "response":{"status":200,"headers":[],"content":{"size":0,"mimeType":""}},"timings":{}}]}}"#;
         let v = inspect_har(har.as_bytes(), &HarOptions { limit: 50, max_entries: 1000, ..Default::default() }).unwrap();
         let headers = &v["entries"][0]["request_headers"];
-        for i in 0..5 {
+        for i in 0..7 {
             assert_eq!(headers[i]["value"], Value::Null, "header {i} kept");
             assert_eq!(headers[i]["redacted"], "auth-header");
         }
-        assert_eq!(headers[5]["value"], "trace-1");
+        assert_eq!(headers[7]["value"], "trace-1");
     }
 
     #[test]
