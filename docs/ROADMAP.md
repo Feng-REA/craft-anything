@@ -4894,6 +4894,12 @@ Owner: open · Status: in progress
       binaries were affected. `_$s7Testing3TagVSeAAMcMK` is `metadata instantiation cache for
       protocol conformance descriptor for Testing.Tag : Swift.Decodable in Testing`.
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-metadata-kinds
+- [x] Swift metadata names of newer compilers decode. Swift 6.4 writes `Md` and `MR` for each type a
+      program looks up by name, where older compilers wrote `MD`, and `MXM`, `MXE` and `MXX` for the
+      module, extension or function a type is declared in; all were reported invalid. In a small
+      program they were 74 of its 995 names. `_$s5shelf3BoxCySiGMR` is `mangled name ref for type
+      metadata for shelf.Box<Swift.Int>`.
+      — claimed: haranishi, branch bugfix/r3.12-swift-metadata-names
 - [x] Swift built-in types decode. The demangler knew only BridgeObject, NativeObject,
       UnknownObject, RawPointer, SILToken, Word, UnsafeValueBuffer, Int and FPIEEE, so Vec
       vectors and the remaining compiler built-ins were reported invalid ("unsupported
