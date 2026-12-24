@@ -40,6 +40,8 @@ pub(crate) struct ConversationJobs {
     /// A finished run's saved feed already includes these, but usage and completion still
     /// belong to the next poll. Synthetic queued-start failures never enter this list.
     bookkeeping: Vec<(PathBuf, RunEvent)>,
+    /// Cached project purpose by workspace root so approval cards don't re-read `project.toml` every frame.
+    project_purposes: std::collections::BTreeMap<PathBuf, craft_anything_engine::project::Purpose>,
 }
 
 struct QueuedUser {
@@ -169,7 +171,8 @@ impl CraftApp {
         // The person's own project keeps its folder's name; anything else is named for what's made.
         let own = draft.folder.as_deref().and_then(Path::file_name).filter(|_| draft.mine);
         let name = own.map_or_else(|| suggest_name(&request, &target), |n| n.to_string_lossy().into_owned());
-        let (projects_dir, budget, generate) = (self.settings.projects_dir(), self.settings.assets.budget(), game && draft.generate_assets);
+        let (projects_dir, budget, generate, purpose) =
+            (self.settings.projects_dir(), self.settings.assets.budget(), game && draft.generate_assets, self.state.purpose);
         let build_budget = self.settings.build.spending_limit();
         // The folder, its records and copies of the pictures are written on a worker (a slow or
         // network drive must not freeze the window); `created` starts the build.
@@ -192,6 +195,12 @@ impl CraftApp {
                 None => Workspace::create_with(&projects_dir, &name, &request, target, fill),
             };
             let ws = created.map_err(|e| e.for_people())?;
+            if !attached {
+                let inv_dir = ws.investigation_dir();
+                if !inv_dir.join("project.toml").exists() {
+                    craft_anything_engine::project::Project::create(&inv_dir, &ws.manifest.name, purpose).map_err(|e| e.for_people())?;
+                }
+            }
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);
             let feed = if attached { feed::for_display_with(&ws, delivery_notice) } else { Vec::new() };
             Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached, feed })
@@ -201,6 +210,7 @@ impl CraftApp {
     /// A project from [`Self::start_make`] was made: its build starts.
     pub(crate) fn created(&mut self, ws: Workspace, request: String, backend: String, pictures: Option<String>, attached: bool, saved_feed: Vec<FeedItem>) {
         self.conversation_jobs.reading = None;
+        self.conversation_jobs.project_purposes.remove(&ws.root);
         if let Some(e) = pictures {
             self.toast(format!("{} {}", tr("Couldn't add the pictures:"), e), true);
         }
@@ -330,6 +340,7 @@ impl CraftApp {
             // The accepted run or queue now owns the local message. Its next snapshot or
             // queued overlay supplies that row, so retire the previous unsaved boundary.
             self.conversation_jobs.reading = None;
+            self.conversation_jobs.project_purposes.remove(&ws.root);
             self.read_conversation(&ws);
         }
         self.refresh_projects();
@@ -364,6 +375,7 @@ impl CraftApp {
             }
             (self.state.project_input, self.state.project_attachments) = self.state.unsent.remove(&ws.root).unwrap_or_default();
             self.preview = None;
+            self.conversation_jobs.project_purposes.remove(&ws.root);
             self.read_conversation(&ws);
             self.load_asked(&ws);
         }
@@ -450,6 +462,23 @@ impl CraftApp {
                 self.pausing.insert(root);
             }
             Stopped::Nothing => {}
+        }
+    }
+
+    /// Read and cache the open project's stated purpose from its investigation `project.toml`.
+    fn open_project_purpose(&mut self) -> craft_anything_engine::project::Purpose {
+        let Some(ws) = &self.workspace else {
+            return craft_anything_engine::project::Purpose::default();
+        };
+        if let Some(&purpose) = self.conversation_jobs.project_purposes.get(&ws.root) {
+            return purpose;
+        }
+        match craft_anything_engine::project::Project::open(&ws.investigation_dir()) {
+            Ok(project) => {
+                self.conversation_jobs.project_purposes.insert(ws.root.clone(), project.meta.purpose);
+                project.meta.purpose
+            }
+            Err(_) => craft_anything_engine::project::Purpose::default(),
         }
     }
 
@@ -2537,6 +2566,15 @@ fn ask_card(app: &mut CraftApp, ui: &mut Ui, r: &Request, answered: Option<&str>
             ui.disable();
         }
         if approval {
+            if crate::approvals::is_publish(r.action.as_deref()) {
+                let purpose = app.open_project_purpose();
+                ui.label(
+                    RichText::new(trf("Project purpose (your word): {purpose}", &[("purpose", &tr(crate::state::purpose_label(purpose)))]))
+                        .color(t.text_dim)
+                        .size(theme::CAPTION),
+                );
+                ui.add_space(theme::space::XS);
+            }
             ui.label(
                 RichText::new(tr("This is outside what the builder may do on its own. Nothing happens until you say so."))
                     .color(t.text_faint)
@@ -5161,6 +5199,51 @@ mod tests {
         assert!(saved.generate_assets, "the saved asset setting is kept");
         assert_eq!(saved.stack, "Godot", "the saved stack is kept");
         app.runs.stop_all();
+    }
+
+    #[test]
+    fn publish_approval_card_shows_project_purpose_without_altering_authorization() {
+        use craft_anything_engine::project::{Project, Purpose};
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "pub", "Publish test", TargetRef::Website { url: "https://example.com".into() }).unwrap();
+        Project::create(&ws.investigation_dir(), &ws.manifest.name, Purpose::Education).unwrap();
+
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.workspace = Some(ws);
+        let req = Request {
+            id: "req-pub-1".into(),
+            kind: RequestKind::Approval,
+            title: "Run `npm publish`".into(),
+            detail: String::new(),
+            choices: Vec::new(),
+            allow_text: false,
+            action: Some("publish".into()),
+            created_ms: 0,
+        };
+        let mut ready = false;
+        let mut h = Harness::builder().with_size(egui::vec2(640.0, 600.0)).build_ui_state(
+            move |ui, (app, req, answer): &mut (CraftApp, Request, Option<Option<bool>>)| {
+                if !ready {
+                    CraftApp::setup_context(ui.ctx());
+                    ready = true;
+                    return;
+                }
+                if let Some((_id, ans, _label)) = ask_card(app, ui, req, None) {
+                    *answer = Some(ans.allow);
+                }
+            },
+            (app, req, None),
+        );
+        h.run();
+        h.get_by_label("Project purpose (your word): I'm learning how things work");
+        h.get_by_label("Allow once");
+        h.get_by_label("Always for this project");
+        h.get_by_label("Don't allow").click();
+        h.run();
+        assert_eq!(h.state().2, Some(Some(false)));
     }
 }
 

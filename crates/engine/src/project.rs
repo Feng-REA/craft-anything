@@ -51,8 +51,10 @@ pub fn read_project_meta(text: &str) -> Result<ProjectMeta, ToolError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Purpose {
-    /// My own software, or software I'm allowed to examine.
+    /// Not yet stated (skipped setup, or a project made before purpose was recorded).
     #[default]
+    Unknown,
+    /// My own software, or software I'm allowed to examine.
     OwnOrAuthorized,
     /// Making something work with something else.
     Interoperability,
@@ -301,7 +303,7 @@ mod tests {
         let v1 = "name = \"t\"\npurpose = \"education\"\nformat_version = 1\nallowed_tools = [\"run_program\"]\n";
         let meta = read_project_meta(v1).unwrap();
         assert_eq!((meta.format_version, meta.purpose, meta.allowed_tools.len()), (1, Purpose::Education, 1));
-        assert_eq!(read_project_meta("name = \"t\"\nformat_version = 1\n").unwrap().purpose, Purpose::OwnOrAuthorized);
+        assert_eq!(read_project_meta("name = \"t\"\nformat_version = 1\n").unwrap().purpose, Purpose::Unknown);
 
         let newer = read_project_meta("name = \"t\"\nformat_version = 2\n").unwrap_err();
         assert_eq!(newer.code, ErrorCode::NotSupported);
@@ -352,5 +354,18 @@ mod tests {
         assert_eq!(p.load_evidence(&ev.id).unwrap_err().code, ErrorCode::EvidenceHashMismatch);
         let reopened = Project::open(&p.root).unwrap();
         assert_eq!(reopened.meta.purpose, Purpose::Education);
+    }
+
+    #[test]
+    fn skipped_and_legacy_project_purpose_is_unknown() {
+        assert_eq!(Purpose::default(), Purpose::Unknown);
+        let legacy = read_project_meta("name = \"t\"\nformat_version = 1\n").unwrap();
+        assert_eq!(legacy.purpose, Purpose::Unknown);
+
+        let dir = tempfile::tempdir().unwrap();
+        let created = Project::create(&dir.path().join("skipped.cany"), "s", Purpose::default()).unwrap();
+        assert_eq!(created.meta.purpose, Purpose::Unknown);
+        let reopened = Project::open(&created.root).unwrap();
+        assert_eq!(reopened.meta.purpose, Purpose::Unknown);
     }
 }

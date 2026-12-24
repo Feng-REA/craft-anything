@@ -460,6 +460,7 @@ fn purpose(app: &mut CraftApp, ui: &mut Ui, width: f32) {
 fn purpose_icon(p: craft_anything_engine::project::Purpose) -> &'static str {
     use craft_anything_engine::project::Purpose::*;
     match p {
+        Unknown => "circle-help",
         OwnOrAuthorized => "user",
         Education => "graduation-cap",
         Interoperability => "link",

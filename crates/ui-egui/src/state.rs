@@ -706,7 +706,7 @@ impl Default for UiState {
             detect_tab: None,
             screen: Screen::Home,
             first_run: FirstRunStep::Welcome,
-            purpose: Purpose::OwnOrAuthorized,
+            purpose: Purpose::default(),
             backend: None,
             explain_new: true,
             chat: Vec::new(),
@@ -764,6 +764,14 @@ pub fn purposes() -> [(Purpose, &'static str, &'static str); 5] {
         (Purpose::Security, "I'm checking whether it's safe", "Security research on software I'm allowed to examine."),
         (Purpose::Preservation, "I'm keeping old software alive", "Preserving software that's no longer supported."),
     ]
+}
+
+/// Plain-words label for any `Purpose`, including `Unknown`.
+pub fn purpose_label(p: Purpose) -> &'static str {
+    match p {
+        Purpose::Unknown => "Unknown",
+        _ => purposes().into_iter().find(|(k, _, _)| *k == p).map_or("Unknown", |(_, label, _)| label),
+    }
 }
 
 #[cfg(test)]
