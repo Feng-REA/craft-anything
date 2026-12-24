@@ -1730,6 +1730,14 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     }
 }
 
+/// What was kept of an output stream for the log: its start and, when it was longer than its cap,
+/// its end, where a program says why it stopped. Once the end is full, what came between them is
+/// gone; until then it goes on where the start stops, which may be in the middle of a line.
+fn kept_output(start: &[u8], end: &[u8]) -> Vec<u8> {
+    let gap: &[u8] = if end.len() < craft_anything_platform::process::TAIL_KEEP { b"" } else { b"\n[... output left out here ...]\n" };
+    [start, gap, end].concat()
+}
+
 /// What's needed to explain a failed CLI run: the command with the person's message left out, and
 /// where to write the log.
 struct FailureContext {
@@ -1797,8 +1805,8 @@ impl FailureContext {
             cwd: self.cwd.clone(),
             exit_code: out.and_then(|o| o.code),
             duration: out.map(|o| o.duration),
-            stdout: out.map(|o| o.stdout.clone()).unwrap_or_default(),
-            stderr: out.map(|o| o.stderr.clone()).unwrap_or_default(),
+            stdout: out.map(|o| kept_output(&o.stdout, &o.stdout_tail)).unwrap_or_default(),
+            stderr: out.map(|o| kept_output(&o.stderr, &o.stderr_tail)).unwrap_or_default(),
         };
         match crate::failure_log::write(dir, &report) {
             Ok(path) => {
@@ -3189,6 +3197,25 @@ mod tests {
         assert!(message.contains("github.com is a git server"), "{message}");
         let help = remediation.unwrap();
         assert!(help.contains("exec request failed on channel 0"), "{help}");
+    }
+
+    /// The log is where to look once the error on screen isn't enough, and the reason a long run
+    /// stopped is in the last lines it printed. A line is only broken up where some of it is gone.
+    #[test]
+    fn a_failure_log_holds_the_end_of_an_output_longer_than_its_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = format!("{}\nthe last event\n", "x".repeat(craft_anything_platform::process::TAIL_KEEP));
+        let out = craft_anything_platform::Output {
+            stdout: b"the first event".to_vec(),
+            stdout_tail: full.into_bytes(),
+            ..failed_with_tail(1, "a warning\nwhy it", " stopped\n")
+        };
+        let log = context(None, Some(dir.path().to_path_buf())).save("claude-code", Some(&out), None).0.unwrap();
+        let text = std::fs::read_to_string(log).unwrap();
+        assert!(text.contains("a warning\nwhy it stopped\n"), "nothing is missing from the errors:\n{text}");
+        let line_of = |said: &str| text.lines().position(|l| l.contains(said)).unwrap_or_else(|| panic!("no {said:?} in the log"));
+        assert!(line_of("the first event") + 1 < line_of("xxx"), "the gap is marked between them");
+        assert!(line_of("xxx") < line_of("the last event"));
     }
 
     #[test]
