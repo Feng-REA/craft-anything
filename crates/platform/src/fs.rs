@@ -69,6 +69,40 @@ pub fn open_lock_file(path: &Path, create: bool) -> Result<std::fs::File, ToolEr
     Ok(file)
 }
 
+/// An exclusive OS lock taken by [`lock_exclusive`]; released when dropped, or by the system when
+/// the process ends, however it ends.
+#[derive(Debug)]
+pub struct HeldLock {
+    _file: std::fs::File,
+}
+
+/// How long a waiter for [`lock_exclusive`] sleeps between tries.
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Take an exclusive OS lock on the lock file at `path` (created owner-only if missing, never
+/// through a link; its folder must exist), held until the returned guard is dropped. Another
+/// process or handle holding it is waited for at most `wait`, then this fails with a plain
+/// `TimedOut` error naming the file; `cancel` is checked between tries. Use it to make a
+/// read, change and replace of a file shared between processes one step.
+pub fn lock_exclusive(path: &Path, wait: std::time::Duration, cancel: Option<&crate::cancel::CancelToken>) -> Result<HeldLock, ToolError> {
+    let file = open_lock_file(path, true)?;
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
+        match file.try_lock() {
+            Ok(()) => return Ok(HeldLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => std::thread::sleep(LOCK_POLL),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ToolError::new(ErrorCode::TimedOut, format!("{} stayed locked by another program for {} s.", path.display(), wait.as_secs_f32()))
+                    .with_remediation("Another Craft Anything window, CLI or run is writing the same file. Try again in a moment; nothing was changed."));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(ToolError::io(path.display(), e)),
+        }
+    }
+}
+
 /// Chunk size for bounded file reads so growth stays predictable without a giant stack buffer.
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -158,6 +192,34 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
 /// configuration files that may hold paths or tokens, and for the key fallback file.
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
     write_impl(path, bytes, true)
+}
+
+/// Symbolic links followed by [`follow_links`] before it gives up, as many as Linux follows.
+const MAX_LINKS: usize = 40;
+
+/// The file a write to `path` should replace: `path` itself, or what it leads to when it is a
+/// symbolic link (through a chain of them, and whether or not that file exists yet). The atomic
+/// writes replace a link rather than follow it, so a writer of a config file that people keep as
+/// a link (into a dotfiles folder, say) passes them this. Other callers must not: replacing or
+/// refusing a link can be what keeps them from writing outside their own folder.
+pub fn follow_links(path: &Path) -> Result<std::path::PathBuf, ToolError> {
+    let mut at = path.to_path_buf();
+    for _ in 0..=MAX_LINKS {
+        match std::fs::symlink_metadata(&at) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let to = std::fs::read_link(&at).map_err(|e| ToolError::io(at.display(), e))?;
+                // A relative target starts at the link's folder; an absolute one replaces it.
+                at = match at.parent() {
+                    Some(dir) => dir.join(to),
+                    None => to,
+                };
+            }
+            Ok(_) => return Ok(at),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(at),
+            Err(e) => return Err(ToolError::io(at.display(), e)),
+        }
+    }
+    Err(ToolError::io(path.display(), std::io::Error::other("too many levels of symbolic links")))
 }
 
 /// Restrict an existing, caller-selected private-data directory to its owner (0700 on Unix).
@@ -330,6 +392,26 @@ mod tests {
     }
 
     #[test]
+    fn an_exclusive_lock_waits_a_bounded_time_and_stops_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml.lock");
+        let other = open_lock_file(&path, true).unwrap();
+        other.try_lock().unwrap();
+        let started = std::time::Instant::now();
+        let e = lock_exclusive(&path, std::time::Duration::from_millis(50), None).unwrap_err();
+        assert_eq!(e.code, ErrorCode::TimedOut, "{e:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let cancel = crate::cancel::CancelToken::default();
+        cancel.cancel();
+        assert_eq!(lock_exclusive(&path, std::time::Duration::from_secs(60), Some(&cancel)).unwrap_err().code, ErrorCode::Cancelled);
+        drop(other);
+        let held = lock_exclusive(&path, std::time::Duration::ZERO, None).unwrap();
+        assert!(lock_exclusive(&path, std::time::Duration::ZERO, None).is_err(), "a second handle in one process is refused too");
+        drop(held);
+        lock_exclusive(&path, std::time::Duration::ZERO, None).unwrap();
+    }
+
+    #[test]
     fn a_clone_probe_leaves_nothing_behind() {
         let dir = tempfile::tempdir().unwrap();
         clones_in(dir.path());
@@ -391,6 +473,30 @@ mod tests {
             assert_eq!(temporary, dir.path().join(format!(".craft-anything.tmp-{}-{}", std::process::id(), next_counter - 1)));
             assert_eq!(file.metadata().unwrap().len(), 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follow_links_finds_the_file_behind_a_chain_of_links() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let away = dir.path().join("away");
+        std::fs::create_dir(&away).unwrap();
+        let file = away.join("config");
+        assert_eq!(follow_links(&file).unwrap(), file, "nothing there yet");
+        let (first, second) = (dir.path().join("first"), away.join("second"));
+        symlink("away/second", &first).unwrap();
+        symlink("config", &second).unwrap();
+        assert_eq!(follow_links(&first).unwrap(), file, "the last link has no file yet");
+        std::fs::write(&file, "old").unwrap();
+        write_atomic(&follow_links(&first).unwrap(), b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(std::fs::read_link(&first).unwrap(), Path::new("away/second"));
+        assert_eq!(std::fs::read_link(&second).unwrap(), Path::new("config"));
+        let round = dir.path().join("round");
+        symlink("round", &round).unwrap();
+        assert!(follow_links(&round).is_err());
     }
 
     #[test]

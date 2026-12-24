@@ -199,7 +199,9 @@ and releasing a shared ephemeral port.
 **A click aimed where a control was.** A UI test cleared a message by changing the app's state and
 clicked Test at once; the message's going had moved the form, so the click landed where the button
 had been and nothing ran, which looked like a worker too slow for `wait`. After changing state
-that moves the layout, run a frame or two before clicking.
+that moves the layout, run a frame or two before clicking. A background job moves it too (a project's
+facts arriving moved "Open in the workbench" 122 px), and on a busy machine it can finish after any
+fixed number of frames: wait for the jobs to finish (`settle` in the smoke tests), not for frames.
 
 **Fixtures that leak into each other.** A "nothing here" path sat beside a fake game folder in the
 same temp directory, and game detection walked up and found the game. Give each case its own
@@ -357,6 +359,13 @@ browser outlived the CLI (the job isn't killed when closed) and held the shell's
 the command hung and old browsers piled up. Start programs that hand off with `.hands_off()`, and
 after a live run check that the command returned and nothing it started is still running.
 
+**A started program held our caller's pipe whatever its stdio was.** On Windows, std starts every
+child with handle inheritance on and no handle list, so the child inherits every inheritable
+handle we hold, including the output pipes our caller gave us, even when its own stdio is null or a
+log file; `project_play` left a game running and the CLI's command didn't return until it closed
+(#207). The CLI and the desktop app clear the inherit flag on their standard handles at start
+(`win_handles`); std still gives a child meant to share our output its own copy.
+
 **A live browser test that died on a line about crashpad.** On Ubuntu with
 `kernel.apparmor_restrict_unprivileged_userns=1`, a Chromium that has no AppArmor profile (Playwright's
 copy, Chrome for Testing) can't build its sandbox and exits at once; the only stderr line we kept was a
@@ -365,6 +374,12 @@ harmless crashpad warning (`cpufreq/scaling_max_freq`), so all five live sign-in
 `CRAFT_ANYTHING_TEST_CHROMIUM` at a throwaway wrapper in `/tmp` that adds `--no-sandbox`, only for a browser
 that visits a server on 127.0.0.1. A helper that connects the moment the debugging port file appears must
 also wait for the first page target (`first_page`): it raced the browser's own start.
+
+**"The first page the browser lists" isn't a fixed tab.** `/json/list` puts the page that was active
+last first, so a tool that took the first page read Edge's new-tab page as the site the step before had
+opened, and a project's original capture was that new-tab page (#3151). Once a tool has loaded a page,
+the tools after it look up that tab by its target id (`SiteBrowser::opened_tab`, as `own_tab` does in
+the person's browser), and a capture checks the page is not one of the browser's own.
 
 **A separate config folder hides the agent's own settings.** To keep a live run from touching the
 real `config.toml`, `XDG_CONFIG_HOME` was pointed at a scratch folder; the agent CLI we start reads
@@ -455,6 +470,12 @@ with $35 left of its daily limit was refused with 402 before the model ran (#121
 bills or reserves by a request's limits, find out what it assumes when one is missing; when it says
 what it can afford, ask again within that.
 
+**Our own words in an error are read as the service's.** A `ToolError` from `http::status_error`
+reads "<label> answered <status>: <what the service said>", so reading the most a service takes
+from it as "the largest number below what we sent" read the status, 400, as that most when the
+service named none (R5.3). Read a number from the service's own words, after the prefix, and only
+a standalone one: digits in a model's name ("gpt-4o-2024-08-06") or a size ("32k") aren't one.
+
 **A router that picks the provider for you.** OpenRouter sends each request to one of several
 upstream providers, and a provider without tool calling answered 400 "Provider returned error"
 (#369), which said nothing the person could act on. For a service that routes, say in the request
@@ -514,11 +535,26 @@ upstream #10687). Our `[patch]` of wgpu-hal probes the compiler (`vendor/wgpu-ha
 The advice on a lost device named `CRAFT_ANYTHING_RENDERER`, which only Windows reads: check that
 advice names only settings the platform actually reads. Not run on the reporter's Mac.
 
+**Indirect-call validation compute shaders failing on older Intel Macs.** `egui-wgpu` uses
+`wgpu::InstanceFlags::from_build_config()`, which turns on `VALIDATION_INDIRECT_CALL` even in
+release builds. `wgpu-core` then compiles internal indirect-validation compute pipelines at device
+creation; on older Intel Macs the Metal compiler aborts with `Compiler encountered an internal
+error` and loses the device before the window opens (#2752). Turn off wgpu features the app never
+uses rather than paying for them at device creation (`egui-wgpu` only draws indexed triangles), and
+apply `.with_env()` afterwards so `WGPU_VALIDATION_INDIRECT_CALL=1` still opts back in. Not run on
+the reporter's Mac.
+
 **A Mac app that couldn't find Claude Code, and offered a GitHub key instead.** An app opened from
 the Dock gets the system's short `PATH`, not the shell's, so `claude` in `~/.local/bin` wasn't
 found; "Built by" then fell back to "Claude Code on github.com-work", an `~/.ssh/config` alias
 for a second GitHub key, read as a computer to build on. Look programs up and start them with
 `which::search_path` (`Process` and `Launch` do), and leave git servers out of SSH hosts.
+
+**A folder name that stopped meaning one product.** Any file under a folder named `claude.app`
+was taken for the Claude desktop app. Claude Code 2.1.349's macOS installer began keeping each
+version in its own `claude.app` (`versions/bundles/<version>@<hash>/claude.app`) and linking
+`~/.local/bin/claude` there, so every Claude Code install was refused as the desktop app (#3046).
+A check by name needs the surrounding folders too, and a test with the other product's real path.
 
 **Found on Windows, but "isn't on your PATH" when run.** npm installs Gemini CLI, Codex and often
 Claude Code as `gemini.cmd`-style shims; `which` finds them through `PATHEXT`, but Rust starts
@@ -581,6 +617,16 @@ reads files itself (`pending`, `secrets`, `layers`, `locks`, `tools --check`…)
 at the wrong tree (the cargo commands `ci` runs use the folder they're started in). Give every
 worktree its own `CARGO_TARGET_DIR`, and rebuild `xtask` (or delete it from `target/`) after
 sharing one.
+
+**A window moved from outside waits for its program.** A helper lowered each new window of a
+check's program to the bottom, and the window still sat on top for half a second: `SetWindowPos`
+on another program's window waits for that program's UI thread, which was busy starting its
+graphics device while the window already showed. The PowerShell steps around it hid this at first
+(`Get-Process` takes half a second the first time; the console reader's `ReadLineAsync` blocks in
+Windows PowerShell). Time a helper against the real program with a timeline, not a start-to-end
+check; queue moves of another program's window (`SWP_ASYNCWINDOWPOS`) and act on a window whose
+program answers (the person's) when it can't wait; keep a helper's work in compiled code once it's
+ready.
 
 **A helper stopped only by a destructor.** The keep-awake helper was stopped when its guard was
 dropped; closing the desktop app during a build ended the process without dropping it, and the
@@ -808,6 +854,12 @@ an installed app. When a reader takes literal values, anything that may add or r
 (spreads, computed keys, later writes) makes the result unknown, never the default; and check new
 readers on real, minified inputs, not only on the shapes the tests were written for.
 
+**A link that a screen reader heard as plain text.** The shared link widget was a clickable
+`Label`, so its role was text (#2813); egui's own `Link` fixed that only where labels can't be
+selected, because egui's text selection sets a selectable link's role back to text. Turn label
+selection off around a link, and check roles in the accessibility tree on a screen where text is
+selectable, not only on one where it isn't.
+
 **A naming scheme that clients can't accept.** Dotted tool ids (`web.page.capture`) were decided
 before checking that MCP clients and model APIs allow only `[A-Za-z0-9_-]` in tool names. Check
 external constraints (protocols, APIs, file systems) before fixing a public contract.
@@ -849,6 +901,12 @@ can hold shutdown behind a tool for hours. Try it once; if busy, durably defer o
 and recover them at startup against the latest committed AI table, rather than racing a live writer.
 After a successful full exit save, discard an older deferred snapshot so startup cannot replay it
 over the newer app settings.
+Across processes no session guard helps: the app, the CLI and runs each saved their whole copy of
+config.toml, so two saves at once lost one, and an older build could replace a newer version
+(#2812). Every save now holds `config.toml.lock` from reading to replacing, reads the file again
+inside it and writes only what its copy changed since it was read or saved (`Settings::saved`), so
+the app's worker can let the session go before waiting on it. A file other programs write is
+merged under an OS lock, never replaced from a copy read earlier.
 
 **Preflight checked a different transport.** An explicit OpenCode selection bypassed ACP, but
 builder preflight still checked ACP's helper and the native adapter never supplied the MCP server.
@@ -904,7 +962,20 @@ or a target triple). Read the tables the host selects as well as `[dependencies]
 ones for another target out so their libraries aren't taken for installed. `target_env` can be
 the empty string (macOS, for one), and `target_abi` names the ABI (`""` on most targets, `eabihf`
 or `eabi` on embedded ones, `macabi` for Mac Catalyst); read both as known keys so an ABI-gated
-library counts.
+library counts. A literal target triple is the one Cargo builds for, not one rebuilt from the
+host's parts: on `x86_64-unknown-linux-gnu`, `gnueabi` is another target. Keep Cargo's `TARGET`
+from a build script and compare it exactly; a near miss would count another target's library as
+installed.
+
+**A Cargo binary layout the program picker didn't read.** The picker knew `[[bin]]` and
+`src/main.rs` but not Cargo's `src/bin/*.rs` or `src/bin/*/main.rs` discovery. With a shared
+target directory the unnamed fallback only looks inside the app, so a `src/bin`-only app had no
+program to start. Read the layout Cargo does, and stop at `autobins = false`; a manifest field
+that turns discovery off must turn it off in the picker too, while an explicit `[[bin]]` still
+counts. A bounded `src/bin` read must report when it stopped early or an entry failed: when none
+of the names it read has a build, the project's own target folder may hold the program whose name
+it didn't read. A workspace member glob or member manifest must report a failed read too: an
+unread member list leaves the names incomplete, so the own-target fallback still applies.
 
 **More than one way to build the engine.** The CLI's `commands` listing built its own engine
 from default settings, so it missed the plugins (and the person's settings) every other command
@@ -918,6 +989,13 @@ a note, a log line), and test the success path end to end, not just the picking.
 The fix then made the check create `checks/round-N/routes/` first, which made `round-N` exist, and
 `web_site_capture` (which refuses an existing folder) stopped the run. Create a tool's output parent
 right before that tool runs, never a folder that another tool must create itself.
+
+**A column as wide as its longest translation.** A Settings row's title sat in a left-to-right
+layout, where an egui label doesn't wrap, so a long title widened its 280-point column and the
+controls beside it moved with the language: 128 points further right in Georgian (#2857). The
+drop-downs also grew with their selected text. A label in a column of fixed width gets `.wrap()`
+(or `.truncate()`), a drop-down goes through `widgets::combo`, and a layout test compares rects
+across every catalog, not only English and one other.
 
 **A size measured after drawing, used a frame late.** The prompt box's height was measured each
 frame and used to size the feed on the next, so every time it grew or shrank one frame showed it
@@ -984,6 +1062,18 @@ sizes, and titles sat above the control's middle. Every control takes its height
 (which also clears a parent's text style), one-line fields through `widgets::field`, rows through
 `control_row`/`control_line`, and a link beside small text through `link_sized`. Measure the
 rendered pixels of a whole screen in both modes, not one control.
+It happened again on the project page (#2943): a build limit's name and egui's own drop-down sat
+in a wrapping row, which doesn't move a drop-down to the next line, and an action row took its
+whole label in some translations, so the side panel's cards ran past it. egui trims a right
+`Panel` that grew past its size from its left edge, so the feed was drawn over the panel's left
+edge rather than the panel being cut on the right. `tests/side_panel.rs` checks the panel in
+every language.
+
+**Reading a collapsing header's state from outside it.** egui makes a `CollapsingHeader`'s id
+inside a `ui.vertical` of its own, so `ui.make_persistent_id(salt)` beside it names a different
+id, and `CollapsingState::load` with it never finds the header open (#3104: the header's words
+stayed "Show {n} more" once it was open). To change the words with the state, keep the state
+yourself and pass it with `.open(Some(open))`, flipping it when `header_response.clicked()`.
 
 **Long content above a fixed prompt box.** Answers to questions were cards between the feed and
 the prompt box, sized to their text; the feed got what was left, so a long answer squeezed it and
@@ -1010,6 +1100,12 @@ the reference pictures and checked screenshot files on every repaint, and read t
 files on every frame a build event arrived; on a slow or network drive the window would freeze.
 Drawing reads only memory: anything from disk is read on a worker when something changes, and
 the screen shows the last result.
+
+**A saved status shown as the live one.** The Project screen reads the project from disk when a
+run starts and again when it ends. A follow-up to a Ready project kept that Ready in memory for
+the whole run, so the chip said Ready, all four stages said Done and the last run's plan said
+"Stopped here" while the builder worked (#3096). What a screen shows about a run that is going
+follows the run's own events; a saved status speaks only for a run that has ended.
 
 **A non-blocking read that falls back to defaults.** The app read the person's settings with
 `try_session().unwrap_or_default()` at startup, so a busy engine meant Clean room and no AI, and
@@ -1249,6 +1345,14 @@ spaces, a link swapped before a `cd`, ordinary separator deletes, a shell name a
 unexpanded `$VAR`/`%VAR%` target, a `CDPATH` assignment, an attached `&`, a grouped command, a
 relative delete after each mover, and each spelling of `cd` and of the delete command.
 
+**A lexical check on an untrusted path.** The asset tools checked a builder's `save_as` (and a
+picture to read) only with `resolve` and `inside`, which compare text: a link inside app/ led out
+of it, `Reference/x.png` reached the project's `reference/` on macOS and Windows, and Windows reads
+`reference./`, `x.png:stream` and `REFERE~1` as other spellings of a name. For a path a builder or
+agent gives, also compare real paths (`real_path`, `really_inside`), compare Craft Anything's own
+names ignoring case, and refuse parts that end in a dot or space, contain `:` or look like a short
+name, on every system.
+
 **A filter written for one kind of text, run on another.** The stand-in's secret scan was written for
 API answers, then also ran on recorded scripts: `this.token=t` became `[dropped]` and the scripts
 broke, and "Basic Membership" lost a word. It also tested whole tokens, so a secret inside a URL or
@@ -1300,8 +1404,32 @@ any session lock is held (`AiHub::ensure_session_id`), and test a restart keeps 
 
 ## Agent tooling
 
+**A tool that loosens what the person allows took any caller's word.** `project_approvals_set`
+refused an agent's loosening, but `project_inbox_answer`, `project_assets_budget` and
+`project_assets_allow` didn't, and a CLI a builder ran honoured `--allow-run`: a builder could
+approve its own publish, spend past its budget or run code without the person. A tool that
+changes what the person allows must check `ctx.caller` and let `Mcp` and `Agent` only tighten
+it; a CLI flag that grants consent must do nothing under `CRAFT_ANYTHING_AGENT`. Test both
+callers and the person.
+
 **Shared CLI efforts reached Claude unchanged.** Keep CLI-only levels available for agents, but
 normalize at the provider boundary; test serialized requests for known and unknown model families.
+
+**A coding agent's own CLI could leave its run's Clean room.** The app gave an agent's tool server
+the run's mode, but `CRAFT_ANYTHING_AGENT` only said "an agent", so the agent could run
+`craft-anything-cli --deep` itself (or `mcp --deep`) and read the original. A mode the person
+chose must travel with everything the agent can start: the variable carries the run's mode, the
+CLI decides it in one place (`cli_run_mode`), and an unknown value takes the strict side. Test
+the flag before and after the tool name, `mcp`, and an older app's value. This holds only for a
+CLI that reads the variable: an agent on another computer may find an older CLI there (releases
+up to 0.5.0 don't read it), and that one still takes `--deep`.
+
+**Two worktrees sharing one `CARGO_TARGET_DIR` gave a false compile error.** Both checkouts build
+the same crates under the same names, so the one that built last leaves its copy, and the other
+sees it as fresh: an import that exists in the source was "unresolved". Give each worktree its own
+target folder, or touch the crate's `lib.rs` after switching. A piped test run can also wait
+forever on Windows when the test leaves a helper process holding the pipe: send the output to a
+file and read that.
 
 **A sender could exceed its MCP receiver's target limit.** Bound the handoff to the receiver's
 accepted count and retain the active target; test the boundary, truncation order and remote mode.

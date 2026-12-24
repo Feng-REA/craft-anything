@@ -28,6 +28,9 @@ bitflags! {
         /// Its result carries content taken from the target (decompiled text, strings, bytes,
         /// rows, plist values): clients are told to treat it as untrusted data.
         const CARRIES_TARGET_CONTENT = 1 << 10;
+        /// Changes the project's saved entry or membership: its `craft.json`, or adds/removes its
+        /// folder. A project list must be read again, unlike a write inside the project.
+        const MUTATES_PROJECT = 1 << 11;
     }
 }
 
@@ -212,6 +215,34 @@ pub enum Caller {
 /// person (it can't loosen a project's approvals that way).
 pub const AGENT_ENV: &str = "CRAFT_ANYTHING_AGENT";
 
+/// [`AGENT_ENV`]'s value for a run in `deep` mode or in Clean room. The app sets it, so a CLI the
+/// agent runs knows which mode the person started the run in ([`cli_run_mode`]).
+pub fn agent_env_value(deep: bool) -> &'static str {
+    if deep { "deep" } else { "clean-room" }
+}
+
+/// The mode a `craft-anything-cli` run takes, and whether a `--deep` it was given was set aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CliRunMode {
+    /// `Session::deep_for_run`: None follows the saved settings.
+    pub deep_for_run: Option<bool>,
+    /// `--deep` was asked for but a coding agent runs this CLI in a Clean room run.
+    pub deep_refused: bool,
+}
+
+/// The mode for a CLI run. `asked` is `--deep` (`Some(true)`) or `--clean-room` (`Some(false)`);
+/// `agent` is [`AGENT_ENV`]'s value when a coding agent Craft Anything started runs this CLI.
+/// The person's own run takes what they asked. An agent's run takes the mode the app started it
+/// in, whatever the saved settings say: only a Deep run ([`agent_env_value`]) may go Deep, and any
+/// other value (Clean room, an older app's `1`, an empty one) keeps it in Clean room.
+pub fn cli_run_mode(agent: Option<&std::ffi::OsStr>, asked: Option<bool>) -> CliRunMode {
+    match agent {
+        None => CliRunMode { deep_for_run: asked, deep_refused: false },
+        Some(v) if v == agent_env_value(true) => CliRunMode { deep_for_run: Some(asked.unwrap_or(true)), deep_refused: false },
+        Some(_) => CliRunMode { deep_for_run: Some(false), deep_refused: asked == Some(true) },
+    }
+}
+
 /// Cooperative cancellation, shared with long-running work (it lives in `platform`, so the
 /// transports below the engine can take it too).
 pub use craft_anything_platform::cancel::CancelToken;
@@ -294,6 +325,71 @@ impl std::fmt::Debug for ToolSpec {
 impl ToolSpec {
     pub fn cli_name(&self) -> String {
         self.id.replace('_', "-")
+    }
+}
+
+/// Replace boolean schema nodes with equivalent object schemas.
+///
+/// `serde_json::Value` fields are emitted by schemars as the boolean schema `true`, which is valid
+/// JSON Schema but rejected by some strict MCP hosts. Walking schema positions only (not values
+/// inside `enum`, `const`, `default` or `examples`) preserves the schema's semantics.
+pub(crate) fn normalize_boolean_schemas(schema: &mut Value) {
+    match schema {
+        Value::Bool(true) => *schema = Value::Object(Default::default()),
+        Value::Bool(false) => *schema = serde_json::json!({"not": {}}),
+        Value::Array(items) => {
+            for item in items {
+                normalize_boolean_schemas(item);
+            }
+        }
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                match key.as_str() {
+                    "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                        if let Value::Object(entries) = child {
+                            for entry in entries.values_mut() {
+                                normalize_boolean_schemas(entry);
+                            }
+                        }
+                    }
+                    "dependencies" => {
+                        if let Value::Object(entries) = child {
+                            for entry in entries.values_mut() {
+                                if !entry.is_array() {
+                                    normalize_boolean_schemas(entry);
+                                }
+                            }
+                        }
+                    }
+                    "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                        if let Value::Array(items) = child {
+                            for item in items {
+                                normalize_boolean_schemas(item);
+                            }
+                        }
+                    }
+                    "items" => {
+                        if let Value::Array(items) = child {
+                            for item in items {
+                                normalize_boolean_schemas(item);
+                            }
+                        } else {
+                            normalize_boolean_schemas(child);
+                        }
+                    }
+                    "additionalProperties" | "unevaluatedProperties" => {
+                        if child.is_object() {
+                            normalize_boolean_schemas(child);
+                        }
+                    }
+                    "additionalItems" | "contains" | "propertyNames" | "not" | "if" | "then" | "else" | "unevaluatedItems" | "contentSchema" => {
+                        normalize_boolean_schemas(child);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -525,14 +621,13 @@ fn allows_string(schema: &Value, root: &Value, depth: usize, walk: &mut Walk) ->
     if own {
         return true;
     }
-    let alternatives = ["anyOf", "oneOf"];
-    if alternatives.iter().any(|key| {
-        schema.get(*key).and_then(Value::as_array).is_some_and(|branches| branches.iter().any(|branch| allows_string(branch, root, depth + 1, walk)))
-    }) {
+    let alternatives: Vec<&Vec<Value>> = ["anyOf", "oneOf"].iter().filter_map(|key| schema.get(*key).and_then(Value::as_array)).collect();
+    if alternatives.iter().any(|branches| branches.iter().any(|branch| allows_string(branch, root, depth + 1, walk))) {
         return true;
     }
-    // No `type`: the schema permits any JSON value, including text.
-    typed.is_none()
+    // No `type` and no alternatives: the schema permits any JSON value, including text. With
+    // alternatives, they alone say what is allowed (`anyOf: [integer, null]` takes no text).
+    typed.is_none() && alternatives.is_empty()
 }
 
 /// A JSON Pointer to the rejected value, without guessing when Serde cannot locate it.
@@ -568,6 +663,44 @@ mod parameter_tests {
         question: String,
         #[serde(default)]
         probes: Vec<String>,
+    }
+
+    #[test]
+    fn boolean_schema_nodes_are_normalized_for_strict_hosts() {
+        let mut raw = json!({
+            "properties": {"any": true, "never": false},
+            "additionalProperties": {"type": "array", "items": true},
+            "unevaluatedProperties": false,
+            "allOf": [false],
+            "enum": [true, false],
+            "default": false,
+            "$defs": {"Nested": {"not": false}}
+        });
+        normalize_boolean_schemas(&mut raw);
+        assert_eq!(raw["properties"]["any"], json!({}));
+        assert_eq!(raw["properties"]["never"], json!({"not": {}}));
+        assert_eq!(raw["allOf"][0], json!({"not": {}}));
+        assert_eq!(raw["additionalProperties"]["items"], json!({}));
+        assert_eq!(raw["unevaluatedProperties"], json!(false), "boolean values stay as APIs expect");
+        assert_eq!(raw["enum"], json!([true, false]));
+        assert_eq!(raw["default"], false);
+        assert_eq!(raw["$defs"]["Nested"]["not"], json!({"not": {}}));
+
+        let mut strict = json!({"type": "object", "additionalProperties": false});
+        normalize_boolean_schemas(&mut strict);
+        assert_eq!(strict["additionalProperties"], json!(false));
+
+        let mut dependencies = json!({
+            "dependencies": {
+                "legacy": ["a", "b"],
+                "schema": {"properties": {"y": true}},
+                "always": true
+            }
+        });
+        normalize_boolean_schemas(&mut dependencies);
+        assert_eq!(dependencies["dependencies"]["legacy"], json!(["a", "b"]));
+        assert_eq!(dependencies["dependencies"]["schema"]["properties"]["y"], json!({}));
+        assert_eq!(dependencies["dependencies"]["always"], json!({}));
     }
 
     #[test]
@@ -631,6 +764,18 @@ mod parameter_tests {
         let either = json!({"type": "object", "properties": {"maybe": {"type": ["null", "integer"]}, "or_text": {"type": ["integer", "string"]}}});
         let typed = params_as_schema(&either, json!({"maybe": "200", "or_text": "200"}));
         assert_eq!(typed, json!({"maybe": 200, "or_text": "200"}));
+
+        // Alternatives with no `type` beside them say what is allowed: a nullable integer written
+        // as `anyOf` (as hand-written and plugin schemas often are) takes the number, and one that
+        // also allows text, or allows anything, keeps the text.
+        let alternatives = json!({"type": "object", "properties": {
+            "nullable": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+            "one_of": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/Count"}]},
+            "or_text": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+            "or_any": {"anyOf": [{"type": "integer"}, {}]}
+        }, "$defs": {"Count": {"type": "integer"}}});
+        let typed = params_as_schema(&alternatives, json!({"nullable": "200", "one_of": "7", "or_text": "200", "or_any": "200"}));
+        assert_eq!(typed, json!({"nullable": 200, "one_of": 7, "or_text": "200", "or_any": "200"}));
     }
 
     #[test]

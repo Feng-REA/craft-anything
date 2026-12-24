@@ -81,7 +81,7 @@ fn chinese_startup_language_menu_and_saved_selection() {
         h.run_steps(3);
         assert_eq!(i18n::language(), other, "language choice at {choice_rect:?}");
         assert_eq!(h.state().settings.language, other);
-        let selected = h.state().engine.session().settings.clone();
+        let mut selected = h.state().engine.session().settings.clone();
         assert_eq!(selected.language, other, "the UI must propagate the choice to the engine session");
 
         // Verify the persisted settings representation and the next startup using only a
@@ -129,6 +129,7 @@ fn chinese_startup_language_menu_and_saved_selection() {
     for (code, native, label) in [
         ("de", "Deutsch", "Sprache"),
         ("fr", "Français", "Langue"),
+        ("it", "Italiano", "Lingua"),
         ("ja", "日本語", "言語"),
         ("ka", "ქართული", "ენა"),
         ("ko", "한국어", "언어"),
