@@ -299,24 +299,35 @@ fn a_jump_to_another_file_is_a_call() {
 
 #[test]
 fn a_call_in_an_object_file_for_windows_takes_its_arguments_as_there() {
-    // `ext` becomes a function of the C library, and `beta` stores what it had as a number:
-    // mov [rsp + 32], edi; nop
-    let mut bytes = coff(false);
-    for (old, new) in [(&b"ext\0"[..], &b"free"[..]), (&[0xbf, 4, 2, 0, 0], &[0x89, 0x7c, 0x24, 32, 0x90])] {
-        // The last one: the names of the sections end in `ext`, too.
-        let at = bytes.windows(old.len()).rposition(|w| w == old).unwrap();
-        bytes[at..at + old.len()].copy_from_slice(new);
-    }
-    let (img, p) = analyze(bytes);
-    for (name, call) in [("alpha", "free(rcx);"), ("beta", "free(rcx, rdx, r8, r9, edi);")] {
-        let f = p.function_by_name(name).unwrap();
-        let code = lift(&img, &p, f, &|_| None).text;
-        assert!(code.contains(call), "{name}: {code}");
-        let flow = def_use(&img, &p, f, 100, 100);
-        let defines = |kind| flow.nodes.iter().filter(|n| n.kind == kind).flat_map(|n| n.defines.clone()).collect::<Vec<_>>();
-        assert_eq!(defines("parameter"), ["rcx", "rdx", "r8", "r9"], "{name}");
-        // A call leaves `rdi` and `rsi` as they are.
-        assert!(defines("instruction").contains(&"r11".to_string()) && !defines("instruction").contains(&"rdi".to_string()), "{name}: {flow:?}");
+    // The other file's function may be one of the C library. `beta` stores an argument for it where it
+    // had a number: mov [rsp + 32], ebx; nop
+    for callee in ["ext", "free"] {
+        let mut bytes = coff(false);
+        let name = format!("{callee:\0<4}").into_bytes();
+        for (old, new) in [(&b"ext\0"[..], &name[..]), (&[0xbf, 4, 2, 0, 0], &[0x89, 0x5c, 0x24, 32, 0x90])] {
+            // The last one: the names of the sections end in `ext`, too.
+            let at = bytes.windows(old.len()).rposition(|w| w == old).unwrap();
+            bytes[at..at + old.len()].copy_from_slice(new);
+        }
+        let (img, p) = analyze(bytes);
+        for name in ["alpha", "beta"] {
+            let f = p.function_by_name(name).unwrap();
+            let code = lift(&img, &p, f, &|_| None).text;
+            let (_, call) = code.split_once(&format!("{callee}(")).unwrap();
+            let arguments: Vec<_> = call.split(')').next().unwrap().split(", ").filter(|a| !a.is_empty()).collect();
+            // Only from the four registers of Windows, and from the stack behind the room for those.
+            assert!(arguments.iter().all(|a| ["rcx", "rdx", "r8", "r9", "ebx"].contains(a)), "{name}: {code}");
+            if callee == "free" {
+                assert!(arguments.contains(&"rcx"), "{name}: {code}");
+            } else {
+                assert_eq!(arguments.contains(&"ebx"), name == "beta", "{name}: {code}");
+            }
+            let flow = def_use(&img, &p, f, 100, 100);
+            let defines = |kind| flow.nodes.iter().filter(|n| n.kind == kind).flat_map(|n| n.defines.clone()).collect::<Vec<_>>();
+            assert_eq!(defines("parameter"), ["rcx", "rdx", "r8", "r9"], "{name}");
+            // A call leaves `rdi` and `rsi` as they are.
+            assert!(defines("instruction").contains(&"r11".to_string()) && !defines("instruction").contains(&"rdi".to_string()), "{name}: {flow:?}");
+        }
     }
 }
 
@@ -391,10 +402,29 @@ fn a_file_with_more_relocations_than_we_read_has_no_complete_list() {
     }
 }
 
+/// The x86-64 sample as a Mach-O file, which keeps the addresses it was written with: `beta` is 2 bytes
+/// below the top of them, and starts with mov eax, [rdi + 8]; nop.
+fn macho_at_the_top() -> Vec<u8> {
+    let mut bytes = macho(false);
+    let code = &sample(false).0[1];
+    let at = bytes.windows(code.len()).position(|w| w == code).unwrap();
+    bytes[at..at + 4].copy_from_slice(&[0x8b, 0x47, 8, 0x90]);
+    // Its address: in the header of the second section, and in the symbol.
+    let section = 32 + 72 + 80 + 32;
+    let address = bytes[section..section + 8].to_vec();
+    let symbol = bytes.windows(8).rposition(|w| w == address).unwrap();
+    assert!(symbol > at);
+    for at in [section, symbol] {
+        bytes[at..at + 8].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+    }
+    bytes
+}
+
 #[test]
 fn damaged_object_files_never_panic() {
-    for (_, _, bytes) in samples() {
-        for damaged in mutations(&bytes) {
+    let whole = macho_at_the_top();
+    for bytes in samples().map(|(_, _, bytes)| bytes).iter().chain([&whole]) {
+        for damaged in mutations(bytes).into_iter().chain([bytes.clone()]) {
             if let Ok(img) = Image::parse(Arc::from(damaged)) {
                 let _ = Program::analyze(&img, &Limits::default(), &NoControl);
             }

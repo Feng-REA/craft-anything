@@ -160,7 +160,7 @@ impl Image {
         let fixups = self.bin.fixups_in(start, len);
         // An x86 instruction can have two numbers: the one of its memory operand, and an immediate behind it.
         let x86 = self.mode.and_then(|mode| displacement(mode, &self.read_linked(start, len)?));
-        let behind = x86.map(|(size, _)| start + size as u64);
+        let behind = x86.map(|(size, _)| start.saturating_add(size as u64));
         let operand = |f: &Fixup| behind.is_none_or(|behind| f.addr < behind);
         let immediate = |f: &Fixup| behind.is_none_or(|behind| f.end() > behind);
         // One that reaches from the first into the second is for neither.
