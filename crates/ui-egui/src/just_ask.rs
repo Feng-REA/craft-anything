@@ -145,10 +145,84 @@ impl CraftApp {
     }
 }
 
+/// Returns the text to send as a normal change request when a "Just ask" answer suggests a
+/// modification; `None` for informational answers or answers that say nothing needs to change.
+pub fn suggested_change(answer: &str) -> Option<String> {
+    let trimmed = answer.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const NEGATIONS: &[&str] = &[
+        "no change",
+        "no changes",
+        "nothing needs to change",
+        "nothing should change",
+        "nothing to change",
+        "don't need to change",
+        "do not need to change",
+        "doesn't need to change",
+        "does not need to change",
+        "without changing",
+    ];
+    const SUGGESTIONS: &[&str] = &[
+        "ask for it as a change",
+        "ask for this as a change",
+        "ask for that as a change",
+        "ask for a change",
+        "i'd change ",
+        "i would change ",
+        "we should change ",
+        "you should change ",
+        "you could change ",
+        "should be changed",
+        "needs to be changed",
+        "need to be changed",
+        "something should change",
+        "i'd update ",
+        "i would update ",
+        "we should update ",
+        "you should update ",
+        "should be updated",
+        "needs to be updated",
+        "i'd replace ",
+        "i would replace ",
+        "we should replace ",
+        "you should replace ",
+        "should be replaced",
+        "i'd fix ",
+        "i would fix ",
+        "we should fix ",
+        "you should fix ",
+        "should be fixed",
+        "needs to be fixed",
+        "i'd add ",
+        "i would add ",
+        "we should add ",
+        "you should add ",
+        "should be added",
+        "i'd remove ",
+        "i would remove ",
+        "we should remove ",
+        "you should remove ",
+        "should be removed",
+        "suggest changing",
+        "recommend changing",
+        "suggested change",
+        "recommended change",
+    ];
+    let has_suggestion = trimmed.split(['.', '!', '?', '\n']).any(|sentence| {
+        let lower = sentence.to_ascii_lowercase();
+        !NEGATIONS.iter().any(|neg| lower.contains(neg)) && SUGGESTIONS.iter().any(|pat| lower.contains(pat))
+    });
+    has_suggestion.then(|| trimmed.to_string())
+}
+
 /// One question in the conversation: a line that folds its answer away. A long answer is read by
-/// scrolling the conversation, so it never pushes the prompt box off the screen.
-pub fn card(ui: &mut Ui, a: &mut Asked, glossary: bool) {
+/// scrolling the conversation, so it never pushes the prompt box off the screen. Returns the
+/// suggested change message if the user clicks "Make this change".
+pub fn card(ui: &mut Ui, a: &mut Asked, glossary: bool) -> Option<String> {
     let t = Tokens::get(ui.ctx());
+    let mut action = None;
     let shown = widgets::card(&t).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let mut toggle = false;
@@ -180,6 +254,12 @@ pub fn card(ui: &mut Ui, a: &mut Asked, glossary: bool) {
                         .color(t.text_faint)
                         .size(theme::SMALL),
                 );
+                if let Some(change) = suggested_change(&ans.text) {
+                    ui.add_space(theme::space::XS);
+                    if widgets::secondary(ui, None, "Make this change").clicked() {
+                        action = Some(change);
+                    }
+                }
             }
             Some(Err(why)) => {
                 ui.add(egui::Label::new(RichText::new(format!("{} {why}", tr("Couldn't answer:"))).color(t.danger)).wrap());
@@ -191,6 +271,7 @@ pub fn card(ui: &mut Ui, a: &mut Asked, glossary: bool) {
         ui.scroll_to_rect(shown.response.rect, Some(egui::Align::Min));
     }
     ui.add_space(chat::MESSAGE_GAP);
+    action
 }
 
 #[cfg(test)]
@@ -322,5 +403,16 @@ mod tests {
         assert_eq!(new.root, old.root);
         app.load_asked(&new);
         assert_eq!(app.asked[&new.root], []);
+    }
+
+    #[test]
+    fn suggested_change_detects_modifications_and_ignores_informational_answers() {
+        assert!(suggested_change("").is_none());
+        assert!(suggested_change("The files are in src/main.rs.").is_none());
+        assert!(suggested_change("No changes are needed; everything is already wired up.").is_none());
+        assert!(suggested_change("Nothing needs to change here.").is_none());
+        assert!(suggested_change("I'd change the header color in styles.css to blue.").is_some());
+        assert!(suggested_change("The port is hardcoded. You can ask for it as a change.").is_some());
+        assert!(suggested_change("To make it faster, we should update the cache key.").is_some());
     }
 }

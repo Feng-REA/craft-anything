@@ -2298,9 +2298,12 @@ fn draw_items(
     let advanced = !app.beginner();
     // Questions about the build, among the items they were asked after.
     let mut next_asked = 0;
+    let mut make_change: Option<String> = None;
     let mut questions_up_to = |app: &mut CraftApp, ui: &mut Ui, end: usize| {
         while let Some(a) = app.asked.get_mut(&ws.root).and_then(|l| l.get_mut(next_asked)).filter(|a| a.after <= end) {
-            ui.push_id(("asked", next_asked), |ui| crate::just_ask::card(ui, a, !advanced));
+            if let Some(change) = ui.push_id(("asked", next_asked), |ui| crate::just_ask::card(ui, a, !advanced)).inner {
+                make_change = Some(change);
+            }
             next_asked += 1;
         }
     };
@@ -2397,6 +2400,9 @@ fn draw_items(
     }
     app.feed_heights = heights;
     questions_up_to(app, ui, usize::MAX);
+    if let Some(change) = make_change {
+        app.send_normal_message(change);
+    }
 }
 
 fn work(ui: &mut Ui, tools: &[(String, Option<bool>)], notes: &[String], advanced: bool, t: &Tokens) {
@@ -3136,6 +3142,20 @@ impl CraftApp {
             },
             _ => self.toast(tr("The pasted picture wasn't attached: another screen was opened meanwhile."), true),
         }
+    }
+
+    /// Send `text` as a normal change message (never as a "Just ask" question), leaving the
+    /// prompt box's current draft untouched.
+    pub fn send_normal_message(&mut self, text: String) {
+        let Some(ws) = self.workspace.clone() else { return };
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if self.queue_position().is_some() {
+            return self.toast(tr("This project is waiting its turn. Send your message once it starts."), true);
+        }
+        self.deliver(ws.root, text, Vec::new(), Ok(Vec::new()));
     }
 
     /// Send what's in the project's prompt box: a follow-up, or a note while it's working.
@@ -5160,6 +5180,103 @@ mod tests {
         assert_eq!(saved.asset_budget_usd, 42.0, "the saved budget is kept");
         assert!(saved.generate_assets, "the saved asset setting is kept");
         assert_eq!(saved.stack, "Godot", "the saved stack is kept");
+        app.runs.stop_all();
+    }
+
+    #[test]
+    fn suggested_change_action_sends_normal_message() {
+        use craft_anything_ai::{AiConfig, BackendConfig, BackendEntry, BackendKind};
+        use egui_kittest::{Harness, kittest::Queryable};
+        let d = tempfile::tempdir().unwrap();
+        let mut session = craft_anything_engine::Session::isolated(&d.path().join("session"));
+        session.settings.language = "en".into();
+        let engine = craft_anything_engine::Engine::shared(session, craft_anything_ai::tools());
+        let mut app = crate::demo::app(engine);
+        let local = BackendConfig {
+            name: "Local".into(),
+            kind: BackendKind::OpenaiCompatible,
+            model: "qwen3:8b".into(),
+            base_url: Some("http://127.0.0.1:0/v1".into()),
+            ssh_host: None,
+            enabled: true,
+        };
+        app.backends = vec![local.clone()];
+        let mut cfg = AiConfig::default();
+        cfg.upsert(BackendEntry { config: local, options: Default::default() });
+        app.hub.save_config(&cfg).unwrap();
+
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let root = ws.root.clone();
+        app.open_workspace(ws.clone());
+        app.state.just_ask = true;
+        app.state.project_input = "keep my draft".into();
+
+        // First: an informational answer does not offer "Make this change".
+        let info_answer = "The files are in src/main.rs. No changes are needed.";
+        let mut info_asked = crate::just_ask::Asked::from(craft_anything_engine::questions::AskedQuestion::new(
+            "where are the files?".into(),
+            info_answer.into(),
+            false,
+            "Local".into(),
+            None,
+            0,
+        ));
+        info_asked.collapsed = false;
+        app.asked.insert(root.clone(), vec![info_asked]);
+
+        let mut ready = false;
+        let mut h = Harness::builder().with_size(egui::vec2(640.0, 600.0)).build_ui_state(
+            move |ui, app: &mut CraftApp| {
+                if !ready {
+                    CraftApp::setup_context(ui.ctx());
+                    ready = true;
+                    return;
+                }
+                let current = app.workspace.as_ref().unwrap().clone();
+                let items = app.state.feed.clone();
+                let mut answers = Vec::new();
+                let mut retry = false;
+                let ctx = ui.ctx().clone();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    draw_items(app, ui, &current, &items, &ctx, &mut answers, &mut retry);
+                });
+            },
+            app,
+        );
+        h.run_steps(3);
+        assert!(h.query_by_label("Make this change").is_none(), "informational answer must not show Make this change");
+
+        // Second: an answer that suggests a change offers "Make this change" without executing before click.
+        let suggestion = "The header is red. I'd change the header color in styles.css to blue; you can ask for it as a change.";
+        let mut suggested_asked = crate::just_ask::Asked::from(craft_anything_engine::questions::AskedQuestion::new(
+            "how should I fix the header?".into(),
+            suggestion.into(),
+            false,
+            "Local".into(),
+            None,
+            0,
+        ));
+        suggested_asked.collapsed = false;
+        h.state_mut().asked.get_mut(&root).unwrap().push(suggested_asked);
+        h.run_steps(3);
+        assert!(h.query_by_label("Make this change").is_some(), "suggested change answer must show Make this change");
+        assert!(!h.state().state.feed.iter().any(|i| matches!(i, FeedItem::User(_))), "nothing sent before clicking");
+        assert!(h.state_mut().runs.get_mut(&root).is_none(), "no run started before clicking");
+
+        // Clicking "Make this change" sends it as a normal message even with just_ask = true.
+        h.get_by_label("Make this change").click();
+        h.run_steps(2);
+
+        let app = h.state_mut();
+        assert!(
+            app.state.feed.iter().any(|i| matches!(i, FeedItem::User(u) if u.text() == suggestion)),
+            "clicking Make this change must send a normal User message: {:?}",
+            app.state.feed
+        );
+        assert_eq!(app.asked.get(&root).map_or(0, Vec::len), 2, "must not send as another Just ask question");
+        assert_eq!(app.state.project_input, "keep my draft", "must preserve any prompt box draft");
+        let feed = app.runs.get_mut(&root).expect("normal message started a run").feed_now();
+        assert!(feed.iter().any(|i| matches!(i, FeedItem::User(u) if u.text() == suggestion)), "run received the normal message: {feed:?}");
         app.runs.stop_all();
     }
 }
