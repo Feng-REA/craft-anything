@@ -939,12 +939,129 @@ pub struct JarIntegrity {
     pub files_mismatched: usize,
     pub files_unchecked: usize,
     pub mismatched_names: Vec<String>,
+    /// The first listed names that couldn't be checked: no supported digest, or the entry is
+    /// missing or couldn't be read (at most 32).
+    pub unchecked_names: Vec<String>,
+    /// Whether the entry list given was the whole archive. When false, the counts below cover only
+    /// the entries that were listed. `None` when the entry list wasn't given.
+    pub entries_complete: Option<bool>,
+    /// Archive entries outside the signature files that no manifest section lists at all. `None` when
+    /// the archive's entry list wasn't given (`verify_jar_integrity`), so coverage is unknown.
+    pub files_unlisted: Option<usize>,
+    /// Archive entries outside the signature files whose bytes no matching digest covers (unlisted,
+    /// mismatched, or listed but not checked). `None` when coverage wasn't checked.
+    pub files_uncovered: Option<usize>,
+    /// Entry names that occur more than once in the archive (each name counted once). `None` when
+    /// the archive's entry list wasn't given.
+    pub duplicate_entries: Option<usize>,
+    /// The first unlisted entry names (at most 32).
+    pub unlisted_names: Vec<String>,
+    /// The first duplicated entry names (at most 32).
+    pub duplicate_names: Vec<String>,
     pub notes: Vec<String>,
+}
+
+impl JarIntegrity {
+    /// The v1 signature's digests cover the whole archive: the manifest digest matched, no listed
+    /// file mismatched, at least one matched, every entry outside the signature files is covered by
+    /// a matching digest, no entry name is repeated, and the entry list was complete. False when
+    /// coverage wasn't checked.
+    pub fn covers_archive(&self) -> bool {
+        self.manifest_digest_matches == Some(true)
+            && self.files_mismatched == 0
+            && self.files_matched > 0
+            && self.entries_complete == Some(true)
+            && self.files_uncovered == Some(0)
+            && self.duplicate_entries == Some(0)
+    }
+}
+
+/// Whether a ZIP entry, by its name as stored, is one of the signature files Android reads and so
+/// leaves out of MANIFEST.MF: `META-INF/MANIFEST.MF`, and directly under `META-INF/` any `*.SF`,
+/// `*.RSA`, `*.DSA` or `*.EC` file. Android compares these names byte for byte, so another letter
+/// case or a backslash isn't a signature file, and it never reads the JAR format's `SIG-*` files.
+/// Every other entry, other `META-INF/` files included, must be listed.
+pub fn is_jar_signature_entry(name: &str) -> bool {
+    let Some(file) = name.strip_prefix("META-INF/") else { return false };
+    if file.is_empty() || file.contains('/') {
+        return false;
+    }
+    file == "MANIFEST.MF" || file.ends_with(".SF") || file.ends_with(".RSA") || file.ends_with(".DSA") || file.ends_with(".EC")
 }
 
 /// Check a JAR signature file's manifest digest and every per-file digest in MANIFEST.MF.
 /// `read_entry(name)` returns the uncompressed bytes of a named ZIP entry (or `None` if absent).
-pub fn verify_jar_integrity(manifest_mf: &[u8], sf: &[u8], mut read_entry: impl FnMut(&str) -> Option<Vec<u8>>) -> JarIntegrity {
+pub fn verify_jar_integrity(manifest_mf: &[u8], sf: &[u8], read_entry: impl FnMut(&str) -> Option<Vec<u8>>) -> JarIntegrity {
+    check_jar(manifest_mf, sf, read_entry).0
+}
+
+/// [`verify_jar_integrity`], plus whether the signature covers the whole archive: `entry_names` is
+/// every entry name in the ZIP's central directory as stored (not a reader's cleaned-up form), in
+/// order, repeats included, and `entries_complete` is false when that list was cut short. Directory
+/// entries (names ending in `/`) and the signature files themselves are not expected in the manifest.
+pub fn verify_jar_archive(
+    manifest_mf: &[u8],
+    sf: &[u8],
+    entry_names: &[&str],
+    entries_complete: bool,
+    read_entry: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> JarIntegrity {
+    let (mut out, listed, matched) = check_jar(manifest_mf, sf, read_entry);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut repeated = std::collections::BTreeSet::new();
+    let mut unlisted = 0usize;
+    let mut uncovered = 0usize;
+    for &name in entry_names {
+        if !seen.insert(name) {
+            if repeated.insert(name) && out.duplicate_names.len() < 32 {
+                out.duplicate_names.push(name.to_string());
+            }
+            continue;
+        }
+        if name.ends_with('/') || is_jar_signature_entry(name) {
+            continue;
+        }
+        if !matched.contains(name) {
+            uncovered += 1;
+        }
+        if !listed.contains(name) {
+            unlisted += 1;
+            if out.unlisted_names.len() < 32 {
+                out.unlisted_names.push(name.to_string());
+            }
+        }
+    }
+    out.entries_complete = Some(entries_complete);
+    out.files_unlisted = Some(unlisted);
+    out.files_uncovered = Some(uncovered);
+    out.duplicate_entries = Some(repeated.len());
+    if !entries_complete {
+        out.notes.push("the archive's entry list is incomplete, so entries outside it may not be covered by the v1 signature".into());
+    }
+    if unlisted > 0 {
+        out.notes.push(format!(
+            "{unlisted} archive entr{} not listed in MANIFEST.MF, so the v1 signature doesn't cover {}",
+            if unlisted == 1 { "y is" } else { "ies are" },
+            if unlisted == 1 { "it" } else { "them" }
+        ));
+    }
+    if !repeated.is_empty() {
+        out.notes.push(format!(
+            "{} entry name(s) occur more than once in the archive; readers may pick different copies, so the v1 signature can't vouch for which one is used",
+            repeated.len()
+        ));
+    }
+    out
+}
+
+/// The integrity result, the manifest's listed names, and the names whose digest matched.
+fn check_jar(
+    manifest_mf: &[u8],
+    sf: &[u8],
+    mut read_entry: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> (JarIntegrity, std::collections::BTreeSet<String>, std::collections::BTreeSet<String>) {
+    let mut listed = std::collections::BTreeSet::new();
+    let mut matched = std::collections::BTreeSet::new();
     let mut notes = Vec::new();
     let sf_sections = parse_jar_sections(sf);
     let manifest_digest_matches = sf_sections.first().and_then(|main| section_digest(main, "-Manifest").map(|(d, want)| base64(&d.hash(manifest_mf)) == want));
@@ -969,16 +1086,25 @@ pub fn verify_jar_integrity(manifest_mf: &[u8], sf: &[u8], mut read_entry: impl 
     let mut files_mismatched = 0;
     let mut files_unchecked = 0;
     let mut mismatched_names = Vec::new();
+    let mut unchecked_names = Vec::new();
+    let mut unchecked = |name: &str| {
+        files_unchecked += 1;
+        if unchecked_names.len() < 32 {
+            unchecked_names.push(name.to_string());
+        }
+    };
     for (name, digests) in entries {
         files_listed += 1;
+        listed.insert(name.to_string());
         let Some((d, want)) = digests.into_iter().zip(JAR_DIGESTS).find_map(|(want, (digest, _))| want.map(|want| (digest, want))) else {
-            files_unchecked += 1;
+            unchecked(name);
             continue;
         };
         match read_entry(name) {
             Some(bytes) => {
                 if base64(&d.hash(&bytes)) == want {
                     files_matched += 1;
+                    matched.insert(name.to_string());
                 } else {
                     files_mismatched += 1;
                     if mismatched_names.len() < 32 {
@@ -986,10 +1112,26 @@ pub fn verify_jar_integrity(manifest_mf: &[u8], sf: &[u8], mut read_entry: impl 
                     }
                 }
             }
-            None => files_unchecked += 1,
+            None => unchecked(name),
         }
     }
-    JarIntegrity { manifest_digest_matches, files_listed, files_matched, files_mismatched, files_unchecked, mismatched_names, notes }
+    let integrity = JarIntegrity {
+        manifest_digest_matches,
+        files_listed,
+        files_matched,
+        files_mismatched,
+        files_unchecked,
+        mismatched_names,
+        unchecked_names,
+        entries_complete: None,
+        files_unlisted: None,
+        files_uncovered: None,
+        duplicate_entries: None,
+        unlisted_names: Vec::new(),
+        duplicate_names: Vec::new(),
+        notes,
+    };
+    (integrity, listed, matched)
 }
 
 #[cfg(test)]
@@ -1228,6 +1370,90 @@ mod tests {
         assert_eq!(sections[1].name.as_deref(), Some(name.as_str()));
         let checked = verify_jar_integrity(&manifest, b"", |requested| (requested == name).then(|| content.to_vec()));
         assert_eq!((checked.files_listed, checked.files_matched, checked.files_mismatched, checked.files_unchecked), (1, 1, 0, 0));
+    }
+
+    /// A manifest listing `a.txt` and `META-INF/x.cfg`, with an `.SF` recording its digest.
+    fn covered_jar() -> (Vec<u8>, Vec<u8>) {
+        let mut manifest = b"Manifest-Version: 1.0\r\n\r\n".to_vec();
+        for name in ["a.txt", "META-INF/x.cfg"] {
+            manifest.extend_from_slice(format!("Name: {name}\r\nSHA-256-Digest: {}\r\n\r\n", base64(&Digest::Sha256.hash(name.as_bytes()))).as_bytes());
+        }
+        let sf = format!("Signature-Version: 1.0\r\nSHA-256-Digest-Manifest: {}\r\n\r\n", base64(&Digest::Sha256.hash(&manifest))).into_bytes();
+        (manifest, sf)
+    }
+
+    #[test]
+    fn jar_archive_verify_covers_every_non_signature_entry() {
+        let (manifest, sf) = covered_jar();
+        let read = |name: &str| Some(name.as_bytes().to_vec());
+        let base = [
+            "META-INF/",
+            "META-INF/MANIFEST.MF",
+            "META-INF/CERT.SF",
+            "META-INF/CERT.RSA",
+            "META-INF/B.DSA",
+            "META-INF/C.EC",
+            "a.txt",
+            "META-INF/x.cfg",
+            "res/",
+        ];
+        let full = verify_jar_archive(&manifest, &sf, &base, true, read);
+        assert_eq!((full.files_unlisted, full.files_uncovered, full.duplicate_entries), (Some(0), Some(0), Some(0)));
+        assert!(full.covers_archive());
+        // Without the entry list, coverage is unknown and never claimed.
+        assert!(!verify_jar_integrity(&manifest, &sf, read).covers_archive());
+
+        // An unlisted entry, and a nested META-INF file that only looks like a signature file.
+        let extra = [&base[..], &["b.txt", "META-INF/sub/D.RSA"]].concat();
+        let partial = verify_jar_archive(&manifest, &sf, &extra, true, read);
+        assert_eq!((partial.files_unlisted, partial.files_uncovered), (Some(2), Some(2)));
+        assert_eq!(partial.unlisted_names, ["b.txt", "META-INF/sub/D.RSA"]);
+        assert_eq!(partial.files_mismatched, 0);
+        assert!(!partial.covers_archive());
+
+        // A repeated name.
+        let repeated = [&base[..], &["a.txt"]].concat();
+        let dup = verify_jar_archive(&manifest, &sf, &repeated, true, read);
+        assert_eq!((dup.files_unlisted, dup.duplicate_entries), (Some(0), Some(1)));
+        assert_eq!(dup.duplicate_names, ["a.txt"]);
+        assert!(!dup.covers_archive());
+
+        // Listed but its digest is in no supported algorithm: present, so not covered.
+        let mut md5_only = manifest.clone();
+        md5_only.extend_from_slice(b"Name: c.txt\r\nMD5-Digest: AAAA\r\n\r\n");
+        let sf2 = format!("Signature-Version: 1.0\r\nSHA-256-Digest-Manifest: {}\r\n\r\n", base64(&Digest::Sha256.hash(&md5_only))).into_bytes();
+        let unsupported = verify_jar_archive(&md5_only, &sf2, &[&base[..], &["c.txt"]].concat(), true, read);
+        assert_eq!((unsupported.files_unlisted, unsupported.files_uncovered), (Some(0), Some(1)));
+        assert_eq!(unsupported.unchecked_names, ["c.txt"]);
+        assert!(!unsupported.covers_archive());
+
+        // The same covered entries, but the list was cut short: nothing is known about the rest.
+        let cut = verify_jar_archive(&manifest, &sf, &base, false, read);
+        assert_eq!((cut.files_uncovered, cut.entries_complete), (Some(0), Some(false)));
+        assert!(!cut.covers_archive());
+    }
+
+    #[test]
+    fn only_names_android_reads_as_signature_files_are_exempt() {
+        for name in ["META-INF/MANIFEST.MF", "META-INF/CERT.SF", "META-INF/a.RSA", "META-INF/B.DSA", "META-INF/C.EC"] {
+            assert!(is_jar_signature_entry(name), "{name}");
+        }
+        let (manifest, sf) = covered_jar();
+        let read = |name: &str| Some(name.as_bytes().to_vec());
+        for name in [
+            "META-INF/cert.rsa",
+            "META-INF/CERT.sf",
+            "META-INF/Manifest.mf",
+            "meta-inf/CERT.RSA",
+            "META-INF\\CERT.RSA",
+            "META-INF/SIG-X",
+            "META-INF/sub/CERT.RSA",
+        ] {
+            assert!(!is_jar_signature_entry(name), "{name}");
+            let checked = verify_jar_archive(&manifest, &sf, &["a.txt", "META-INF/x.cfg", name], true, read);
+            assert_eq!(checked.unlisted_names, [name]);
+            assert!(!checked.covers_archive(), "{name}");
+        }
     }
 
     #[test]

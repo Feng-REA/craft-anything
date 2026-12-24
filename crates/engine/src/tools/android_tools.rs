@@ -264,6 +264,8 @@ const MAX_APK: u64 = 1 << 30;
 const MAX_LOCALE_STRINGS: usize = 5000;
 /// Biggest single member decompressed.
 const MAX_MEMBER: u64 = 256 << 20;
+/// Most ZIP entries listed.
+const MAX_ENTRIES: usize = 500_000;
 /// Most DEX bytes decompressed in total.
 const MAX_DEX_TOTAL: u64 = 768 << 20;
 
@@ -290,8 +292,8 @@ fn load_pkg(ctx: &Ctx<'_>, path: Option<&str>, want_dex: bool) -> Result<Pkg, To
         return Err(ToolError::unsupported(format!("{} is not an APK or DEX file", pkg.input.name))
             .with_remediation("Pass an .apk (or a classes.dex); run triage to see what this file is."));
     }
-    let z =
-        zip::parse(&pkg.input.bytes, 500_000).map_err(|e| ToolError::new(ErrorCode::NotSupported, format!("Couldn't read the APK's ZIP directory: {e}")))?;
+    let z = zip::parse(&pkg.input.bytes, MAX_ENTRIES)
+        .map_err(|e| ToolError::new(ErrorCode::NotSupported, format!("Couldn't read the APK's ZIP directory: {e}")))?;
     if want_dex {
         let mut total = 0u64;
         let mut names: Vec<&zip::ZipEntry> = z.entries.iter().filter(|e| is_root_dex(&e.name)).collect();
@@ -425,14 +427,38 @@ fn android_package_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             (None, None)
         }
     };
-    // Signing. A reader for a ZIP entry's uncompressed bytes (used by JAR v1 digest checks).
+    if z.truncated {
+        manifest_coverage.status = CoverageStatus::Partial;
+        lims.push(Limitation::new(
+            "zip_entries_truncated",
+            format!(
+                "Only {} of the {} entries the APK's ZIP directory declares were listed; the entry counts, DEX files and native libraries cover only those.",
+                z.entries.len(),
+                z.declared_entries
+            ),
+        ));
+    }
+    // Signing. Android compares entry names as stored, while the ZIP reader cleans them up
+    // (backslashes, Unicode Path fields), so v1 coverage is checked on the stored names.
+    let stored_names = zip::directory_record_names(&mut std::io::Cursor::new(&pkg.input.bytes[..]), u64::MAX, MAX_ENTRIES)
+        .ok()
+        .filter(|names| !z.truncated && names.len() == z.entries.len());
+    let entries_complete = stored_names.is_some();
+    let entry_names: Vec<String> = match stored_names {
+        Some(names) => names.into_iter().map(|n| String::from_utf8_lossy(&n.name).into_owned()).collect(),
+        None => z.entries.iter().map(|e| e.name.clone()).collect(),
+    };
+    let entry_names: Vec<&str> = entry_names.iter().map(String::as_str).collect();
+    // A reader for a ZIP entry's uncompressed bytes (used by JAR v1 digest checks).
     let read_entry = |name: &str| -> Option<Vec<u8>> {
-        let e = z.entries.iter().find(|e| e.name == name)?;
+        let (e, _) = z.entries.iter().zip(&entry_names).find(|(_, n)| **n == name)?;
         zip::read_entry(&pkg.input.bytes, e, 16 << 20).ok()
     };
     let manifest_mf = read_entry("META-INF/MANIFEST.MF");
     let mut v1 = Vec::new();
     let mut v1_any_valid = false;
+    // A v1 signature that checks out cryptographically but doesn't cover the whole archive.
+    let mut v1_partial: Option<verify::JarIntegrity> = None;
     for e in z.entries.iter().filter(|e| {
         let n = e.name.to_ascii_uppercase();
         n.starts_with("META-INF/") && !n.trim_start_matches("META-INF/").contains('/') && (n.ends_with(".RSA") || n.ends_with(".DSA") || n.ends_with(".EC"))
@@ -448,13 +474,20 @@ fn android_package_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
                 let sf = read_entry(&sf_name);
                 let pkcs7 = sf.as_deref().and_then(|sf| verify::verify_pkcs7_detached(sf, &b));
                 let integrity = match (&manifest_mf, &sf) {
-                    (Some(mf), Some(sf)) => Some(verify::verify_jar_integrity(mf, sf, &read_entry)),
+                    (Some(mf), Some(sf)) => Some(verify::verify_jar_archive(mf, sf, &entry_names, entries_complete, &read_entry)),
                     _ => None,
                 };
                 if pkcs7.as_ref().is_some_and(|p| p.signature_valid.is_valid())
-                    && integrity.as_ref().is_some_and(|i| i.manifest_digest_matches == Some(true) && i.files_mismatched == 0 && i.files_matched > 0)
+                    && let Some(i) = integrity.as_ref()
+                    && i.manifest_digest_matches == Some(true)
+                    && i.files_mismatched == 0
+                    && i.files_matched > 0
                 {
-                    v1_any_valid = true;
+                    if i.covers_archive() {
+                        v1_any_valid = true;
+                    } else if v1_partial.is_none() {
+                        v1_partial = Some(i.clone());
+                    }
                 }
                 v1.push(json!({"file": e.name, "bytes": b.len(), "certificates": certs, "signature_file": sf_name, "pkcs7": pkcs7, "integrity": integrity}));
             }
@@ -520,12 +553,61 @@ fn android_package_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let res_files = z.entries.iter().filter(|e| e.name.starts_with("res/")).count();
     let has_arsc = z.entries.iter().any(|e| e.name == "resources.arsc");
     let m = manifest.clone().unwrap_or_default();
+    // What a cryptographically valid v1 signature leaves uncovered, in words, when nothing else verified.
+    // Each gap says what it means: only an unlisted or repeated entry can have been added after signing.
+    let v1_gaps = v1_partial.filter(|_| !any_scheme_verified && !v1_any_valid).map(|i| {
+        let unlisted = i.files_unlisted.unwrap_or(0);
+        // No listed file mismatched here, so a listed entry that isn't covered is one that wasn't checked.
+        let unchecked = i.files_uncovered.unwrap_or(0).saturating_sub(unlisted);
+        let duplicates = i.duplicate_entries.unwrap_or(0);
+        let mut gaps = Vec::new();
+        let mut details = Vec::new();
+        if unlisted > 0 {
+            gaps.push(if unlisted == 1 {
+                "1 entry isn't covered by the signature".to_string()
+            } else {
+                format!("{unlisted} entries aren't covered by the signature")
+            });
+            details.push("Entries the signature doesn't list could have been added after signing (unlisted_names).");
+        }
+        if unchecked > 0 {
+            gaps.push(if unchecked == 1 {
+                "1 listed entry couldn't be checked".to_string()
+            } else {
+                format!("{unchecked} listed entries couldn't be checked")
+            });
+            details.push("Listed entries that couldn't be checked have no digest this tool supports (SHA-256, SHA-512 or SHA-1) or couldn't be read; that doesn't show they changed (unchecked_names).");
+        }
+        if duplicates > 0 {
+            gaps.push(format!("{duplicates} entry name(s) appear more than once"));
+            details.push("A repeated name could be a copy added after signing (duplicate_names).");
+        }
+        if i.entries_complete != Some(true) {
+            gaps.push("the archive's entry list couldn't be read in full".to_string());
+            details.push("Entries outside the list that was read weren't compared with the signature.");
+        }
+        (gaps.join(" and "), details.join(" "))
+    });
     let sig_desc = if schemes.is_empty() {
         "no signature found".to_string()
     } else {
-        let verified = any_scheme_verified || v1_any_valid;
-        format!("scheme {} ({})", schemes.join(", "), if verified { "cryptographically VERIFIED" } else { "present but NOT verified" })
+        let state = if any_scheme_verified || v1_any_valid {
+            "cryptographically VERIFIED".to_string()
+        } else if let Some((gaps, _)) = &v1_gaps {
+            format!("v1 signature valid, but {gaps}; NOT verified")
+        } else {
+            "present but NOT verified".to_string()
+        };
+        format!("scheme {} ({state})", schemes.join(", "))
     };
+    if let Some((gaps, details)) = &v1_gaps {
+        lims.push(Limitation::new(
+            "v1_partial_coverage",
+            format!(
+                "The v1 (JAR) signature is cryptographically valid and no digest checked mismatched, but this doesn't confirm the whole APK: {gaps}. {details} Names are in signing.v1[].integrity."
+            ),
+        ));
+    }
     let summary = format!(
         "{} ({}, version {}, SDK {}–{}): {} permissions, {} components ({} exported), {} DEX file(s), native code for {}; signed with {}.",
         m.package.as_deref().unwrap_or("unknown package"),
@@ -1518,6 +1600,114 @@ mod tests {
         let rb = &vb["result"];
         assert_eq!(rb["signing"]["signing_block"]["signers"][0]["verification"]["digest_matches"], false);
         assert_eq!(rb["signing"]["signing_block"]["signers"][0]["verification"]["verified"], false);
+    }
+
+    #[test]
+    fn v1_signature_is_verified_only_when_it_covers_every_entry() {
+        let e = Engine::new(crate::testing::session());
+        let show = |name: &str, bytes: Vec<u8>| call(&e, "android_package_show", json!({"path": craft_anything_testkit::temp_file(name, &bytes)}));
+        let has_partial_limitation = |v: &serde_json::Value| v["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "v1_partial_coverage");
+
+        // Fully covered: every non-signature entry is listed and matches.
+        let full = show("v1-full.apk", fx::v1_signed_apk(&[]));
+        assert_eq!(full["result"]["signing"]["schemes"], json!(["v1"]));
+        let integrity = &full["result"]["signing"]["v1"][0]["integrity"];
+        assert_eq!(full["result"]["signing"]["v1"][0]["pkcs7"]["signature_valid"]["status"], "valid", "{integrity}");
+        assert_eq!(
+            (integrity["files_unlisted"].as_u64(), integrity["files_uncovered"].as_u64(), integrity["duplicate_entries"].as_u64()),
+            (Some(0), Some(0), Some(0))
+        );
+        assert!(full["summary"].as_str().unwrap().contains("cryptographically VERIFIED"), "{}", full["summary"]);
+        assert!(!has_partial_limitation(&full));
+
+        // One entry added after signing: valid signature, but not the whole archive.
+        let extra = show("v1-extra.apk", fx::v1_signed_apk(&[("assets/added.txt", b"added after signing")]));
+        let integrity = &extra["result"]["signing"]["v1"][0]["integrity"];
+        assert_eq!(extra["result"]["signing"]["v1"][0]["pkcs7"]["signature_valid"]["status"], "valid");
+        assert_eq!(integrity["manifest_digest_matches"], true);
+        assert_eq!(integrity["files_mismatched"], 0);
+        assert_eq!(integrity["files_unlisted"], 1, "{integrity}");
+        assert_eq!(integrity["files_uncovered"], 1);
+        assert_eq!(integrity["unlisted_names"], json!(["assets/added.txt"]));
+        let summary = extra["summary"].as_str().unwrap();
+        assert!(!summary.contains("VERIFIED"), "{summary}");
+        assert!(summary.contains("v1 signature valid, but 1 entry isn't covered by the signature; NOT verified"), "{summary}");
+        assert!(has_partial_limitation(&extra));
+
+        // An unsigned META-INF file that isn't a signature file must be listed too.
+        let meta = show("v1-meta.apk", fx::v1_signed_apk(&[("META-INF/services/x.Provider", b"x.Impl")]));
+        assert_eq!(meta["result"]["signing"]["v1"][0]["integrity"]["files_unlisted"], 1);
+        assert!(!meta["summary"].as_str().unwrap().contains("VERIFIED"), "{}", meta["summary"]);
+
+        // A second entry with a signed entry's name: the signed copy matches, but a reader may take the other.
+        let dup = show("v1-dup.apk", fx::v1_signed_apk(&[("classes.dex", b"swapped code")]));
+        let integrity = &dup["result"]["signing"]["v1"][0]["integrity"];
+        assert_eq!(integrity["files_mismatched"], 0, "{integrity}");
+        assert_eq!(integrity["files_unlisted"], 0);
+        assert_eq!(integrity["duplicate_entries"], 1);
+        assert_eq!(integrity["duplicate_names"], json!(["classes.dex"]));
+        let summary = dup["summary"].as_str().unwrap();
+        assert!(!summary.contains("VERIFIED"), "{summary}");
+        assert!(summary.contains("1 entry name(s) appear more than once"), "{summary}");
+        assert!(has_partial_limitation(&dup));
+    }
+
+    fn v1_limitation(v: &serde_json::Value) -> String {
+        let lims = v["limitations"].as_array().unwrap();
+        lims.iter().find(|l| l["code"] == "v1_partial_coverage").unwrap()["message"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn v1_signature_over_a_cut_entry_list_is_not_verified() {
+        let e = Engine::new(crate::testing::session());
+        let show = |name: &str, bytes: Vec<u8>| call(&e, "android_package_show", json!({"path": craft_anything_testkit::temp_file(name, &bytes)}));
+        // The last directory record is unreadable, so the listing stops one entry early, as it does
+        // at the entry cap. Everything that was listed is covered.
+        let mut apk = fx::v1_signed_apk(&[("assets/added.txt", b"added after signing")]);
+        let record = apk.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+        apk[record] = b'X';
+        let cut = show("v1-cut.apk", apk);
+        let integrity = &cut["result"]["signing"]["v1"][0]["integrity"];
+        assert_eq!((&integrity["files_uncovered"], &integrity["entries_complete"]), (&json!(0), &json!(false)));
+        let summary = cut["summary"].as_str().unwrap();
+        assert!(!summary.contains("VERIFIED"), "{summary}");
+        assert!(summary.contains("the archive's entry list couldn't be read in full; NOT verified"), "{summary}");
+        assert!(v1_limitation(&cut).contains("weren't compared with the signature"));
+        assert_eq!(cut["coverage"]["status"], "partial");
+        let lims = cut["limitations"].as_array().unwrap();
+        assert!(lims.iter().any(|l| l["code"] == "zip_entries_truncated" && l["message"].as_str().unwrap().contains("6 of the 7")), "{lims:?}");
+
+        let full = show("v1-uncut.apk", fx::v1_signed_apk(&[]));
+        assert_eq!(full["result"]["signing"]["v1"][0]["integrity"]["entries_complete"], true);
+        assert_eq!(full["coverage"]["status"], "complete");
+    }
+
+    #[test]
+    fn v1_limitation_says_an_unsupported_digest_was_not_checked() {
+        let e = Engine::new(crate::testing::session());
+        let path = craft_anything_testkit::temp_file("v1-md5.apk", &fx::v1_signed_apk_with_md5_entry());
+        let shown = call(&e, "android_package_show", json!({"path": path}));
+        let integrity = &shown["result"]["signing"]["v1"][0]["integrity"];
+        assert_eq!((&integrity["files_unlisted"], &integrity["files_uncovered"]), (&json!(0), &json!(1)));
+        assert_eq!(integrity["unchecked_names"], json!(["assets/old.txt"]));
+        let summary = shown["summary"].as_str().unwrap();
+        assert!(summary.contains("v1 signature valid, but 1 listed entry couldn't be checked; NOT verified"), "{summary}");
+        let limitation = v1_limitation(&shown);
+        assert!(limitation.contains("unchecked_names"), "{limitation}");
+        assert!(!limitation.contains("added after signing"), "{limitation}");
+    }
+
+    #[test]
+    fn v1_coverage_uses_entry_names_as_android_reads_them() {
+        let e = Engine::new(crate::testing::session());
+        // The ZIP reader shows the backslash as a slash; Android doesn't read either as a signature file.
+        for (file, name) in [("v1-slash.apk", "META-INF\\EXTRA.RSA"), ("v1-case.apk", "META-INF/extra.rsa")] {
+            let path = craft_anything_testkit::temp_file(file, &fx::v1_signed_apk(&[(name, b"payload")]));
+            let shown = call(&e, "android_package_show", json!({"path": path}));
+            let integrity = &shown["result"]["signing"]["v1"][0]["integrity"];
+            assert_eq!(integrity["unlisted_names"], json!([name]));
+            assert!(!shown["summary"].as_str().unwrap().contains("VERIFIED"), "{}", shown["summary"]);
+        }
     }
 
     #[test]

@@ -743,6 +743,16 @@ PE certificate table and `SizeOfHeaders` at fixed offsets even when `SizeOfOptio
 first, so a short header could over-carve into the next embedded object. Bound every fixed-offset
 field by the declared header, and test a short declared size beside the full-header control.
 
+**A signature called verified for only the files it listed.** `android_package_show` said a v1
+(JAR) signature was "cryptographically VERIFIED" when every MANIFEST.MF digest matched, so an entry
+added after signing, or a second entry with a signed entry's name, still read as verified (#3037).
+A signature vouches only for what it covers: compare its list with the archive's own entries
+(signature files excepted), count repeated names, and say what it leaves out.
+The first fix still trusted three things: an entry list cut at its cap, names the ZIP reader had
+cleaned up (a stored `META-INF\X.RSA` read as a signature file, which Android doesn't do), and one
+message for every gap, so an entry with only an MD5 digest was said to be possibly added later.
+Check the list is complete, compare names as stored, and word each kind of gap for what it shows.
+
 **A floating-point conversion changed a fingerprint.** Widening a single-precision NaN to a double
 can change its sign, payload or signaling bit. Keep the original encoded bits for identities, and
 test signaling/quiet pairs as well as different payloads; retain numeric conversion for display.
