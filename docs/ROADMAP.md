@@ -4324,6 +4324,10 @@ Owner: open · Status: in progress
       `$sSD4KeysVyxq__GSlsMcMK` reads "metadata instantiation cache for protocol conformance
       descriptor for [A : B].Keys : Swift.Collection in Swift" instead of "expected a type".
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-metadata-instantiation-cache-expected-a-
+- [x] Swift generic types nested in other types decode when more than one of them, or only an inner one,
+      takes arguments. `$s7Combine10PublishersO3MapVy_xq_GMa` reads "type metadata accessor for
+      Combine.Publishers.Map<A, B>" instead of "expected a type".
+      — claimed: haranishi, branch bugfix/r3.12-swift-nested-generic-arguments
 - [x] Swift one-time initialization symbols name the variable. `WZ` and `Wz` were invalid; they now
       read "one-time initialization function for" and "one-time initialization token for" followed
       by the variable's name, as `swift-demangle` prints them. For example
