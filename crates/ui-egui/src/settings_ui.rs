@@ -3450,6 +3450,7 @@ mod model_options_tests {
             },
             reason: "Found OPENROUTER_API_KEY in your environment".into(),
             needs_key: false,
+            reason_parts: None,
         }]);
         let mut ready = false;
         let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(820.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
