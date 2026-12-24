@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.97"
@@ -73,8 +73,6 @@ egui_kittest = "0.37"
 rfd = "0.17"
 # Pictures pasted from the clipboard, including native Wayland sessions.
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
-rayon = "1"
-proptest = "1"
 # JavaScript (pure Rust, wasm-safe)
 oxc_allocator = "0.153"
 oxc_ast = "0.153"
