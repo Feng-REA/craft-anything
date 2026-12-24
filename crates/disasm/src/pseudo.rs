@@ -775,8 +775,9 @@ impl Lifter<'_> {
                 }
                 continue;
             }
-            // A slot that is read keeps the store that set it.
-            for m in i.ops.iter().filter_map(mem_op).filter(|m| i.kind != Kind::Lea && m.base.as_deref() == Some("rsp")) {
+            // A slot that is read keeps the store that set it. Which one a frame pointer reads isn't followed: all keep it.
+            let on_stack = |m: &MemOp| m.base.as_deref().is_some_and(|r| r == "rsp" || Some(r) == frame.pointer);
+            for m in i.ops.iter().filter_map(mem_op).filter(|m| i.kind != Kind::Lea && on_stack(m)) {
                 invalidate_stack_slots(&mut stack_args, Some(&m), frame);
             }
             let d = i.ops.first().map(|o| self.op(o));
@@ -1366,33 +1367,35 @@ impl Lifter<'_> {
         };
         let Some(op) = opstr else { return format!("/* {c:?} after {} */ flags", src.mnemonic) };
         let unsigned = if c.unsigned() { " /* unsigned */" } else { "" };
-        // A signed condition reads memory as a signed number.
-        let signed = matches!(c, Cond::Lt | Cond::Le | Cond::Gt | Cond::Ge | Cond::Sign | Cond::NotSign);
+        // The sign of a difference is that of what is left once it wrapped, as only unsigned numbers do in C.
+        // Less zero, it is that of the number itself.
+        let sign = matches!(c, Cond::Sign | Cond::NotSign);
+        let width = src.ops.first().map_or(0, x86_width);
+        let less_zero = self.mode.is_x86() && matches!(src.ops.get(1), Some(Op::Imm(0)));
+        let wraps = sign && src.kind == Kind::Cmp && self.mode.is_x86() && !less_zero && matches!(width, 1 | 2 | 4 | 8);
+        // Any other signed condition reads memory as a signed number.
+        let signed = !wraps && (sign || matches!(c, Cond::Lt | Cond::Le | Cond::Gt | Cond::Ge));
         let typed = |text: String| match text.strip_prefix("*(uint") {
             Some(rest) if signed => format!("*(int{rest}"),
             _ => text,
         };
         // And the number it is compared with: the byte 0x80 is -0x80 then.
-        let negative = match src.ops.as_slice() {
-            [read, Op::Imm(v), ..] if signed && self.mode.is_x86() => {
-                let spare = 64 - 8 * u32::from(x86_width(read).clamp(1, 8));
-                Some(v << spare >> spare).filter(|n| n != v)
+        let number = match src.ops.as_slice() {
+            [_, Op::Imm(v), ..] if self.mode.is_x86() => {
+                let spare = if signed { 64 - 8 * u32::from(width.clamp(1, 8)) } else { 0 };
+                match v << spare >> spare {
+                    // C reads -0x80000000 as an unsigned number.
+                    n if n == i64::from(i32::MIN) => Some("INT32_MIN".to_owned()),
+                    n => Some(n).filter(|n| n != v).map(imm),
+                }
             }
             _ => None,
         };
-        let (a, b) = (typed(a), negative.map_or_else(|| typed(b), imm));
+        let (a, b) = (typed(a), number.unwrap_or_else(|| typed(b)));
         match src.kind {
-            Kind::Cmp => {
-                if matches!(c, Cond::Sign | Cond::NotSign) {
-                    // C subtracts bytes and words as 32-bit numbers; the sign is that of the byte or word.
-                    match src.ops.first().map(x86_width) {
-                        Some(n @ (1 | 2)) if self.mode.is_x86() => format!("(int{}_t)({a} - {b}) {op} 0", 8 * n),
-                        _ => format!("{a} - {b} {op} 0"),
-                    }
-                } else {
-                    format!("{a} {op} {b}{unsigned}")
-                }
-            }
+            Kind::Cmp if wraps => format!("(int{}_t)({a} - {b}) {op} 0", 8 * width),
+            Kind::Cmp if sign && !less_zero => format!("{a} - {b} {op} 0"),
+            Kind::Cmp => format!("{a} {op} {b}{unsigned}"),
             Kind::Test => {
                 if a == b || b.is_empty() {
                     format!("{a} {op} 0{unsigned}")
@@ -2216,10 +2219,22 @@ mod tests {
             // cmp r9w, 0x8000; setl al; ret
             (&[0x66, 0x41, 0x81, 0xf9, 0x00, 0x80, 0x0f, 0x9c, 0xc0, 0xc3], &["al = r9w < -0x8000;"]),
             // cmp byte [rdi], 0x80; sets al; ret, and cmp edi, esi; setns al; ret
-            (&[0x80, 0x3f, 0x80, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int8_t)(*(int8_t*)(rdi) - -0x80) < 0;"]),
-            (&[0x39, 0xf7, 0x0f, 0x99, 0xc0, 0xc3], &["al = edi - esi >= 0;"]),
+            (&[0x80, 0x3f, 0x80, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int8_t)(*(uint8_t*)(rdi) - 0x80) < 0;"]),
+            (&[0x39, 0xf7, 0x0f, 0x99, 0xc0, 0xc3], &["al = (int32_t)(edi - esi) >= 0;"]),
+            // cmp dword [rdi], 1, or cmp qword [rdi], -0x80000000; sets al; ret: the smallest number wraps
+            (&[0x83, 0x3f, 1, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int32_t)(*(uint32_t*)(rdi) - 1) < 0;"]),
+            (&[0x48, 0x81, 0x3f, 0, 0, 0, 0x80, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int64_t)(*(uint64_t*)(rdi) - INT32_MIN) < 0;"]),
+            // cmp dword [rdi], 0; sets al; ret, and cmp dil, 0; setns al; ret: nothing is taken away
+            (&[0x83, 0x3f, 0, 0x0f, 0x98, 0xc0, 0xc3], &["al = *(int32_t*)(rdi) < 0;"]),
+            (&[0x40, 0x80, 0xff, 0, 0x0f, 0x99, 0xc0, 0xc3], &["al = dil >= 0;"]),
             // test dil, 0x80; sets al; ret
             (&[0x40, 0xf6, 0xc7, 0x80, 0x0f, 0x98, 0xc0, 0xc3], &["al = (dil & -0x80) < 0;"]),
+            // cmp dword [rdi], 0x80000000, or cmp qword [rdi], -0x80000000; setl al; ret, and test edi, 0x80000000; sets al; ret
+            (&[0x81, 0x3f, 0, 0, 0, 0x80, 0x0f, 0x9c, 0xc0, 0xc3], &["al = *(int32_t*)(rdi) < INT32_MIN;"]),
+            (&[0x48, 0x81, 0x3f, 0, 0, 0, 0x80, 0x0f, 0x9c, 0xc0, 0xc3], &["al = *(int64_t*)(rdi) < INT32_MIN;"]),
+            (&[0xf7, 0xc7, 0, 0, 0, 0x80, 0x0f, 0x98, 0xc0, 0xc3], &["al = (edi & INT32_MIN) < 0;"]),
+            // cmp edi, 0x80000000; seta al; ret
+            (&[0x81, 0xff, 0, 0, 0, 0x80, 0x0f, 0x97, 0xc0, 0xc3], &["al = edi > 0x80000000 /* unsigned */;"]),
             // cmp edi, esi; lock adc [rcx], eax; ret
             (&[0x39, 0xf7, 0xf0, 0x11, 0x01, 0xc3], &["*(uint32_t*)(rcx) += eax + (edi < esi /* unsigned */);"]),
             // cmp edi, esi; inc ecx; sbb eax, eax; ret: INC leaves the carry as it was
@@ -2311,15 +2326,22 @@ mod tests {
         assert!(out.text.contains("return helper();"), "{}", out.text);
         assert!(out.calls.contains(&"helper".to_string()));
         // sub rsp, 0x68; mov dword [rsp+0x20], 5; cmp dword [rsp+0x20], 5; sete al; call puts; add rsp, 0x68; ret
-        let mut pe = tk::pe64();
-        let compared = [
+        let by_rsp = [
             0x48, 0x83, 0xec, 0x68, 0xc7, 0x44, 0x24, 0x20, 5, 0, 0, 0, 0x83, 0x7c, 0x24, 0x20, 5, 0x0f, 0x94, 0xc0, 0xff, 0x15, 0x46, 0x11, 0, 0, 0x48, 0x83,
             0xc4, 0x68, 0xc3,
         ];
-        pe[0x400..0x400 + compared.len()].copy_from_slice(&compared);
-        let (img, p) = setup(pe);
-        let out = lift(&img, &p, p.functions.get(&(tk::PE_BASE + tk::PE_TEXT_RVA)).unwrap(), &|_| None);
-        assert!(["stack_20 = 5;", "al = stack_20 == 5;", ", stack_20);"].iter().all(|s| out.text.contains(s)), "{}", out.text);
+        // The same with mov rbp, rsp before the store, and cmp dword [rbp+0x20], 5
+        let by_rbp = [
+            0x48, 0x83, 0xec, 0x68, 0x48, 0x89, 0xe5, 0xc7, 0x44, 0x24, 0x20, 5, 0, 0, 0, 0x83, 0x7d, 0x20, 5, 0x0f, 0x94, 0xc0, 0xff, 0x15, 0x44, 0x11, 0, 0,
+            0x48, 0x83, 0xc4, 0x68, 0xc3,
+        ];
+        for (code, compared) in [(&by_rsp[..], "al = stack_20 == 5;"), (&by_rbp[..], " == 5;")] {
+            let mut pe = tk::pe64();
+            pe[0x400..0x400 + code.len()].copy_from_slice(code);
+            let (img, p) = setup(pe);
+            let out = lift(&img, &p, p.functions.get(&(tk::PE_BASE + tk::PE_TEXT_RVA)).unwrap(), &|_| None);
+            assert!(["stack_20 = 5;", compared, ", stack_20);"].iter().all(|s| out.text.contains(s)), "{}", out.text);
+        }
     }
 
     #[test]
