@@ -40,7 +40,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Map a position in generated (bundled/minified) JavaScript back to its original file, line, column and name through a source map (a .map file, a script's sourceMappingURL, or an inline data: map). Lines are 1-based, columns 0-based UTF-16. Returns every original position at that point and nearby original source when the map embeds it.",
             beginner: "Turn a location in squashed website code back into the original source file and line.",
             toolset: Toolset::Javascript,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<TraceLocationParams>,
             run: js_source_locate,
@@ -51,7 +51,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Read a HAR capture offline: requests, methods, statuses, hosts, timings and an API surface grouped by method + origin + path template, with JSON bodies reduced to outlines (no values). Cookies, credential headers, URL user-info and credential-like query values are never kept; secrets the caller names are redacted in raw, URL-encoded and JSON-escaped forms. Paged (offset/limit) or pick entries with record_numbers.",
             beginner: "Understand which servers an app talked to and what it asked for, from a saved recording, without exposing passwords or cookies.",
             toolset: Toolset::Formats,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<NetworkCaptureParams>,
             run: web_recording_show,
@@ -62,7 +62,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Write the backend API a HAR capture observed as one OpenAPI 3.1 document per host: one operation per method and path template, with query parameters, request and response shapes by status. A field is required only if it appeared in every sample, and every operation and field keeps its sample count (x-observed-samples). Shapes only: no body value, cookie or credential is kept, and every path segment becomes a {segment_1}, {segment_2}... parameter, versions and common words included, unless you list it in literal_segments; a listed word that matches a hidden value is dropped and only counted. Secrets the caller names are redacted. It describes what was seen once, not the full server API.",
             beginner: "Turn a saved recording of an app's network traffic into an API description other tools can read, without exposing passwords or personal data.",
             toolset: Toolset::Formats,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<OpenApiExportParams>,
             run: web_openapi_export,
@@ -595,6 +595,7 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     // that by repeating every expanded root in its retained outputs.
     let mut source_budget = craft_anything_formats::sourcemap::InventoryLimits::default();
     let mut originals_truncated = false;
+    let mut maps_elsewhere = false;
     for (n, (rel, abs)) in inputs.iter().enumerate() {
         ctx.cancel.check()?;
         ctx.report(Some(n as f32 / inputs.len() as f32), format!("Recovering {rel}"));
@@ -649,11 +650,22 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             }
             // Originals embedded in a source map.
             if let Some(map) = find_map(abs, a.facts.source_map_url.as_deref()) {
-                for i in 0..map.sources.len() as u32 {
-                    let (Some(src), Some(content)) = (map.source_path(i), map.source_content(i)) else { continue };
-                    if map.ignore_list.contains(&i) || src.contains("node_modules") {
-                        continue;
-                    }
+                let mut maps = Vec::new();
+                with_sections(&map, &mut maps);
+                // Files of their own that the sections name aren't read.
+                let elsewhere: usize = maps.iter().map(|map| map.external_sections).sum();
+                if elsewhere > 0 {
+                    maps_elsewhere = true;
+                    notes.push(format!("{rel}: {elsewhere} part(s) of its source map are in other files, whose original sources were left out"));
+                }
+                let sources = maps.into_iter().flat_map(|map| {
+                    let ignored: std::collections::BTreeSet<u32> = map.ignore_list.iter().copied().collect();
+                    (0..map.sources.len() as u32).map(move |at| (map, at, ignored.contains(&at)))
+                });
+                for (i, (map, at, ignored)) in sources.enumerate() {
+                    ctx.cancel.check()?;
+                    let Some(content) = map.source_content(at).filter(|_| !ignored) else { continue };
+                    let Some(src) = map.source_path(at).filter(|src| !src.contains("node_modules")) else { continue };
                     let target = format!("sources/{}/{}", stem.trim_end_matches(".js"), safe_module_path(&src, ""));
                     let retained = src.len().saturating_add(target.len());
                     if source_budget.max_sources == 0 || retained > source_budget.max_bytes {
@@ -695,7 +707,7 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         out.display()
     );
     let mut coverage = Coverage::page(page.len() as u64, outputs.len() as u64, p.offset as u64);
-    if originals_truncated || !unlisted.is_empty() {
+    if originals_truncated || maps_elsewhere || !unlisted.is_empty() {
         coverage.status = CoverageStatus::Partial;
     }
     let mut b = EvidenceBuilder::new("js_sources_restore", Subject { kind: "javascript".into(), sha256: None, name: Some(p.path.clone()) }, env(ctx))
@@ -731,6 +743,14 @@ fn recovery_path_conflicts(root: &Path, components: &[String]) -> bool {
         }
     }
     false
+}
+
+/// `map` and the maps in its sections, in order: an index map keeps its sources in those.
+fn with_sections<'a>(map: &'a craft_anything_formats::sourcemap::SourceMap, out: &mut Vec<&'a craft_anything_formats::sourcemap::SourceMap>) {
+    out.push(map);
+    for (_, _, section) in &map.sections {
+        with_sections(section, out);
+    }
 }
 
 fn find_map(script: &Path, url: Option<&str>) -> Option<craft_anything_formats::sourcemap::SourceMap> {
@@ -918,6 +938,35 @@ mod tests {
                 .iter()
                 .any(|output| { output["kind"] == "original-source" && output["source_map_source"] == "src/original.js" })
         );
+    }
+
+    /// An index map, as bundlers write for a file joined from several, has its sources in sections.
+    #[test]
+    fn recover_writes_the_originals_of_every_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("app.js");
+        std::fs::write(&input, "export const compiled = 1;\n").unwrap();
+        let part = |source: &str| json!({"version": 3, "sources": ["src/main.js", "lib.js"], "sourcesContent": [source, "ignored"], "ignoreList": [1], "names": [], "mappings": ""});
+        let at = |line: u32| json!({"line": line, "column": 0});
+        let nested = json!({"version": 3, "sections": [{"offset": at(0), "map": part("two")}]});
+        let map = json!({"version": 3, "sections": [
+            {"offset": at(0), "map": part("one")},
+            {"offset": at(5), "map": nested},
+            {"offset": at(7), "map": part("three")},
+            {"offset": at(9), "url": "fourth.js.map"},
+        ]});
+        std::fs::write(input.with_extension("js.map"), serde_json::to_vec(&map).unwrap()).unwrap();
+        let out = dir.path().join("recovered");
+        let result = call(&Engine::new(crate::testing::session()), "js_sources_restore", json!({"path": input, "output_directory": out})).unwrap();
+        let outputs = result["result"]["outputs"].as_array().unwrap();
+        let written: Vec<String> = outputs
+            .iter()
+            .filter(|o| o["kind"] == "original-source")
+            .map(|o| std::fs::read_to_string(out.join(o["path"].as_str().unwrap())).unwrap())
+            .collect();
+        assert_eq!(written, ["one", "two", "three"], "{outputs:?}");
+        assert!(result["result"]["notes"][0].as_str().unwrap().contains("1 part(s) of its source map"), "{}", result["result"]["notes"]);
+        assert_eq!(result["coverage"]["status"], "partial");
     }
 
     /// A long shared source root must not let the recovery manifest retain more expanded path
