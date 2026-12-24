@@ -405,6 +405,107 @@ fn list_targets_over_http() {
 }
 
 #[test]
+fn approval_gated_browser_uses_one_socket_for_lists_and_page_commands() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let endpoint = format!("ws://127.0.0.1:{port}/devtools/browser/approval-test");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let (request, headers) = read_headers(&mut stream);
+        assert!(request.starts_with("GET /devtools/browser/approval-test "));
+        let key = headers.iter().find(|(k, _)| k == "sec-websocket-key").unwrap().1.as_str();
+        let accept = ws_accept(key);
+        write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+        let mut attached = false;
+        let mut screenshots = 0;
+        let mut lists = 0;
+        let mut input_actions = 0;
+        let mut last_id = 0;
+        while let Some(text) = ws_read(&mut stream) {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            let method = request["method"].as_str().unwrap();
+            let id = request["id"].as_u64().unwrap();
+            assert!(id > last_id, "message ids belong to the shared socket");
+            last_id = id;
+            let result = match method {
+                "Browser.getVersion" => {
+                    assert!(request["sessionId"].is_null());
+                    json!({"product": "Chrome/159", "protocolVersion": "1.3", "userAgent": "Chrome/159"})
+                }
+                "Target.getTargets" => {
+                    assert!(request["sessionId"].is_null());
+                    lists += 1;
+                    json!({"targetInfos": [{"targetId": "PAGE1", "type": "page", "url": "https://app.test/", "title": "Test page"}]})
+                }
+                "Target.attachToTarget" => {
+                    assert!(!attached);
+                    assert_eq!(request["params"], json!({"targetId": "PAGE1", "flatten": true}));
+                    attached = true;
+                    json!({"sessionId": "PAGE-SESSION"})
+                }
+                "Target.detachFromTarget" => {
+                    assert!(request["sessionId"].is_null());
+                    assert_eq!(request["params"]["sessionId"], "PAGE-SESSION");
+                    attached = false;
+                    json!({})
+                }
+                "Page.captureScreenshot" => {
+                    assert!(attached);
+                    assert_eq!(request["sessionId"], "PAGE-SESSION");
+                    screenshots += 1;
+                    // An event on an unrelated session must never be answered by this page client.
+                    ws_write(
+                        &mut stream,
+                        &json!({"method": "Page.javascriptDialogOpening", "sessionId": "OTHER", "params": {"type": "alert", "message": "other tab"}})
+                            .to_string(),
+                    );
+                    json!({"data": tiny_png_b64()})
+                }
+                "DOM.getDocument" => json!({"root": {"nodeId": 1}}),
+                "DOM.querySelector" => json!({"nodeId": 2}),
+                "Input.dispatchKeyEvent" => {
+                    assert!(attached);
+                    assert_eq!(request["sessionId"], "PAGE-SESSION");
+                    input_actions += 1;
+                    json!({})
+                }
+                _ => {
+                    assert!(attached);
+                    assert_eq!(request["sessionId"], "PAGE-SESSION");
+                    json!({})
+                }
+            };
+            ws_write(&mut stream, &json!({"id": id, "result": result}).to_string());
+        }
+        assert!(!attached, "the target session must be detached after the screenshot");
+        (lists, screenshots, input_actions)
+    });
+    let e = Engine::new(crate::testing::session());
+    let params = json!({"cdp_endpoint": endpoint, "launch": false, "timeout_secs": 5});
+    let list = call(&e, "web_pages_list", params.clone()).unwrap();
+    assert_eq!(list["result"]["product"], "Chrome/159");
+    assert_eq!(list["result"]["targets"][0]["id"], "PAGE1");
+    assert_eq!(list["result"]["targets"][0]["has_debugger"], true);
+    let shot = call(&e, "web_page_screenshot_take", json!({"cdp_endpoint": endpoint, "target_id": "PAGE1", "launch": false, "timeout_secs": 5})).unwrap();
+    assert!(shot["result"]["screenshot"]["base64"].is_string());
+    assert_eq!(shot["result"]["dialogs"], json!([]));
+    let walkthrough = e
+        .call(
+            "web_walkthrough_record",
+            json!({"cdp_endpoint": endpoint, "target_id": "PAGE1", "launch": false, "timeout_secs": 5,
+            "capture_network": false, "actions": [{"kind": "press", "selector": "button", "key": "Enter"}]}),
+            CallOptions::new(Caller::Mcp).with_consent(crate::Consent::Granted),
+        )
+        .unwrap()
+        .to_json();
+    assert_eq!(walkthrough["result"]["steps"][0]["status"], "ok");
+    call(&e, "web_pages_list", params).unwrap();
+    drop(e);
+    assert_eq!(server.join().unwrap(), (4, 1, 2));
+}
+
+#[test]
 fn walkthrough_applies_a_fixed_environment() {
     let (url, _) = fake_cdp();
     let e = Engine::new(crate::testing::session());

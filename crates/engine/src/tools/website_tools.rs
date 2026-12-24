@@ -15,7 +15,7 @@ use super::native_common::spec;
 use super::site_sign_in;
 use super::web_common::{self, Browser, LaunchOptions, ProfileChoice};
 use crate::tool::{Caller, Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
-use craft_anything_engines::cdp::{self, CdpClient, CdpEvent, Deadline, Endpoint, PAGE_MAX_MESSAGE, WsConn};
+use craft_anything_engines::cdp::{self, CdpClient, CdpEvent, Deadline, Endpoint, PAGE_MAX_MESSAGE};
 use craft_anything_evidence::{Authority, Confidence, Coverage, ErrorCode, EvidenceBuilder, Limitation, Location, Subject, ToolError, sha256_hex};
 use craft_anything_platform::sync::Mutex;
 use schemars::JsonSchema;
@@ -248,7 +248,7 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     if !(320..=3840).contains(&p.width) || !(320..=4000).contains(&p.height) {
         return Err(ToolError::invalid("width must be 320..=3840 and height 320..=4000"));
     }
-    let own = p.cdp_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(own_endpoint).transpose()?;
+    let own = p.cdp_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|given| own_endpoint(ctx, given)).transpose()?;
     if own.is_some() && p.signed_in == Some(true) {
         return Err(ToolError::invalid(
             "signed_in: true uses a saved sign-in, but cdp_endpoint opens the page in your own browser, which keeps its own sign-ins",
@@ -419,33 +419,17 @@ fn profile_limitation(signed_in: Option<&str>) -> Limitation {
 const OWN_BROWSER: &str =
     "Opened in a new tab of your own browser: pages show what that browser is signed in to, so screenshots and page text may show your own account's data.";
 
-/// The person's own browser's endpoint: a bare port or a `ws://` debugger address stand for its
-/// `http://` origin. Only loopback is accepted ([`cdp::parse_endpoint`]), so nothing is scanned
-/// and no other computer is reached.
-fn own_endpoint(given: &str) -> Result<Endpoint, ToolError> {
+/// The person's own browser's loopback endpoint, including an approval-gated browser socket.
+fn own_endpoint(ctx: &mut Ctx<'_>, given: &str) -> Result<Endpoint, ToolError> {
     if !given.is_empty() && given.bytes().all(|b| b.is_ascii_digit()) {
-        return cdp::parse_endpoint(&format!("http://127.0.0.1:{given}"));
+        return web_common::external_endpoint(ctx, &format!("http://127.0.0.1:{given}"));
     }
-    match given.strip_prefix("ws://") {
-        Some(rest) => cdp::parse_endpoint(&format!("http://{}", rest.split('/').next().unwrap_or_default())),
-        None => cdp::parse_endpoint(given),
-    }
+    web_common::external_endpoint(ctx, given)
 }
-
-/// Largest answer to a browser-level command (a tab id, nothing bigger).
-const BROWSER_MAX_MESSAGE: usize = 1 << 20;
 
 /// One command on the browser's own connection rather than a page's: opening and closing tabs.
 fn browser_call(ep: &Endpoint, method: &str, params: Value, dl: &Deadline) -> Result<Value, ToolError> {
-    let version = cdp::json_version(ep, dl)?;
-    let ws = version.get("webSocketDebuggerUrl").and_then(Value::as_str).ok_or_else(|| {
-        ToolError::new(ErrorCode::EngineMissing, "the browser doesn't give its own debugger address (another client may be attached)")
-            .with_remediation("Close other DevTools clients of the browser and try again.")
-    })?;
-    let mut client = CdpClient::new(WsConn::connect(&cdp::ws_target(ws, ep)?, BROWSER_MAX_MESSAGE, dl)?);
-    let r = client.call(method, params, None, dl);
-    client.close(dl);
-    r
+    cdp::browser_call(ep, method, params, dl)
 }
 
 /// A new blank tab in the person's browser at `ep`, to study in without touching their others.

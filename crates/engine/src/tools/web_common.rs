@@ -5,7 +5,7 @@
 
 use crate::tool::Ctx;
 use craft_anything_analysis::web_har::{contains_ascii_ci, encode_query, replace_needles_with};
-use craft_anything_engines::cdp::{self, CdpClient, CdpEvent, Deadline, Endpoint, WsConn};
+use craft_anything_engines::cdp::{self, CdpClient, CdpEvent, Deadline, Endpoint};
 use craft_anything_evidence::{Environment, ErrorCode, ToolError, host_triple, sha256_hex};
 use craft_anything_platform::process::{Process, RunningProcess, StdinMode};
 use serde_json::{Value, json};
@@ -184,6 +184,51 @@ fn snap_in_script(script: &[u8]) -> Option<std::path::PathBuf> {
     })
 }
 
+/// Locate the default local Chrome profile. Only its published debugging address is read,
+/// never the browser's profile data or credentials.
+fn chrome_debug_address() -> Option<std::path::PathBuf> {
+    let profile = if cfg!(target_os = "macos") {
+        dirs::home_dir()?.join("Library/Application Support/Google/Chrome")
+    } else if cfg!(target_os = "windows") {
+        std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)?.join("Google/Chrome/User Data")
+    } else {
+        dirs::config_dir()?.join("google-chrome")
+    };
+    Some(profile.join("DevToolsActivePort"))
+}
+
+/// Interpret an explicitly supplied port as Chrome's approval-gated socket when it matches the
+/// address published by the running browser. Other CDP servers keep their own HTTP discovery.
+pub(crate) fn external_endpoint(ctx: &mut Ctx<'_>, given: &str) -> Result<Endpoint, ToolError> {
+    let mut endpoint = cdp::parse_endpoint(given)?;
+    if !endpoint.is_native()
+        && endpoint.origin.starts_with("http://127.0.0.1:")
+        && let Some(file) = chrome_debug_address()
+        && let Ok(text) = std::fs::read_to_string(file)
+        && let Some(address) = native_address(&endpoint, &text)
+    {
+        endpoint = cdp::parse_endpoint(&address)?;
+    }
+    // Keep the approved socket for subsequent tools in the same engine/MCP session.
+    if let Some(previous) = ctx.session.ext.get::<Endpoint>()
+        && *previous == endpoint
+    {
+        return Ok((*previous).clone());
+    }
+    ctx.session.ext.insert(std::sync::Arc::new(endpoint.clone()));
+    Ok(endpoint)
+}
+
+fn native_address(endpoint: &Endpoint, published: &str) -> Option<String> {
+    let mut lines = published.lines();
+    let port = lines.next()?.trim().parse::<u16>().ok()?;
+    let path = lines.next()?.trim();
+    if port != endpoint.port() || !path.starts_with("/devtools/browser/") {
+        return None;
+    }
+    Some(format!("ws://127.0.0.1:{port}{path}"))
+}
+
 impl Browser {
     /// The profile folder of a browser we launched (deleted when this is dropped).
     pub(crate) fn profile_dir(&self) -> Option<&std::path::Path> {
@@ -212,9 +257,9 @@ impl Browser {
     }
 
     /// Resolve a browser from an optional endpoint, falling back to launching a located Chromium.
-    pub fn resolve(ctx: &Ctx<'_>, cdp_endpoint: Option<&str>, opts: &LaunchOptions, dl: &Deadline) -> Result<Browser, ToolError> {
+    pub fn resolve(ctx: &mut Ctx<'_>, cdp_endpoint: Option<&str>, opts: &LaunchOptions, dl: &Deadline) -> Result<Browser, ToolError> {
         if let Some(ep_str) = cdp_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
-            let endpoint = cdp::parse_endpoint(ep_str)?;
+            let endpoint = external_endpoint(ctx, ep_str)?;
             let version = cdp::json_version(&endpoint, dl)?;
             return Ok(Browser {
                 product: version.get("Browser").and_then(Value::as_str).unwrap_or("unknown").to_string(),
@@ -433,13 +478,7 @@ impl Browser {
 
 /// Connect a page/renderer target's WebSocket and build a JSON-RPC client.
 pub fn connect_target(browser: &Browser, target: &Value, max_message: usize, dl: &Deadline) -> Result<CdpClient, ToolError> {
-    let ws_url = target.get("webSocketDebuggerUrl").and_then(Value::as_str).ok_or_else(|| {
-        ToolError::new(ErrorCode::EngineMissing, "the target has no webSocketDebuggerUrl (another client may be attached)")
-            .with_remediation("Close other DevTools clients, or pick a different target.")
-    })?;
-    let wt = cdp::ws_target(ws_url, &browser.endpoint)?;
-    let conn = WsConn::connect(&wt, max_message, dl)?;
-    Ok(CdpClient::new(conn))
+    cdp::connect_target(&browser.endpoint, target, max_message, dl)
 }
 
 /// Connect to a page, enable the Page domain that delivers `Page.javascriptDialogOpening`, and
@@ -1291,6 +1330,14 @@ impl StderrTail {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_address_matches_the_requested_port() {
+        let endpoint = craft_anything_engines::cdp::parse_endpoint("http://127.0.0.1:9222").unwrap();
+        assert_eq!(super::native_address(&endpoint, "9222\n/devtools/browser/test\n").as_deref(), Some("ws://127.0.0.1:9222/devtools/browser/test"));
+        assert!(super::native_address(&endpoint, "9223\n/devtools/browser/test").is_none());
+        assert!(super::native_address(&endpoint, "9222\n/devtools/page/other").is_none());
+    }
+
     /// The dialogs a page opened are reported with the first line of their message and the answer
     /// `answering_dialogs` gives: alerts accepted, confirm/prompt dismissed.
     #[test]
