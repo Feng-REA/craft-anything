@@ -22,6 +22,9 @@ use std::sync::{Arc, OnceLock};
 pub enum AssetKind {
     Image,
     Model3d,
+    Speech,
+    SoundEffect,
+    Music,
 }
 
 /// Picture shapes, with their pixel size.
@@ -122,10 +125,35 @@ impl Model3d {
     }
 }
 
+/// An audio model from the table (speech, sound effect, or music).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AudioModel {
+    pub id: String,
+    pub provider: String,
+    pub name: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub usd: f64,
+    #[serde(default)]
+    pub licence: String,
+}
+
+impl AudioModel {
+    pub fn cost(&self) -> f64 {
+        self.usd
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 struct Defaults {
     image: String,
     model_3d: String,
+    #[serde(default)]
+    speech: String,
+    #[serde(default)]
+    sound_effect: String,
+    #[serde(default)]
+    music: String,
 }
 
 /// The models assets are made with and their prices (`assets.toml`).
@@ -136,6 +164,12 @@ pub struct Catalogue {
     image: Vec<ImageModel>,
     #[serde(default)]
     model_3d: Vec<Model3d>,
+    #[serde(default)]
+    speech: Vec<AudioModel>,
+    #[serde(default)]
+    sound_effect: Vec<AudioModel>,
+    #[serde(default)]
+    music: Vec<AudioModel>,
 }
 
 fn price_ok(usd: f64) -> bool {
@@ -166,13 +200,22 @@ impl Catalogue {
                 low <= high
             }
         });
+        c.speech.retain(|m| price_ok(m.usd) && !m.endpoint.trim().is_empty());
+        c.sound_effect.retain(|m| price_ok(m.usd) && !m.endpoint.trim().is_empty());
+        c.music.retain(|m| price_ok(m.usd) && !m.endpoint.trim().is_empty());
         Ok(c)
     }
 
     /// The defaults the table ships with, in code: Nano Banana Pro and Tripo P1 on fal.ai.
     pub fn fallback() -> Catalogue {
         Catalogue {
-            default: Defaults { image: "nano-banana-pro".into(), model_3d: "tripo-p1".into() },
+            default: Defaults {
+                image: "nano-banana-pro".into(),
+                model_3d: "tripo-p1".into(),
+                speech: String::new(),
+                sound_effect: String::new(),
+                music: String::new(),
+            },
             image: vec![ImageModel {
                 id: "nano-banana-pro".into(),
                 provider: fal::ID.into(),
@@ -193,6 +236,9 @@ impl Catalogue {
                 faces: [48, 20_000],
                 licence: String::new(),
             }],
+            speech: Vec::new(),
+            sound_effect: Vec::new(),
+            music: Vec::new(),
         }
     }
 
@@ -221,6 +267,38 @@ impl Catalogue {
             missing("3D model generator", id, &known)
         })
     }
+
+    pub fn speech_models(&self) -> &[AudioModel] {
+        &self.speech
+    }
+
+    pub fn sound_effect_models(&self) -> &[AudioModel] {
+        &self.sound_effect
+    }
+
+    pub fn music_models(&self) -> &[AudioModel] {
+        &self.music
+    }
+
+    pub fn speech_model(&self, id: Option<&str>) -> Result<&AudioModel, ToolError> {
+        audio_model("speech model", &self.speech, &self.default.speech, id)
+    }
+
+    pub fn sound_effect_model(&self, id: Option<&str>) -> Result<&AudioModel, ToolError> {
+        audio_model("sound-effect model", &self.sound_effect, &self.default.sound_effect, id)
+    }
+
+    pub fn music_model(&self, id: Option<&str>) -> Result<&AudioModel, ToolError> {
+        audio_model("music model", &self.music, &self.default.music, id)
+    }
+}
+
+fn audio_model<'a>(what: &str, models: &'a [AudioModel], default_id: &str, id: Option<&str>) -> Result<&'a AudioModel, ToolError> {
+    let id = id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default_id);
+    models.iter().find(|m| m.id == id).ok_or_else(|| {
+        let known: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        missing(what, id, &known)
+    })
 }
 
 fn missing(what: &str, id: &str, known: &[&str]) -> ToolError {
@@ -267,6 +345,42 @@ impl AssetRequest<'_> {
     }
 }
 
+/// An audio asset to generate, with the table entry that says where and at what price.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum AudioRequest<'a> {
+    /// Spoken dialogue or narration from text.
+    Speech { model: &'a AudioModel, text: &'a str, voice: Option<&'a str> },
+    /// A sound effect from a description.
+    SoundEffect { model: &'a AudioModel, prompt: &'a str, duration_seconds: Option<f64> },
+    /// Music from a description.
+    Music { model: &'a AudioModel, prompt: &'a str, duration_seconds: Option<f64> },
+}
+
+impl AudioRequest<'_> {
+    pub fn kind(&self) -> AssetKind {
+        match self {
+            AudioRequest::Speech { .. } => AssetKind::Speech,
+            AudioRequest::SoundEffect { .. } => AssetKind::SoundEffect,
+            AudioRequest::Music { .. } => AssetKind::Music,
+        }
+    }
+
+    pub fn model(&self) -> &AudioModel {
+        match self {
+            AudioRequest::Speech { model, .. } | AudioRequest::SoundEffect { model, .. } | AudioRequest::Music { model, .. } => model,
+        }
+    }
+
+    pub fn provider(&self) -> &str {
+        &self.model().provider
+    }
+
+    pub fn listed_cost(&self) -> f64 {
+        self.model().cost()
+    }
+}
+
 /// A generated file: where the provider keeps it, its bytes, and what it cost.
 #[derive(Debug, Clone)]
 pub struct Generated {
@@ -300,6 +414,21 @@ pub trait AssetProvider: Send + Sync {
     }
     /// Make it with the person's `key`; the result carries what it actually cost.
     fn generate(&self, key: &str, req: &AssetRequest) -> Result<Generated, ToolError>;
+    /// What an audio request will cost, before anything is spent.
+    fn estimate_audio(&self, req: &AudioRequest) -> Result<f64, ToolError> {
+        Ok(req.listed_cost())
+    }
+    /// Make an audio asset with the person's `key`; the result carries what it actually cost.
+    fn generate_audio(&self, _key: &str, req: &AudioRequest) -> Result<Generated, ToolError> {
+        let kind = match req.kind() {
+            AssetKind::Speech => "speech",
+            AssetKind::SoundEffect => "sound effects",
+            AssetKind::Music => "music",
+            AssetKind::Image => "pictures",
+            AssetKind::Model3d => "3D models",
+        };
+        Err(ToolError::new(ErrorCode::FeatureMissing, format!("{} does not generate {kind}.", self.name())))
+    }
 }
 
 /// The asset providers a project can use.
@@ -346,6 +475,15 @@ impl AssetProviders {
         self.get(id).ok_or_else(|| {
             ToolError::new(ErrorCode::FeatureMissing, format!("No asset provider called \"{id}\" is available."))
                 .with_remediation("Check the asset table, or generate assets with simple shapes and colours instead.")
+        })
+    }
+
+    /// The provider that makes an audio `req`.
+    pub fn for_audio_request(&self, req: &AudioRequest) -> Result<Arc<dyn AssetProvider>, ToolError> {
+        let id = req.provider();
+        self.get(id).ok_or_else(|| {
+            ToolError::new(ErrorCode::FeatureMissing, format!("No asset provider called \"{id}\" is available."))
+                .with_remediation("Check the asset table, or use your own audio files instead.")
         })
     }
 }

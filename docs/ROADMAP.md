@@ -3137,7 +3137,7 @@ per PR.
       model list, fal and ComfyUI included. The model list is cached per account, not only per
       provider and type
 - [ ] Speech, sound-effect and music tools, each result saved with its receipt before the file is
-      published, and never over a file that's already there
+      published, and never over a file that's already there — claimed: lcasarin-maker, branch feature/r2.12-audio-asset-tools
 - [ ] A Scenario provider (pictures), its dry run checked against Scenario's documented responses
 - [ ] An ElevenLabs provider (speech, sound effects, music), its credit rates taken from its
       published prices
