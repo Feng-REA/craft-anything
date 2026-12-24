@@ -350,7 +350,8 @@ impl RawLog {
 }
 
 /// One raw record per agent and origin, so agents running at once each keep their own and a
-/// build's cap cannot evict a console AI's history.
+/// build's cap cannot evict a console AI's history. A record whose reply is still streaming stays
+/// until the reply closes, so chunk-spanning redaction keeps its buffered context.
 #[derive(Debug, Default)]
 pub struct RawStreams {
     /// In the order the agents first appeared, each with when it was last updated and where it
@@ -360,17 +361,30 @@ pub struct RawStreams {
 }
 
 impl RawStreams {
+    /// Let go the least recently updated records of `origin` without a live reply until their
+    /// count is within [`AGENTS`] (or leaves room for one more). A live reply buffer is never
+    /// dropped: later text chunks need it as scrubbing context.
+    fn trim_origin(&mut self, origin: RawStreamOrigin, making_room: bool) {
+        let cap = if making_room { AGENTS.saturating_sub(1) } else { AGENTS };
+        let mut count = self.logs.iter().filter(|(_, _, o)| *o == origin).count();
+        while count > cap {
+            let Some(oldest) =
+                self.logs.iter().enumerate().filter(|(_, (_, l, o))| *o == origin && l.open().is_none()).min_by_key(|(_, (t, _, _))| *t).map(|(i, _)| i)
+            else {
+                break;
+            };
+            self.logs.remove(oldest);
+            count -= 1;
+        }
+    }
+
     /// The record for `agent`, started if there is none. Past [`AGENTS`] of one origin, the
-    /// record of that origin updated longest ago goes.
+    /// record of that origin updated longest ago without a live reply goes.
     fn log_mut(&mut self, agent: &str, origin: RawStreamOrigin) -> Option<&mut RawLog> {
         self.clock = self.clock.saturating_add(1);
         let now = self.clock;
         if !self.logs.iter().any(|(_, l, o)| l.agent == agent && *o == origin) {
-            if self.logs.iter().filter(|(_, _, o)| *o == origin).count() >= AGENTS
-                && let Some(oldest) = self.logs.iter().enumerate().filter(|(_, (_, _, o))| *o == origin).min_by_key(|(_, (t, _, _))| *t).map(|(i, _)| i)
-            {
-                self.logs.remove(oldest);
-            }
+            self.trim_origin(origin, true);
             self.logs.push((now, RawLog::new(agent), origin));
         }
         let slot = self.logs.iter_mut().find(|(_, l, o)| l.agent == agent && *o == origin)?;
@@ -388,6 +402,7 @@ impl RawStreams {
         if let Some(log) = self.log_mut(agent, origin) {
             log.record_sent(text);
         }
+        self.trim_origin(origin, false);
     }
 
     /// Events polled from `agent`'s conversation, in order.
@@ -402,6 +417,7 @@ impl RawStreams {
         {
             log.record(events);
         }
+        self.trim_origin(origin, false);
     }
 
     /// The record for one producer, keeping console AIs and project builds with the same name
@@ -607,5 +623,34 @@ mod tests {
         }
         assert!(s.get_as("Build: /p/0/snake", RawStreamOrigin::Build).is_none(), "the oldest build goes");
         assert!(s.get_as(&format!("Build: /p/{AGENTS}/snake"), RawStreamOrigin::Build).is_some());
+    }
+
+    #[test]
+    fn live_reply_buffers_survive_retention_and_keep_chunk_context() {
+        let mut s = RawStreams::default();
+        s.record_as("Build: /victim", RawStreamOrigin::Build, &[delta("token=")]);
+        for i in 0..AGENTS - 1 {
+            s.record_sent_as(&format!("Build: /filler-{i}"), RawStreamOrigin::Build, "filler");
+        }
+        for i in 0..2 {
+            s.record_sent_as(&format!("Build: /extra-{i}"), RawStreamOrigin::Build, "extra");
+        }
+        assert!(s.get_as("Build: /victim", RawStreamOrigin::Build).is_some(), "a live reply buffer is not evicted");
+        s.record_as("Build: /victim", RawStreamOrigin::Build, &[delta("secretvalue123")]);
+        let text: String =
+            s.get_as("Build: /victim", RawStreamOrigin::Build).map(|l| l.entries().map(|e| e.text.clone()).collect::<Vec<_>>().join("|")).unwrap_or_default();
+        assert!(text.contains("token="), "{text}");
+        assert!(!text.contains("secretvalue123"), "scrubbing lost the earlier chunk: {text}");
+    }
+
+    #[test]
+    fn all_live_replies_may_exceed_the_cap_and_it_recovers_once_they_close() {
+        let mut s = RawStreams::default();
+        for i in 0..=AGENTS {
+            s.record_as(&format!("Build: /{i}"), RawStreamOrigin::Build, &[delta("hi")]);
+        }
+        assert_eq!(s.streams().count(), AGENTS + 1, "no live reply is evicted");
+        s.record_sent_as("Build: /0", RawStreamOrigin::Build, "done");
+        assert_eq!(s.streams().count(), AGENTS, "closing a reply lets the cap recover");
     }
 }
