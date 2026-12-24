@@ -3369,7 +3369,7 @@ Owner: open · Status: in progress
       keeps no more), and one whose recorded name was hidden is refused
 - [ ] Stand-in backend: a coding agent's builder starts its stand-ins through its own MCP server, so a
       build's check can't take them back to the start, and the builder's trial requests during its turn
-      still move what the check then reads
+      still move what the check then reads — claimed: lcasarin-maker, branch test/r3.11-standin-restart-scope (#3296)
 - [x] Tell the builder about the stand-in backend in a website's brief, when the capture kept a
       recording (`capture/*.har`): what `web_standin_build`, `web_standin_start` and the rest do
       (`brief::standin_words`); Deep mode only, since Clean room reads nothing inside the original
