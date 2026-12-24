@@ -237,6 +237,17 @@ pub fn language_files(app: &std::path::Path) -> LanguageFiles {
     craft_anything_engine::toolchains::catalogue().iter().map(|t| (t.name.as_str(), t.marker_files(app).map(|f| f.into_iter().map(stat).collect()))).collect()
 }
 
+/// The [`language_files`] nothing has written since `at_ms`: what was there before a request made
+/// then, when the turn that worked on it was cut off and what it had seen before is gone.
+pub fn language_files_before(app: &std::path::Path, at_ms: u64) -> LanguageFiles {
+    let since = |time: std::time::SystemTime| time.duration_since(std::time::UNIX_EPOCH).is_ok_and(|t| t.as_millis() >= u128::from(at_ms));
+    let mut all = language_files(app);
+    for files in all.iter_mut().filter_map(|(_, files)| files.as_mut()) {
+        files.retain(|(_, _, time)| !time.is_some_and(since));
+    }
+    all
+}
+
 /// `asked`, the stack a follow-up request names, when the build moved to it: the turn wrote one of
 /// its language's files in `app` (new or changed since `before`, its manifest or its code; a
 /// deleted file or an old `main.py` left as it was isn't a move), with its own dependencies when
