@@ -348,7 +348,10 @@ impl<'a> D<'a> {
             let ctx = self.pop_context()?;
             return Ok(N::Nominal { kind: 'P', ctx: Box::new(ctx), name });
         }
-        self.pop_type()
+        match self.pop_type()? {
+            proto @ N::Nominal { kind: 'P', .. } => Ok(proto),
+            _ => Err("expected a protocol".into()),
+        }
     }
 
     /// Decode a Swift-modified Punycode encoded identifier.
@@ -1065,10 +1068,13 @@ impl<'a> D<'a> {
         self.push(N::Global { prefix: "enum case for".into(), inner: Box::new(inner), suffix: String::new() })
     }
 
-    /// A whole type as the operand of a witness accessor. A module, a name, a member or another
-    /// global (a metadata or witness symbol) before it is not one.
+    /// A whole type as the operand of a witness accessor. A module, a name, a member, another
+    /// global (a metadata or witness symbol) or a variadic parameter's type before it is not one.
     fn witness_type(&mut self) -> R<N> {
-        if matches!(self.stack.last(), Some(N::Global { .. } | N::Entity { .. } | N::Conformance { .. } | N::Extension { .. } | N::OpaqueDecl(_))) {
+        if matches!(
+            self.stack.last(),
+            Some(N::Global { .. } | N::Entity { .. } | N::Conformance { .. } | N::Extension { .. } | N::OpaqueDecl(_) | N::Variadic(_))
+        ) {
             return Err("witness operand is not a type".into());
         }
         self.pop_type()
@@ -1457,6 +1463,44 @@ impl<'a> D<'a> {
 
     fn note_param(&mut self, idx: u64) {
         self.max_param = Some(self.max_param.map_or(idx, |m| m.max(idx)));
+    }
+
+    /// What a generic requirement asks of its left operand, by the letter after `R`: ` == T`, `: P`,
+    /// `: AnyObject` or `: ~Swift.Copyable`.
+    fn requirement_rest(&mut self, kind: u8, inverse: u64) -> R<String> {
+        Ok(match kind {
+            b's' | b't' | b'T' | b'S' => format!(" == {}", render(&self.witness_type()?, 0)),
+            b'b' | b'c' | b'C' | b'B' => format!(": {}", render(&self.witness_type()?, 0)),
+            b'l' | b'm' | b'M' | b'L' => format!(": {}", self.layout()?),
+            b'i' | b'j' | b'J' | b'I' => match inverse {
+                0 => ": ~Swift.Copyable".into(),
+                1 => ": ~Swift.Escapable".into(),
+                n => format!(": ~Swift.<bit {n}>"),
+            },
+            // The right operand is a protocol, which `swift-demangle` also takes written out as a
+            // plain name with its module (`s16TextOutputStream` for `A: Swift.TextOutputStream`)
+            // instead of a protocol kind letter.
+            _ => format!(": {}", render(&self.pop_protocol()?, 0)),
+        })
+    }
+
+    /// The layout a type must have. `C` is any class; the others come from the standard library's
+    /// own specializations, some with a size, or a size and an alignment, in bits.
+    fn layout(&mut self) -> R<String> {
+        let letter = self.next()?;
+        Ok(match letter {
+            b'C' => "AnyObject".into(),
+            b'D' => "_NativeClass".into(),
+            b'N' => "_NativeRefCountedObject".into(),
+            b'R' => "_RefCountedObject".into(),
+            b'T' => "_Trivial".into(),
+            b'U' => "_UnknownLayout".into(),
+            b'e' => format!("_Trivial({})", self.index()?),
+            b'E' => format!("_Trivial({}, {})", self.index()?, self.index()?),
+            b'm' => format!("_TrivialAtMost({})", self.index()?),
+            b'M' => format!("_TrivialAtMost({}, {})", self.index()?, self.index()?),
+            _ => return Err("unsupported layout requirement".into()),
+        })
     }
 
     /// Whether an associated type name is on top of the stack: an identifier, optionally with the
@@ -2156,23 +2200,21 @@ impl<'a> D<'a> {
             },
             b'R' => {
                 let kind = self.next()?;
-                // `RS` is a same-type requirement whose left operand is
+                // `Ri`, `Rj`, `RJ` and `RI` say first which protocol the `~` is before.
+                let inverse = if matches!(kind, b'i' | b'j' | b'J' | b'I') { self.index()? } else { 0 };
+                // `RS`, `RB`, `RQ`, `RL` and `RI` are requirements whose left operand is
                 // supplied on the stack, not a following parameter marker.
-                if kind == b'S' {
-                    let left = self.pop_type()?;
-                    let right = self.pop_type()?;
-                    if matches!(left, N::Global { .. }) || matches!(right, N::Global { .. }) {
-                        return Err("expected a type".into());
-                    }
-                    let text = format!("{} == {}", render(&left, 0), render(&right, 0));
-                    return self.push(N::Requirement(text));
+                if matches!(kind, b'S' | b'B' | b'Q' | b'L' | b'I') {
+                    let left = self.witness_type()?;
+                    let rest = self.requirement_rest(kind, inverse)?;
+                    return self.push(N::Requirement(render(&left, 0) + &rest));
                 }
                 // A leading `s`/`t`/`T` turns `R` into a same-type
                 // requirement (`A == B` / `A.X == B`); the next byte is then
                 // the parameter marker, as for a conformance requirement.
                 let same_type = matches!(kind, b's' | b't' | b'T');
-                let member_conf = matches!(kind, b'p' | b'P');
-                let param_marker = if same_type || member_conf { self.next()? } else { kind };
+                let member_conf = matches!(kind, b'p' | b'P' | b'c' | b'C' | b'm' | b'M' | b'j' | b'J');
+                let param_marker = if same_type || member_conf || matches!(kind, b'b' | b'l' | b'i') { self.next()? } else { kind };
                 let (param, depth, idx) = match param_marker {
                     b'z' => ("A".to_string(), 0, 0),
                     b'_' => ("B".into(), 0, 1),
@@ -2198,27 +2240,27 @@ impl<'a> D<'a> {
                 let members = if same_type || member_conf {
                     let mut ms = Vec::new();
                     match kind {
-                        b't' | b'p' => {
+                        b't' | b'p' | b'c' | b'm' | b'j' => {
                             if !self.assoc_name_on_top() {
                                 return Err("associated type name for Rt".into());
                             }
                             ms.push(self.pop_assoc_name()?);
                         }
-                        b'T' | b'P' => {
-                            while self.assoc_name_on_top() || matches!(self.stack.last(), Some(N::FirstMarker)) {
-                                if matches!(self.stack.last(), Some(N::FirstMarker)) {
-                                    let _ = self.stack.pop();
-                                    if !self.assoc_name_on_top() {
-                                        return Err("associated type name for RT".into());
-                                    }
-                                }
-                                ms.push(self.pop_assoc_name()?);
+                        // A path of names, the first of which has a `_` after it.
+                        b'T' | b'P' | b'C' | b'M' | b'J' => loop {
+                            let first = self.pop_if(|n| matches!(n, N::FirstMarker)).is_some();
+                            if !self.assoc_name_on_top() {
+                                return Err("associated type name for RT".into());
                             }
-                        }
+                            ms.push(self.pop_assoc_name()?);
+                            if first {
+                                break;
+                            }
+                        },
                         _ => {}
                     }
                     ms.reverse();
-                    if matches!(kind, b't' | b'T' | b'p' | b'P') && !ms.is_empty() {
+                    if !ms.is_empty() {
                         let mut left = N::Param(depth, idx);
                         for m in &ms {
                             left = N::Member { base: Box::new(left), name: m.clone() };
@@ -2229,23 +2271,9 @@ impl<'a> D<'a> {
                 } else {
                     Vec::new()
                 };
-                // A conformance requirement's right operand is a protocol, which `swift-demangle`
-                // also takes written out as a plain name with its module (`s16TextOutputStream` for
-                // `A: Swift.TextOutputStream`) instead of a protocol kind letter. The right operand
-                // of a same-type requirement is a type, so that branch stays strict.
-                let proto = if same_type { self.pop_type()? } else { self.pop_protocol()? };
-                let text = if same_type {
-                    if members.is_empty() {
-                        format!("{param} == {}", render(&proto, 0))
-                    } else {
-                        format!("{param}.{} == {}", members.join("."), render(&proto, 0))
-                    }
-                } else if member_conf && !members.is_empty() {
-                    format!("{param}.{}: {}", members.join("."), render(&proto, 0))
-                } else {
-                    format!("{param}: {}", render(&proto, 0))
-                };
-                self.push(N::Requirement(text))
+                let subject = if members.is_empty() { param } else { format!("{param}.{}", members.join(".")) };
+                let rest = self.requirement_rest(kind, inverse)?;
+                self.push(N::Requirement(subject + &rest))
             }
             b'S' => self.standard(),
             b'T' => {
