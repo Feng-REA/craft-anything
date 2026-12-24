@@ -91,6 +91,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
     let mut remaining = max_nodes.saturating_sub(out.nodes.len());
     let mut blocks: Vec<Vec<Insn>> = Vec::new();
     let mut complete_blocks = Vec::new();
+    let mut it = crate::decode::ItBlock::default();
     for b in &f.blocks {
         if remaining == 0 {
             out.truncated = true;
@@ -107,6 +108,9 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
             }
             if mode == Mode::A64 {
                 consts.apply(&mut i);
+            }
+            if mode == Mode::T32 {
+                it.apply(&mut i);
             }
             // Calls define the return register and clobber the scratch registers.
             if matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) {
@@ -188,8 +192,10 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
             return;
         }
         let conditional_call = i.cond.is_some() && matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. });
-        if conditional_call && noreturn_calls.contains(&i.addr) {
-            // Only the skipped path continues; a non-returning call supplies no later value.
+        let leaves = i.cond.is_some() && matches!(i.flow, Flow::Return | Flow::IndirectJump { .. });
+        if leaves || conditional_call && noreturn_calls.contains(&i.addr) {
+            // Only the skipped path continues; a return, a jump or a non-returning call supplies no
+            // later value.
             return;
         }
         for w in &i.writes {
@@ -371,6 +377,17 @@ mod tests {
             let value = flow.nodes.iter().find(|n| n.addr == Some(0x1000)).unwrap();
             let ret = flow.nodes.iter().find(|n| n.addr == Some(ret_addr)).unwrap();
             assert!(flow.edges.iter().any(|e| e.from == value.id && e.to == ret.id && e.register == register), "{flow:?}");
+        }
+    }
+
+    /// A conditional move leaves the earlier value there when its condition fails.
+    #[test]
+    fn the_value_a_conditional_move_may_keep_reaches_the_return() {
+        // mov rax, rdi; test rsi, rsi; cmovne rax, rsi; ret
+        let flow = raw_flow(vec![0x48, 0x89, 0xf8, 0x48, 0x85, 0xf6, 0x48, 0x0f, 0x45, 0xc6, 0xc3], craft_anything_formats::Arch::X86_64, false);
+        let at = |addr| flow.nodes.iter().find(|n| n.addr == Some(addr)).unwrap().id;
+        for (from, to) in [(0x1000, 0x1006), (0x1006, 0x100a)] {
+            assert!(flow.edges.iter().any(|e| e.from == at(from) && e.to == at(to) && e.register == "rax"), "{flow:?}");
         }
     }
 
