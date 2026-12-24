@@ -1938,7 +1938,7 @@ fn simplify(lines: &mut Vec<Line>) {
 
 /// Lift `f` to pseudo-C. `names` resolves user-given names (annotations) first.
 pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Option<String>) -> Pseudo {
-    let mode = prog.mode;
+    let mode = img.mode_at(f.entry).unwrap_or(prog.mode);
     let arg_regs: &'static [&'static str] = match mode {
         Mode::X64 if img.bin.format == Format::Pe => &["rcx", "rdx", "r8", "r9"],
         Mode::X64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
@@ -1964,7 +1964,7 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
             if mode == Mode::A64 {
                 consts.apply(&mut i);
             }
-            if mode == Mode::T32 {
+            if img.mode_at(a).unwrap_or(mode) == Mode::T32 {
                 it.apply(&mut i);
             }
             a = i.end();

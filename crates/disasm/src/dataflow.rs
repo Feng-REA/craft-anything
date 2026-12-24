@@ -110,7 +110,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
             if mode == Mode::A64 {
                 consts.apply(&mut i);
             }
-            if mode == Mode::T32 {
+            if img.mode_at(a).unwrap_or(mode) == Mode::T32 {
                 it.apply(&mut i);
             }
             // Calls define the return register and clobber the scratch registers.
