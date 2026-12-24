@@ -54,13 +54,28 @@ pub fn build_agent(root: &Path) -> String {
 }
 
 /// The stream's name as shown in the picker: only a project build's fixed `Build:` prefix is
-/// translated. A console backend may be named anything, including text starting with `Build: `,
-/// so its origin decides, not the key's spelling.
+/// translated, and a build shows its folder name rather than its whole root. A console backend
+/// may be named anything, including text starting with `Build: `, so its origin decides, not the
+/// key's spelling.
 fn agent_label(agent: &str, origin: RawStreamOrigin) -> String {
     if origin != RawStreamOrigin::Build {
         return agent.to_string();
     }
-    agent.strip_prefix("Build: ").map_or_else(|| agent.to_string(), |name| trf("Build: {name}", &[("name", name)]))
+    agent.strip_prefix("Build: ").map_or_else(
+        || agent.to_string(),
+        |path| {
+            let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+            trf("Build: {name}", &[("name", name)])
+        },
+    )
+}
+
+/// A project build's label with its whole root, used when two builds' folder names collide.
+fn full_agent_label(agent: &str, origin: RawStreamOrigin) -> String {
+    if origin != RawStreamOrigin::Build {
+        return agent.to_string();
+    }
+    agent.strip_prefix("Build: ").map_or_else(|| agent.to_string(), |path| trf("Build: {name}", &[("name", path)]))
 }
 
 /// A stable picker key for one stream, keeping a console AI and a project build with the same
@@ -72,11 +87,12 @@ fn stream_key(agent: &str, origin: RawStreamOrigin) -> String {
     }
 }
 
-/// Display labels for the raw-stream picker. A label shared by streams of different origins is
-/// suffixed with the producer (`project build` or `console AI`), so both stay distinguishable and
-/// the choice does not depend on which stream wrote first. Numbered suffixes keep any candidate
-/// from colliding with another base or assigned label.
-fn unique_labels(labels: &[String], origins: &[RawStreamOrigin]) -> Vec<String> {
+/// Display labels for the raw-stream picker. A label shared by streams is suffixed with the
+/// producer (`project build` or `console AI`), so origins stay distinguishable and the choice
+/// does not depend on which stream wrote first. Two builds whose folder names collide show their
+/// full project root instead. Numbered suffixes keep any candidate from colliding with another
+/// base or assigned label.
+fn unique_labels(labels: &[String], full_labels: &[String], origins: &[RawStreamOrigin]) -> Vec<String> {
     let reserved: HashSet<&str> = labels.iter().map(String::as_str).collect();
     let mut taken: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(labels.len());
@@ -88,10 +104,16 @@ fn unique_labels(labels: &[String], origins: &[RawStreamOrigin]) -> Vec<String> 
             continue;
         }
         let origin = origins.get(i).copied().unwrap_or_default();
-        let producer = tr(if origin == RawStreamOrigin::Build { "project build" } else { "console AI" });
+        let same_origin = labels.iter().enumerate().any(|(j, other)| j != i && other == label && origins.get(j) == Some(&origin));
+        let base = if same_origin && full_labels.get(i).is_some_and(|full| full != label) {
+            full_labels[i].clone()
+        } else {
+            let producer = tr(if origin == RawStreamOrigin::Build { "project build" } else { "console AI" });
+            format!("{label} ({producer})")
+        };
         let mut n = 1;
         let candidate = loop {
-            let candidate = if n == 1 { format!("{label} ({producer})") } else { format!("{label} ({producer}) {n}") };
+            let candidate = if n == 1 { base.clone() } else { format!("{base} {n}") };
             if !reserved.contains(candidate.as_str()) && !taken.contains(&candidate) {
                 break candidate;
             }
@@ -159,8 +181,9 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
         if streams.len() > 1 {
             let translated: Vec<String> = streams.iter().map(|(a, origin)| agent_label(a, *origin)).collect();
+            let full: Vec<String> = streams.iter().map(|(a, origin)| full_agent_label(a, *origin)).collect();
             let origins: Vec<RawStreamOrigin> = streams.iter().map(|(_, origin)| *origin).collect();
-            let labels = unique_labels(&translated, &origins);
+            let labels = unique_labels(&translated, &full, &origins);
             let keys: Vec<String> = streams.iter().map(|(a, origin)| stream_key(a, *origin)).collect();
             let options: Vec<(&str, &str)> = keys.iter().map(String::as_str).zip(labels.iter().map(String::as_str)).collect();
             let sel = streams.iter().position(|key| *key == current).unwrap_or(0);
@@ -298,7 +321,8 @@ mod tests {
         };
         assert_eq!(texts(&a), vec!["first".to_string()]);
         assert_eq!(texts(&b), vec!["second".to_string()]);
-        assert_eq!(agent_label(&build_agent(&a), RawStreamOrigin::Build), "Build: /p/one/snake");
+        assert_eq!(agent_label(&build_agent(&a), RawStreamOrigin::Build), "Build: snake");
+        assert_eq!(full_agent_label(&build_agent(&a), RawStreamOrigin::Build), "Build: /p/one/snake");
     }
 
     #[test]
@@ -306,21 +330,32 @@ mod tests {
         assert_ne!(stream_key("Build: snake", RawStreamOrigin::Build), stream_key("Build: snake", RawStreamOrigin::Agent));
         let labels = vec!["Ehitus: snake".to_string(), "Ehitus: snake".to_string()];
         let origins = vec![RawStreamOrigin::Build, RawStreamOrigin::Agent];
-        assert_eq!(unique_labels(&labels, &origins), vec!["Ehitus: snake (project build)".to_string(), "Ehitus: snake (console AI)".to_string()]);
-        assert_eq!(unique_labels(&["Ehitus: snake".to_string()], &[RawStreamOrigin::Build]), vec!["Ehitus: snake".to_string()]);
+        let full = vec!["Ehitus: /a/snake".to_string(), "Ehitus: snake".to_string()];
+        assert_eq!(unique_labels(&labels, &full, &origins), vec!["Ehitus: snake (project build)".to_string(), "Ehitus: snake (console AI)".to_string()]);
+        assert_eq!(
+            unique_labels(&["Ehitus: snake".to_string()], &["Ehitus: /a/snake".to_string()], &[RawStreamOrigin::Build]),
+            vec!["Ehitus: snake".to_string()]
+        );
         let three_labels = vec!["Ehitus: snake".to_string(), "Ehitus: snake".to_string(), "Ehitus: snake (Build: snake)".to_string()];
         let three_origins = vec![RawStreamOrigin::Build, RawStreamOrigin::Agent, RawStreamOrigin::Agent];
+        let three_full = vec!["Ehitus: /a/snake".to_string(), "Ehitus: snake".to_string(), "Ehitus: snake (Build: snake)".to_string()];
         assert_eq!(
-            unique_labels(&three_labels, &three_origins),
+            unique_labels(&three_labels, &three_full, &three_origins),
             vec!["Ehitus: snake (project build)".to_string(), "Ehitus: snake (console AI)".to_string(), "Ehitus: snake (Build: snake)".to_string()]
         );
         // A generated candidate that is already a base label takes the numbered fallback.
         let fallback_labels = vec!["Ehitus: snake".to_string(), "Ehitus: snake".to_string(), "Ehitus: snake (project build)".to_string()];
         let fallback_origins = vec![RawStreamOrigin::Build, RawStreamOrigin::Agent, RawStreamOrigin::Agent];
+        let fallback_full = vec!["Ehitus: /a/snake".to_string(), "Ehitus: snake".to_string(), "Ehitus: snake (project build)".to_string()];
         assert_eq!(
-            unique_labels(&fallback_labels, &fallback_origins),
+            unique_labels(&fallback_labels, &fallback_full, &fallback_origins),
             vec!["Ehitus: snake (project build) 2".to_string(), "Ehitus: snake (console AI)".to_string(), "Ehitus: snake (project build)".to_string()]
         );
+        // Two builds with the same folder name show their roots instead of colliding.
+        let same_folder_labels = vec!["Ehitus: snake".to_string(), "Ehitus: snake".to_string(), "Ehitus: snake".to_string()];
+        let same_folder_full = vec!["Ehitus: /a/snake".to_string(), "Ehitus: /b/snake".to_string(), "Ehitus: /c/snake".to_string()];
+        let same_folder_origins = vec![RawStreamOrigin::Build, RawStreamOrigin::Build, RawStreamOrigin::Build];
+        assert_eq!(unique_labels(&same_folder_labels, &same_folder_full, &same_folder_origins), same_folder_full);
     }
 
     #[test]

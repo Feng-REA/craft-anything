@@ -146,17 +146,19 @@ fn chinese_startup_language_menu_and_saved_selection() {
     assert_eq!(i18n::language(), "en");
     assert_eq!(i18n::tr("Settings"), "Settings");
     builder_replacement_notices(temp.path());
-    raw_picker_keeps_final_labels_in_estonian(temp.path());
+    raw_picker_keeps_distinct_labels_in_english(temp.path());
 }
 
-/// The raw picker shows its already-translated and disambiguated labels once, without translating
-/// them a second time, and keeps a console name apart from a translated project build.
-fn raw_picker_keeps_final_labels_in_estonian(parent: &Path) {
+/// The raw picker shows each stream's final label once: folder names normally, full project
+/// roots when builds share a folder name, and the producer when a console AI shares a build's
+/// label.
+fn raw_picker_keeps_distinct_labels_in_english(parent: &Path) {
     use craft_anything_ai::raw::RawStreamOrigin;
+    use craft_anything_ui_egui::raw_view::build_agent;
     use craft_anything_ui_egui::state::BottomTab;
     let dir = parent.join("raw-picker");
     std::fs::create_dir_all(&dir).unwrap();
-    let settings = Settings { mode: Mode::Experienced, first_run_done: true, language: "et".into(), ..Default::default() };
+    let settings = Settings { mode: Mode::Experienced, first_run_done: true, language: "en".into(), ..Default::default() };
     let mut h = Harness::builder().with_size(egui::vec2(1280.0, 1120.0)).with_max_steps(32).build_eframe(move |cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         let engine = demo::engine(Mode::Experienced, true);
@@ -169,19 +171,18 @@ fn raw_picker_keeps_final_labels_in_estonian(parent: &Path) {
         demo::fill_workbench(&mut app);
         app.state.show_raw = true;
         app.state.bottom = BottomTab::Raw;
-        app.raw.record_sent("Messages", "one");
-        app.raw.record_sent("Sõnumid", "two");
-        app.raw.record_sent_as("Build: snake", RawStreamOrigin::Build, "build");
-        app.raw.record_sent("Ehitus: snake", "console");
+        app.raw.record_sent_as(&build_agent(Path::new("/p/one/snake")), RawStreamOrigin::Build, "one");
+        app.raw.record_sent_as(&build_agent(Path::new("/p/two/snake")), RawStreamOrigin::Build, "two");
+        app.raw.record_sent("Build: snake", "console");
+        app.raw.record_sent_as(&build_agent(Path::new("/p/notes")), RawStreamOrigin::Build, "notes");
         app
     });
     h.run_steps(4);
-    assert_eq!(i18n::language(), "et");
-    assert_eq!(h.query_all_by_label("Messages").count(), 1);
-    assert_eq!(h.query_all_by_label("Sõnumid").count(), 2, "one picker segment and the Messages filter checkbox");
-    assert_eq!(h.query_all_by_label("Ehitus: snake (projekti ehitus)").count(), 1);
-    assert_eq!(h.query_all_by_label("Ehitus: snake (vestlus-AI)").count(), 1);
-    i18n::set_language("en");
+    assert_eq!(i18n::language(), "en");
+    assert_eq!(h.query_all_by_label("Build: /p/one/snake").count(), 1);
+    assert_eq!(h.query_all_by_label("Build: /p/two/snake").count(), 1);
+    assert_eq!(h.query_all_by_label("Build: snake (console AI)").count(), 1);
+    assert_eq!(h.query_all_by_label("Build: notes").count(), 1);
 }
 
 /// Run alongside the other locale checks in this test, never concurrently with them.
