@@ -60,6 +60,9 @@ fn stack_choice() {
     assert_eq!(choose("A snake game using unity", &TargetRef::None).1, "Unity");
     assert_eq!(choose("A pirate game in rustic colours", &TargetRef::None).1, "Unity", "a word that only starts like an engine doesn't count");
     assert_eq!(choose("A racing game, made in Rust.", &TargetRef::None).1, "Rust + macroquad");
+    assert_eq!(choose("A racing game in Rust with Bevy", &TargetRef::None), ("game", "Bevy"), "the library says more than its language");
+    assert_eq!(choose("Rewrite my game made with Phaser in Rust with Bevy", &TargetRef::None), ("game", "Bevy"), "the one it moves away from doesn't");
+    assert_eq!(choose("A racing game in Rust, with React for the menus", &TargetRef::None).1, "Rust + macroquad", "not another language's library");
     assert_eq!(choose("a landing page for my bakery", &TargetRef::None).0, "website");
     // The request names how to build: that wins over every kind's default.
     assert_eq!(choose("A notes app in Electron", &TargetRef::None), ("app", "Electron"));
@@ -542,9 +545,12 @@ fn an_engine_default_still_follows_what_the_request_asks_for() {
     assert_eq!(stack("A console program that prints a multiplication table", "rust"), "Rust (console)");
     assert_eq!(stack("A command-line tool that renames photos", "rust"), "Rust (console)");
     assert_eq!(stack("A notes app", "rust"), "Rust + egui (eframe)");
+    assert_eq!(stack("A snake game with Bevy", "rust"), "Bevy");
     // Anything else keeps the engine's game default.
     assert_eq!(stack("Make something", "rust"), "Rust + macroquad");
     assert_eq!(stack("A snake game", "rust"), "Rust + macroquad");
+    assert_eq!(stack("A snake game with Phaser", "rust"), "Rust + macroquad", "not another language's library");
+    assert_eq!(stack("My snake game is made with Phaser. Rewrite it using Bevy", "rust"), "Bevy");
     assert_eq!(stack("A snake game", "unreal"), "Unreal Engine");
     assert_eq!(stack("A snake game", "godot"), "Godot");
     // A stack named in full is kept as it is.
@@ -5459,6 +5465,91 @@ fn a_persons_own_project_is_judged_by_its_own_build_and_tests_whatever_its_kind(
     assert!(report.contains("own-tests: not run"), "{report}");
 }
 
+/// R2.7 through the worker, with the real `cargo` on a project made in a temp folder: the tests
+/// that fail before a request aren't held against its build, and what a build breaks is, also by
+/// the request after it.
+#[test]
+#[ignore = "requires cargo on PATH; builds and runs a tiny crate that has no dependencies"]
+fn a_persons_own_failing_tests_are_run_before_the_request_and_not_held_against_the_build() {
+    use craft_anything_engine::workspace::{ExistingFiles::Edit, OWN_TESTS_BASELINE};
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join("src")).unwrap();
+    std::fs::write(d.path().join("Cargo.toml"), "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    // `carries` always fails; `fine` passes while it expects 2.
+    let source = |fine: i32| {
+        format!(
+            "pub fn add(a: i32, b: i32) -> i32 {{ a + b }}\n#[cfg(test)]\nmod tests {{\n    use super::*;\n    #[test] fn carries() {{ assert_eq!(add(2, 2), 5); }}\n    #[test] fn fine() {{ assert_eq!(add(1, 1), {fine}); }}\n}}\n"
+        )
+    };
+    let write = |text: &str| std::fs::write(d.path().join("src/lib.rs"), text).unwrap();
+    write(&source(2));
+    let ws = Workspace::create_at(d.path(), "Mine", "Add a function", TargetRef::None, Some(Edit)).unwrap();
+    let worker = check_worker(&ws, false);
+    let request = || worker.start_own_tests_baseline(&ws, true).unwrap();
+    let build = |text: &str| {
+        worker.own_tests_unchecked(&ws.root).unwrap();
+        write(text);
+    };
+    let own_tests = || worker.run_checks(&ws, &GameKind, 1).unwrap().into_iter().find(|c| c.check == kinds::own::OwnTestsCheck::ID).unwrap();
+    let record = || std::fs::read_to_string(ws.root.join(OWN_TESTS_BASELINE)).unwrap();
+
+    request();
+    assert!(record().contains("tests::carries") && !record().contains("tests::fine"), "{}", record());
+    assert!(ws.is_own_record(&ws.root.join(OWN_TESTS_BASELINE)), "the builder doesn't change it");
+    build(&source(3));
+    let broken = own_tests();
+    assert!(!broken.passed && broken.note.contains("tests::fine") && broken.note.contains("Already failing before it"), "{}", broken.note);
+    // Asked again to put it right, what it broke isn't an old failure.
+    request();
+    assert!(!own_tests().passed);
+    build(&source(2));
+    let held = own_tests();
+    assert!(held.passed && held.note.starts_with("Nothing new fails") && held.note.contains("tests::carries"), "{}", held.note);
+
+    // What the person breaks by hand between two requests is theirs, unless this is turned off.
+    write(&source(3));
+    request();
+    let theirs = own_tests();
+    assert!(theirs.passed && theirs.note.contains("tests::fine"), "{}", theirs.note);
+    worker.engine.session().settings.build.baseline_own_tests = false;
+    let off = own_tests();
+    assert!(!off.passed && off.note.starts_with("The project's tests failed"), "{}", off.note);
+    worker.engine.session().settings.build.baseline_own_tests = true;
+
+    // Output too long to keep is cut, and no names are read from what is left of it.
+    write("#[cfg(test)]\nmod tests {\n    #[test] fn loud() { print!(\"{}\", \"x\".repeat(9_000_000)); panic!(\"loud\"); }\n}\n");
+    request();
+    let cut = own_tests();
+    assert!(!cut.passed && cut.note.contains("their names can't be read"), "{}", cut.note);
+}
+
+/// The round after the builder's turn can stand on the builder's own check, without running
+/// anything: what that found about a person's tests counts from then on, and only while the
+/// record it went by does.
+#[test]
+fn a_kept_round_settles_a_persons_tests_and_goes_with_their_record() {
+    use craft_anything_engine::workspace::{ExistingFiles::Edit, OWN_TESTS_BASELINE};
+    use std::cell::Cell;
+    let (_d, ws) = own_folder("index.html", Edit);
+    let w = check_worker(&ws, false);
+    w.start_own_tests_baseline(&ws, true).unwrap();
+    w.own_tests_unchecked(&ws.root).unwrap();
+    let runs = Cell::new(0);
+    let check = |round| {
+        w.checks_unless_unchanged(&ws, &GameKind, round, |_| {
+            runs.set(runs.get() + 1);
+            Ok(vec![CheckResult::new(kinds::own::OwnTestsCheck::ID, round, true, "passed")])
+        })
+        .unwrap();
+        let record: Value = serde_json::from_slice(&std::fs::read(ws.root.join(OWN_TESTS_BASELINE)).unwrap()).unwrap();
+        (runs.get(), record["settled"].as_bool())
+    };
+    assert_eq!(check(self_check::SELF_CHECK_ROUND), (1, Some(false)), "the builder goes on after its own check");
+    assert_eq!(check(1), (1, Some(true)), "the round after its turn stands on it");
+    w.engine.session().settings.build.baseline_own_tests = false;
+    assert_eq!(check(2).0, 2, "with no record to go by, checked again though no file changed");
+}
+
 /// A round of the builder's own checks has a time limit and looks at Pause before each check. A
 /// check that couldn't start is a failed result with the reason, never a silent wait.
 #[test]
@@ -5938,6 +6029,21 @@ fn the_builders_conversation_travels_with_the_project() {
 fn a_sign_in_that_stopped_working_is_called_that() {
     assert_eq!(not_signed_in("claude-code", false), "Claude Code isn't signed in on this computer.");
     assert_eq!(not_signed_in("claude-code", true), "Claude Code's sign-in on this computer has expired or was signed out.");
+}
+
+/// #2890: a Ghidra with no decompiler program for this computer answers nothing, so the builder
+/// isn't told its values come from Ghidra.
+#[test]
+fn a_ghidra_that_cannot_decompile_here_is_not_promised_to_the_builder() {
+    let d = tempfile::tempdir().unwrap();
+    let support = d.path().join("support");
+    std::fs::create_dir_all(&support).unwrap();
+    std::fs::write(support.join(if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" }), "").unwrap();
+    let mut s = craft_anything_engine::testing::session();
+    s.settings.engines.ghidra.install_dir = Some(d.path().to_path_buf());
+    assert!(decompiles_with_ghidra(&s.settings));
+    std::fs::create_dir_all(d.path().join("Ghidra/Features/Decompiler/os/another_system")).unwrap();
+    assert!(!decompiles_with_ghidra(&s.settings));
 }
 
 /// A Deep-mode worker for a project in `d`, whose program another process is already analysing

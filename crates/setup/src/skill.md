@@ -21,8 +21,8 @@ instead; that is faster and more direct.
   `craft-anything-cli setup --dry-run` and show the user the plan before applying anything. After a
   successful setup the user must restart or reconnect their app.
 - `setup` keeps the arguments an entry already has after `mcp` (`--all-tools`, `--restricted`) and
-  adds none of its own. An older `craft-anything-cli` drops them, and any version drops an option
-  before `mcp` and, except in Codex, other settings such as `env`, so don't apply a plan that
+  its other settings (`env`), and adds no argument of its own. An older `craft-anything-cli` can drop
+  them, and any version replaces an entry with an option before `mcp`, so don't apply a plan that
   removes one. To list every tool from the start, add `--all-tools` after `mcp` in the app's config
   file by hand.
 - Only a small core toolset is listed at first. Call `list_toolsets` to see the others and
