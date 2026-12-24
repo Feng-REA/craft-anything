@@ -2498,10 +2498,11 @@ Gaps found while using the app for real projects.
       the person had open (the app shows the project screen, and the target is gone when they go
       back), and parallel builds share one session and project: give each build its own session,
       or say in the app that starting a build closes open targets
-- [ ] A long job that keeps its own copy of a target isn't tied to the project it started in: the
+- [x] A long job that keeps its own copy of a target isn't tied to the project it started in: the
       session guard covers one call at a time, so after another project opens its later calls
       record evidence in the new project. Bind the job's calls to its starting project, or stop it
       when the project changes
+      — claimed: lcasarin-maker, branch bugfix/r2.9-pin-project-atomically (#3308)
 - [x] A Clean room build or question must also not resume an API backend's kept transcript:
       `ws.transcript_path()` is loaded whenever it exists, so switching modes can carry what a Deep
       API build read. Clear it, or record its mode, when the mode changes; add a regression

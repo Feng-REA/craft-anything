@@ -399,7 +399,15 @@ impl RebuildRun {
                 if !continuing && !ws.capture_dir().exists() {
                     crate::fsio::present(std::fs::remove_file(ws.transcript_path()), "Removing the transcript file");
                 }
-                Some(hub.start_builder(&entry, opts.beginner, Some(ws.transcript_path()), run_deep, Some(notes::notes_dir(&ws.inbox_dir())), gate.clone())?)
+                let cfg = crate::agent::LoopConfig {
+                    beginner: opts.beginner,
+                    transcript: Some(ws.transcript_path()),
+                    deep: run_deep,
+                    notes: Some(notes::notes_dir(&ws.inbox_dir())),
+                    spend_gate: gate.clone(),
+                    ..crate::agent::LoopConfig::default()
+                };
+                Some(hub.start_builder_pinned(&entry, cfg, ws.investigation_dir())?)
             }
         };
         // A chosen extractor (an API backend, e.g. Kimi K3) takes a game's files out after a fresh
@@ -410,7 +418,11 @@ impl RebuildRun {
                 crate::fsio::present(std::fs::remove_file(ws.root.join(EXTRACT_TRANSCRIPT)), "Removing the extract transcript file");
                 // Held against the same limit, by the builder's gate or one of its own.
                 let held = gate.clone().or_else(|| spending::key_billed(&e.config).then(|| ledger::SpendGate::new(&ws.root)));
-                Some((e.config.name.clone(), hub.start_extractor(&e, opts.beginner, Some(ws.root.join(EXTRACT_TRANSCRIPT)), held.clone())?, held))
+                Some((
+                    e.config.name.clone(),
+                    hub.start_extractor_pinned(&e, opts.beginner, Some(ws.root.join(EXTRACT_TRANSCRIPT)), held.clone(), ws.investigation_dir())?,
+                    held,
+                ))
             }
             _ => None,
         };
@@ -455,6 +467,7 @@ impl RebuildRun {
             long_step: Default::default(),
             spend: Default::default(),
             gate,
+            starting_project: Mutex::new(Some(craft_anything_engine::workspace::normalized(&ws.investigation_dir()))),
         };
         let r2 = running.clone();
         let key_store = hub.keys.clone();
@@ -703,6 +716,9 @@ struct Worker {
     /// The hold on the spending limit our own API loops take request by request (R5.3), for a
     /// builder billed to an API key; `None` for any other.
     gate: Option<Arc<ledger::SpendGate>>,
+    /// The investigation project this job started in (normalized path), so a later project switch
+    /// stops the job instead of recording evidence into the newly opened project.
+    starting_project: Mutex<Option<PathBuf>>,
 }
 
 /// The project a run records its usage in, and when it last did.
@@ -920,8 +936,31 @@ impl Worker {
         emit_event(&self.feed, &self.tx, &self.wake, e);
     }
 
+    fn starting_project_root(&self) -> Option<PathBuf> {
+        let mut starting = self.starting_project.lock().unwrap_or_else(PoisonError::into_inner);
+        match starting.clone() {
+            Some(root) => Some(root),
+            None => {
+                let current = self.engine.session().project_root().map(|p| craft_anything_engine::workspace::normalized(&p));
+                *starting = current.clone();
+                current
+            }
+        }
+    }
+
+    fn check_starting_project(&self) -> Result<(), ToolError> {
+        if let Some(expected) = self.starting_project_root()
+            && !self.engine.session().is_project(&expected)
+        {
+            self.stop.cancel();
+            return Err(ToolError::new(ErrorCode::Cancelled, "Stopped because another project is now open."));
+        }
+        Ok(())
+    }
+
     fn step(&self, ws: &mut Workspace, step: Step, status: Status, text: &str) -> Result<(), ToolError> {
         self.stop.check()?;
+        self.check_starting_project()?;
         ws.set_status(status, text)?;
         self.emit(RunEvent::Step { step, text: text.to_string() });
         Ok(())
@@ -929,12 +968,27 @@ impl Worker {
 
     fn call(&self, tool: &str, params: Value) -> Result<ToolOutput, ToolError> {
         self.stop.check()?;
+        let expected = self.starting_project_root();
+        if let Some(expected) = &expected
+            && !self.engine.session().is_project(expected)
+        {
+            self.stop.cancel();
+            return Err(ToolError::new(ErrorCode::Cancelled, "Stopped because another project is now open."));
+        }
         // The person started this run for this target, which is the consent for opening it.
-        let opts = CallOptions::new(Caller::Ui).with_consent(craft_anything_engine::Consent::Granted).with_cancel(self.stop.clone());
+        let mut opts = CallOptions::new(Caller::Ui).with_consent(craft_anything_engine::Consent::Granted).with_cancel(self.stop.clone());
+        if let Some(expected) = expected {
+            opts = opts.with_expected_project(expected);
+        }
         // Said as it happens, so a long step shows what it's doing and the feed counts it.
         let call_id = format!("run-{tool}");
         self.emit(RunEvent::Agent(AgentEvent::ToolStarted { call_id: call_id.clone(), tool: tool.to_string(), input: Value::Null }));
         let result = self.engine.call(tool, params, opts);
+        if let Err(ref e) = result
+            && e.code == ErrorCode::Cancelled
+        {
+            self.stop.cancel();
+        }
         self.emit(RunEvent::Agent(AgentEvent::ToolFinished { call_id, tool: tool.to_string(), ok: result.is_ok(), summary: String::new(), evidence_id: None }));
         result
     }
@@ -973,6 +1027,7 @@ impl Worker {
         let mut s = self.engine.session();
         s.open_project(project)?;
         s.ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+        *self.starting_project.lock().unwrap_or_else(PoisonError::into_inner) = Some(craft_anything_engine::workspace::normalized(&dir));
         Ok(())
     }
 

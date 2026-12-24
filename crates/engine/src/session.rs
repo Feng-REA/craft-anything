@@ -116,6 +116,11 @@ impl Session {
         self.project.as_ref().map(|p| p.root.clone())
     }
 
+    /// Whether `root` is the currently open project (comparing normalized paths).
+    pub fn is_project(&self, root: &std::path::Path) -> bool {
+        self.project.as_ref().is_some_and(|p| crate::workspace::normalized(&p.root) == crate::workspace::normalized(root))
+    }
+
     pub fn new(settings: Settings) -> Self {
         Session { settings, ..Default::default() }
     }
@@ -443,7 +448,7 @@ impl Session {
         // Read the new project's questions first: a failed read leaves the current project as it was.
         let unknowns = project.load_unknowns()?;
         let first_open = self.project.is_none();
-        let switched = self.project.as_ref().is_some_and(|open| crate::workspace::normalized(&open.root) != crate::workspace::normalized(&project.root));
+        let switched = !first_open && !self.is_project(&project.root);
         if switched {
             self.clear_ledger();
             // The old project's targets aren't this one's: a report would name them, and
