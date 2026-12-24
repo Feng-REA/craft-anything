@@ -947,9 +947,10 @@ been run live.
       its models load from its model list, a custom model or alias can be typed, and Test checks it
       before adding; key cards pick their model from the service's list instead of a fixed one, and
       each added AI has a Test button (claimed: ghzgod, branch feature/r5.4-endpoint-models)
-- [ ] An OpenRouter card that is ready because `OPENROUTER_API_KEY` is set adds the default model
+- [x] An OpenRouter card that is ready because `OPENROUTER_API_KEY` is set adds the default model
       with no picker; offer the service's model list there too, read with the environment key
       (found in review of #845; the saved row's Change… picks one after adding)
+      — claimed: haranishi, branch feature/r5.4-models-with-the-environment-key
 - [x] Pictures from your own ComfyUI server: pick it as the picture model, give its address, pick a
       checkpoint from the server's list (or an API-format workflow file), and Test checks the server
       before a build spends anything; no key, no cost (claimed: ghzgod, branch feature/r5.4-comfyui-pictures)
@@ -3410,6 +3411,12 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.11-overran-function-xrefs
 - [x] Resolve known library argument counts across ELF symbol-version (`@GLIBC_…`, `@@GLIBC_…`) and Darwin symbol-variant (`$UNIX2003`, `$INODE64`) suffixes when lifting imported calls to pseudo-C.
       — claimed: Plastic-time, branch bugfix/r3.11-disasm-versioned-import-arity
+- [x] A call that sends an Objective-C message names the message, also in a stripped program.
+      Current linkers send each message through a small function in `__objc_stubs`, and calls to
+      those led to nameless functions. The selector is read from the code and its slot, for arm64,
+      arm64e and x86-64, and its text shows the stub as its use. A stub that does anything else gets
+      no name, and the analysis says so. A jump to the stub of any import counts as a call to it.
+      — claimed: haranishi, branch bugfix/r3.11-objc-message-stubs
 - [x] Record full register-list and base-pointer read/write effects for ARM32 and Thumb `pop`, `push`,
       `ldm`, and `stm` instructions (including writeback bases).
       — claimed: Plastic-time, branch bugfix/r3.11-a32-reglist-reads-writes
@@ -3423,6 +3430,11 @@ Owner: open · Status: in progress
       addresses across `noreturn` symbols, exports, stripped entry points, code pointers, and data
       pointer scans without cross-matching odd byte offsets on byte-addressed ISAs.
       — claimed: Plastic-time, branch bugfix/r3.11-thumb-symbol-and-pointer-targets
+- [x] A plain number, or the base of a switch's jump table, that happened to be an address in the
+      code became a function that does not exist, and cut the real one around it short. In an image
+      that can be moved a number is now only a number, a switch keeps its table and its cases, and
+      where a Mach-O file lists its functions no others are made up next to them.
+      — claimed: haranishi, branch bugfix/r3.11-no-functions-from-constants
 - [x] Record `Align(PC, 4) + disp` data/import references on ARM32 and Thumb `[pc, #off]` literal loads, populate `Flow::IndirectJump { slot }` on `ldr pc, [pc, #off]` GOT/IAT thunks, and keep 32-bit dereference widths in pseudo-C.
       — claimed: Plastic-time, branch bugfix/r3.11-arm-pc-literal-refs
 - [x] A program's own function called `err`, `exit` or like another C function that never returns
@@ -3444,6 +3456,11 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-call-arg-followups
 - [x] In pseudo-C, keep argument loads before writes that may change them when the width is unknown, the frame slot is indexed, the segments differ, the instruction is not modelled or the load reads a literal, and stop a Win64 outgoing stack argument folding after a write to its slot (#2119 follow-up).
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-memory-write-overlap
+- [x] The pseudo-C of x86 code built without frame pointers shows what is written to `rbp`, and
+      memory reached through it as memory, not as a local variable. Those writes had no line at all
+      while later lines used the register. The value-flow tool follows `rbp` in the same functions;
+      a function with a frame pointer reads as before
+      — claimed: haranishi, branch bugfix/r3.11-x86-pseudo-rbp-as-a-variable
 - [x] Preserve argument loads across implicit and multi-register writes, and limit fixed-width Win64 slot invalidation to overlapping offsets (#2124 follow-up).
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-write-footprints
 - [x] `native_source_folder_write` uses the built-in decompiler only: use Ghidra in Deep mode when
@@ -3454,6 +3471,11 @@ Owner: open · Status: in progress
 - [x] Lift AArch64 `cmn` (`adds xzr/wzr, …`) branch conditions as `(a + b) <op> 0` and omit
       discarded `xzr`/`wzr` assignments in pseudo-C.
       — claimed: Plastic-time, branch bugfix/r3.11-a64-cmn-zero-destination
+- [x] In pseudo-C, name floating-point and SIMD registers of arm64 code instead of printing 0: `str
+      d0, [x0]` reads `*(double*)(x0) = d0;`, and a branch after `fcmp` compares the two registers,
+      also when one is not a number. Vectors, conversions and other operands without a C form,
+      shifted registers of 32-bit ARM included, are shown as the instruction.
+      — claimed: haranishi, branch bugfix/r3.11-arm64-pseudo-floating-point
 - [x] Keep stand-in response samples distinct when headers, content types or body-availability metadata differ.
       Compare header names without case and ignore ordering between different names, preserving each name's value order.
       At the sample cap, a usable answer can replace an unavailable 304 for the same path, query and request key;
@@ -3603,6 +3625,13 @@ Owner: open · Status: in progress
       cases are tested (the unreadable file through `walk_testing::close`, now also for a file; run
       on macOS only, the Windows path is untried)
       — claimed: mansur-akhmadi, branch bugfix/r3.11-reconstruction-check-cut-coverage
+- [x] Files that could not be read were left out without a word: a wrong path in `source_paths` of
+      `js_app_map`, with an answer said to be complete, the source map beside a script, a file
+      missing beside an ASAR, a locked file in `app_source_import`, in the source folder of
+      `js_source_bundle_compare` and beside an ASAR in `core_archive_show`. A path that was given
+      is now an error, as the path of the app itself is; the others are named with the reason, and
+      an app map or a comparison without them is partial
+      — claimed: haranishi, branch bugfix/r3.11-name-files-that-cannot-be-read
 - [x] `managed_reconstruction_check` caps actual source reads with the regular-file reader: a
       single file gets 64 MiB, and each directory file gets only the remaining aggregate budget,
       even if it grows after inventory or during the read. A size refusal stops reading and keeps
@@ -4204,6 +4233,12 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-objc-nonlazy-identity-20261111
 - [x] Require complete Objective-C method record strides before reading absolute or relative method fields.
       — claimed: Afloat16, branch bugfix/r3.12-objc-method-record-stride-20261109
+- [x] The list of Swift types has all of them. A type that shares a word with its module, a type
+      inside another one or inside an extension, and in a stripped program almost every type was
+      missing, because only the start of the symbol names was read. The types are now read from the
+      records that a Swift program keeps for them, and a symbol about a type is named by the Swift
+      name decoder. The list of Swift protocols is read the same way.
+      — claimed: haranishi, branch bugfix/r3.12-swift-type-list
 - [x] Keep Mach-O function starts within their declared payload.
       — claimed: Afloat16, branch bugfix/r3.12-macho-function-starts-payload-boundary-20261105
 - [x] Apply one indirect-import budget across all Mach-O sections and report when repeated table references exhaust it.
@@ -4218,6 +4253,11 @@ Owner: open · Status: in progress
       zero-fill sections, records file offset 0 like `__TEXT`, and the entry was placed in that
       segment instead of in `__TEXT` (`/bin/cat` reads 0x100008588 for 0x100000588).
       — claimed: Chr0mium24, branch bugfix/r3.12-macho-entry-zero-fill
+- [x] What a Mach-O file exports is read from its export trie, as the loader does, so the list is
+      whole after the symbol table was trimmed (`strip -T`). A name that leads to another library
+      says which one instead of showing a made-up address. A damaged trie gives the names that could
+      be read, with a note; files without one still use the symbol table
+      — claimed: haranishi, branch bugfix/r3.12-macho-exports-from-the-trie
 - [x] Name DriverKit and visionOS simulator Mach-O binaries in the binary view: its platform table
       stopped at 9 and 11, so a `.dext` read "unknown" while the dependency view said "driverkit".
       — claimed: Chr0mium24, branch bugfix/r3.12-macho-platform-names

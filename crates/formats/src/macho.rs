@@ -140,6 +140,7 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
     let mut entryoff = None;
     let mut thread_pc = None;
     let mut fstarts = None;
+    let mut trie = None;
     let mut cmds_json = Vec::new();
     // Preserve each dependency's ordinal even when its load command has no usable path.
     let mut dylib_ordinals = Vec::new();
@@ -257,11 +258,13 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
                 b.info.insert("platform".into(), if cmd == 0x24 { "macos" } else { "ios" }.into());
                 b.info.insert("min_os".into(), nibble_version(r.u32_le(pos + 8).unwrap_or(0)));
             }
+            0x8000_0033 => trie = Some((r.u32_le(pos + 8).unwrap_or(0), r.u32_le(pos + 12).unwrap_or(0))),
             0x8000_0034 => {
                 b.info.insert("fixups".into(), "chained fixups".into());
             }
             0x22 | 0x8000_0022 => {
                 b.info.insert("fixups".into(), "dyld info (rebase/bind opcodes)".into());
+                trie = trie.or(Some((r.u32_le(pos + 40).unwrap_or(0), r.u32_le(pos + 44).unwrap_or(0))));
             }
             _ => {}
         }
@@ -299,6 +302,7 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
                 break;
             };
             if delta == 0 {
+                b.function_starts_complete = true;
                 break;
             }
             let Some(next) = addr.checked_add(delta) else {
@@ -309,6 +313,9 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
             b.function_starts.push(addr);
             o += n;
         }
+    }
+    if let Some((off, size)) = trie.filter(|&(_, size)| size > 0) {
+        crate::macho_exports::read(data, off as usize, size as usize, &dylib_ordinals, b);
     }
     // Stubs and pointer slots from the indirect symbol table.
     if let (Some((symoff, nsyms, stroff, strsize)), Some((indoff, nind))) = (symtab, indirect) {
@@ -454,8 +461,28 @@ fn cstr_at(data: &[u8], b: &Binary, va: u64) -> Option<String> {
     Some(String::from_utf8_lossy(bytes.get(..end)?).into_owned())
 }
 
-fn ptr_at(data: &[u8], b: &Binary, va: u64) -> Option<u64> {
+pub(crate) fn ptr_at(data: &[u8], b: &Binary, va: u64) -> Option<u64> {
     b.read_ptr(data, va).and_then(|raw| decode_ptr(b, raw))
+}
+
+/// The selector that a slot in `__objc_selrefs` holds: where its text is, and the text.
+pub fn objc_selector(data: &[u8], b: &Binary, slot: u64) -> Option<(u64, String)> {
+    let refs = b.section_at(slot).filter(|s| s.name == "__objc_selrefs")?;
+    if !(slot - refs.addr).is_multiple_of(8) {
+        return None;
+    }
+    let word = b.read_ptr(data, slot)?;
+    // A selector is never imported or signed: the top bit marks both, and on arm64e the one below
+    // it marks an import. Elsewhere that one belongs to the way to the next pointer.
+    let header = Reader::new(data.get(usize::try_from(b.slice_offset).ok()?..)?);
+    let arm64e = b.arch == crate::binary::Arch::Aarch64 && header.u32_le(8)? & 0xff_ffff == 2;
+    if word >> if arm64e { 62 } else { 63 } != 0 {
+        return None;
+    }
+    let at = decode_ptr(b, word)?;
+    let text = std::ffi::CStr::from_bytes_until_nul(b.read(data, at, 1024)?).ok()?.to_str().ok()?;
+    let readable = !text.is_empty() && !text.chars().any(|c| c.is_control() || c.is_whitespace());
+    readable.then(|| (at, text.into()))
 }
 
 fn method_list(data: &[u8], b: &Binary, list: u64, kind: &'static str, out: &mut Vec<ObjcMethod>) {

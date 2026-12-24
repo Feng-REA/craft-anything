@@ -179,6 +179,14 @@ pub struct Export {
     pub addr: u64,
 }
 
+/// A name a file exports whose code or data is in another library.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ForwardedExport {
+    pub name: String,
+    /// What it stands for: `_puts (from /usr/lib/libSystem.B.dylib)`.
+    pub forwarder: String,
+}
+
 /// A pointer slot (or a stub) that resolves to an imported function at run time.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ImportSlot {
@@ -252,6 +260,8 @@ pub struct Binary {
     pub symbols_truncated: bool,
     pub imports: Vec<Import>,
     pub exports: Vec<Export>,
+    /// Mach-O: exported names that lead to another library, so they have no address here.
+    pub forwarded_exports: Vec<ForwardedExport>,
     pub libraries: Vec<String>,
     pub relocations: Vec<Relocation>,
     pub relocation_count: usize,
@@ -265,6 +275,9 @@ pub struct Binary {
     #[serde(skip)]
     pub relocations_truncated: bool,
     pub import_slots: Vec<ImportSlot>,
+    /// `function_starts` is a list of every function in the code it covers, and was read to its end.
+    #[serde(skip)]
+    pub function_starts_complete: bool,
     /// Function entry points the container lists (Mach-O function starts, PE unwind table).
     #[serde(with = "hex_addr::vec")]
     pub function_starts: Vec<u64>,
@@ -281,6 +294,11 @@ pub struct Binary {
 }
 
 impl Binary {
+    /// Every exported name as a row: those in this file with their address, then the forwarded ones.
+    pub fn export_rows(&self) -> Vec<serde_json::Value> {
+        self.exports.iter().map(|x| serde_json::json!(x)).chain(self.forwarded_exports.iter().map(|x| serde_json::json!(x))).collect()
+    }
+
     /// An empty model for code with no container.
     pub fn raw(arch: Arch, base: u64, len: u64, file_offset: u64) -> Binary {
         let bits = match arch {
@@ -317,6 +335,7 @@ impl Binary {
             symbols_truncated: false,
             imports: Vec::new(),
             exports: Vec::new(),
+            forwarded_exports: Vec::new(),
             libraries: Vec::new(),
             relocations: Vec::new(),
             relocation_count: 0,
@@ -324,6 +343,7 @@ impl Binary {
             sections_truncated: false,
             relocations_truncated: false,
             import_slots: Vec::new(),
+            function_starts_complete: false,
             function_starts: Vec::new(),
             function_parts: Vec::new(),
             mitigations: Mitigations::default(),
