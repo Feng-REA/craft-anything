@@ -1913,6 +1913,7 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
     }
     ui.add_space(theme::space::SM);
     let (params, test) = (app.state.plugin_form.params(), app.state.plugin_form.test_params());
+    app.state.plugin_test.sync_for(test.as_ref());
     ui.horizontal(|ui| {
         // The form is emptied once the plugin is added, so a refused one can be fixed (#2153).
         if widgets::primary_icon(ui, Some("plus"), "Add", params.is_some()).clicked()
@@ -1922,11 +1923,58 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
         }
         let tested = ui.add(widgets::Button::new(widgets::ButtonKind::Secondary, "Test").icon(Some("cable")).enabled(test.is_some()));
         if tested.on_hover_text(tr("Starts it and reads its tools, without adding it.")).clicked()
-            && let Some(test) = test
+            && let Some(test) = test.clone()
         {
-            app.act("plugins_test", test, tr("Test a plugin"));
+            let job = app.act("plugins_test", test.clone(), tr("Test a plugin"));
+            app.state.plugin_test.begin_list(job, test);
         }
     });
+    if let Some(base_test) = test.as_ref()
+        && app.state.plugin_test.matches(Some(base_test))
+        && !app.state.plugin_test.tools.is_empty()
+    {
+        ui.add_space(theme::space::SM);
+        let selected_label = app.state.plugin_test.selected_tool.clone().unwrap_or_else(|| tr("Choose a tool…"));
+        let mut run_call = None;
+        controls(ui, |ui| {
+            let pt = &mut app.state.plugin_test;
+            let r = widgets::combo(ui, egui::ComboBox::from_id_salt("plugin-test-tool"), 200.0, &selected_label, |ui| {
+                for name in &pt.tools {
+                    if ui.selectable_label(pt.selected_tool.as_deref() == Some(name.as_str()), name).clicked() {
+                        pt.selected_tool = Some(name.clone());
+                        pt.call_result = None;
+                    }
+                }
+            });
+            widgets::named(r.response, "Plugin test tool");
+            let args_field = ui.add(
+                widgets::field(ui, &mut pt.arguments_text, r#"tool arguments JSON, e.g. {"q":"test"} (optional)"#).desired_width(220.0),
+            );
+            widgets::named(args_field, "Plugin test tool arguments");
+            let call_params = pt.call_params(base_test);
+            let run_btn = ui.add(widgets::Button::new(widgets::ButtonKind::Secondary, "Run tool").icon(Some("play")).enabled(call_params.is_some()));
+            if run_btn.on_hover_text(tr("Starts the plugin and runs only the chosen tool, without adding it.")).clicked() {
+                run_call = call_params;
+            }
+        });
+        if let Some(call_params) = run_call {
+            let job = app.act("plugins_test", call_params, tr("Run a plugin tool"));
+            app.state.plugin_test.begin_call(job);
+        }
+        let pt = &app.state.plugin_test;
+        if pt.parsed_arguments().is_none() {
+            ui.label(
+                RichText::new(tr(r#"Tool arguments must be a JSON object, like {"query": "test"}."#))
+                    .color(t.warning)
+                    .size(theme::CAPTION),
+            );
+        }
+        ui.label(RichText::new(tr("Running a tool executes it on the plugin server.")).color(t.warning).size(theme::CAPTION));
+        if let Some(outcome) = &pt.call_result {
+            let color = if outcome.ok { t.text } else { t.warning };
+            ui.label(RichText::new(format!("{}: {}", outcome.tool, outcome.message)).color(color).size(theme::CAPTION));
+        }
+    }
     ui.label(RichText::new(tr("Plugins added here always ask before each call.")).color(t.text_faint).size(theme::CAPTION));
 }
 

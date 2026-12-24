@@ -93,13 +93,13 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "plugins_test",
             title: "Test a plugin",
-            summary: "Before adding an MCP server as a plugin, check that it works: takes the same fields as plugins_add, looks for a command's program, starts the server (or reaches the url), completes the handshake and lists its tools, then stops it. Nothing is saved or cached. It runs the plugin's program, so it needs consent. It doesn't call any of the tools.",
+            summary: "Before adding an MCP server as a plugin, check that it works: takes the same server fields as plugins_add, looks for a command's program, starts the server (or reaches the url), completes the handshake and lists its tools, then stops it. Nothing is saved or cached. It runs the plugin's program, so it needs consent. By default it calls none of the tools; pass call_tool (and optional JSON object call_arguments) to run only that chosen tool.",
             beginner: "Checks that an add-on starts and answers, before you add it.",
             toolset: Toolset::Setup,
             // A url is a remote server it connects to.
             effects: Effects::LAUNCHES_PROCESS.union(Effects::WRITES_FILESYSTEM).union(Effects::EXECUTES_FOREIGN_CODE).union(Effects::ACCESSES_NETWORK),
             requires: Requires::Nothing,
-            input_schema: schema_of::<AddPluginParams>,
+            input_schema: schema_of::<TestPluginParams>,
             run: plugins_test,
         },
         ToolSpec {
@@ -213,6 +213,40 @@ pub struct AddPluginParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct TestPluginParams {
+    /// Toolset id and tool-id prefix: lower-case letters, digits and `_`.
+    pub id: String,
+    /// The name people see (default: the id).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The program of a local server.
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub cwd: Option<std::path::PathBuf>,
+    /// A remote server's address: `https://…`, or `http://` to this computer.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Sent with every request to a remote server (e.g. `Authorization`).
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// A WASM component plugin's file (not supported by plugins_test).
+    #[serde(default)]
+    pub wasm: Option<std::path::PathBuf>,
+    /// Optional: name of one listed tool to call after listing tools. Leave unset to list only.
+    #[serde(default)]
+    pub call_tool: Option<String>,
+    /// Optional JSON object arguments for `call_tool` (default: `{}`).
+    #[serde(default)]
+    pub call_arguments: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RemovePluginParams {
     pub id: String,
 }
@@ -260,19 +294,33 @@ fn add_wasm_plugin(ctx: &mut Ctx<'_>, p: AddPluginParams, path: std::path::PathB
 
 /// The MCP server plugins_add and plugins_test are given. Added from here, a plugin always asks
 /// before each call; only config.toml can turn that off.
-fn mcp_plugin(p: AddPluginParams) -> crate::plugins::McpPlugin {
+#[allow(clippy::too_many_arguments)]
+fn mcp_plugin_parts(
+    id: String,
+    name: Option<String>,
+    command: String,
+    args: Vec<String>,
+    env: std::collections::BTreeMap<String, String>,
+    cwd: Option<std::path::PathBuf>,
+    url: Option<String>,
+    headers: std::collections::BTreeMap<String, String>,
+) -> crate::plugins::McpPlugin {
     crate::plugins::McpPlugin {
-        id: p.id.trim().to_string(),
-        name: p.name.filter(|n| !n.trim().is_empty()),
-        command: p.command.trim().to_string(),
-        args: p.args,
-        env: p.env,
-        cwd: p.cwd,
-        url: p.url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
-        headers: p.headers,
+        id: id.trim().to_string(),
+        name: name.filter(|n| !n.trim().is_empty()),
+        command: command.trim().to_string(),
+        args,
+        env,
+        cwd,
+        url: url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
+        headers,
         enabled: true,
         consent: true,
     }
+}
+
+fn mcp_plugin(p: AddPluginParams) -> crate::plugins::McpPlugin {
+    mcp_plugin_parts(p.id, p.name, p.command, p.args, p.env, p.cwd, p.url, p.headers)
 }
 
 fn plugins_add(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -314,11 +362,38 @@ fn plugins_add(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError
 }
 
 fn plugins_test(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: AddPluginParams = parse_params(params)?;
+    let p: TestPluginParams = parse_params(params)?;
     if p.wasm.is_some() {
         return Err(ToolError::invalid("Only an MCP server (a command or a url) can be tested; a .wasm plugin's tools are read when it loads."));
     }
-    let plugin = mcp_plugin(p);
+    if p.call_tool.is_none() && p.call_arguments.is_some() {
+        return Err(ToolError::invalid("Choose a tool to call before passing call_arguments."));
+    }
+    let plugin = mcp_plugin_parts(p.id, p.name, p.command, p.args, p.env, p.cwd, p.url, p.headers);
+    if let Some(tool_name) = p.call_tool.as_deref() {
+        let tool_name = tool_name.trim();
+        if tool_name.is_empty() {
+            return Err(ToolError::invalid("Choose a tool to call."));
+        }
+        let args = match p.call_arguments {
+            None | Some(Value::Null) => json!({}),
+            Some(v) if v.is_object() => v,
+            Some(_) => return Err(ToolError::invalid("Tool arguments must be a JSON object.")),
+        };
+        ctx.report(None, format!("Testing {tool_name} on the {} plugin…", plugin.display_name()));
+        let cancel = ctx.cancel.clone();
+        let out = crate::plugins::test_call(&plugin, &ctx.session.config_dir(), tool_name, args, &move || cancel.is_cancelled())?;
+        return Ok(ToolOutput::Value(json!({
+            "id": plugin.id,
+            "answered": true,
+            "program": plugin.program()?.map(|p| p.display().to_string()),
+            "tools": out.tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+            "called_tool": tool_name,
+            "call_result": out.result,
+            "call_text": out.text,
+            "saved": false,
+        })));
+    }
     ctx.report(None, format!("Starting the {} plugin…", plugin.display_name()));
     let tools = crate::plugins::test(&plugin, &ctx.session.config_dir())?;
     Ok(ToolOutput::Value(json!({
@@ -782,6 +857,58 @@ mod tests {
             assert_eq!((r["answered"].clone(), r["tools"].clone(), r["saved"].clone()), (json!(true), json!(["search", "read"]), json!(false)), "{r}");
             assert!(r["program"].as_str().is_some_and(|p| p.ends_with("sh")), "{r}");
         }
+        assert!(!config.exists(), "nothing is saved");
+        assert!(e.session().settings.plugins.mcp.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_test_calls_selected_tool_only_after_explicit_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls_log = dir.path().join("calls.log");
+        let s = crate::testing::session();
+        let config = s.config_dir().join("config.toml");
+        let e = Engine::new(s);
+        let call =
+            |p: Value| e.call("plugins_test", p, CallOptions::new(Caller::Cli).with_consent(crate::Consent::Granted)).map(|o| o.to_json()["result"].clone());
+        let script = format!(
+            r#"while read -r line; do case "$line" in
+                *'"initialize"'*) echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-06-18","capabilities":{{}}}}}}';;
+                *'"tools/list"'*) echo '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"search"}},{{"name":"broken_tool"}}]}}}}';;
+                *'"tools/call"'*) printf '%s\n' "$line" >> "{}"; echo '{{"jsonrpc":"2.0","id":3,"result":{{"isError":true,"content":[{{"type":"text","text":"upstream quota exceeded"}}]}}}}';;
+                esac; done"#,
+            calls_log.display()
+        );
+
+        // Default test lists tools and performs zero tool calls.
+        let listed = call(json!({"id": "docs", "command": "sh", "args": ["-c", script]})).unwrap();
+        assert_eq!(listed["tools"], json!(["search", "broken_tool"]));
+        assert_eq!(listed["saved"], json!(false));
+        assert!(!calls_log.exists(), "listing tools must not call any tool");
+
+        // Validation guards prevent calling without a valid listed tool and JSON object args.
+        assert!(call(json!({"id": "docs", "command": "sh", "args": ["-c", script], "call_arguments": {"q": "x"}})).is_err());
+        assert!(call(json!({"id": "docs", "command": "sh", "args": ["-c", script], "call_tool": "broken_tool", "call_arguments": [1, 2]})).is_err());
+        let missing = call(json!({"id": "docs", "command": "sh", "args": ["-c", script], "call_tool": "not_listed"})).unwrap_err();
+        assert_eq!(missing.code, ErrorCode::NotFound);
+        assert!(!calls_log.exists(), "invalid or unlisted tool must not trigger tools/call");
+
+        // Explicit choice calls only the chosen tool and surfaces its error.
+        let err = call(json!({
+            "id": "docs",
+            "command": "sh",
+            "args": ["-c", script],
+            "call_tool": "broken_tool",
+            "call_arguments": {"q": "test"}
+        }))
+        .unwrap_err();
+        assert!(err.message.contains("broken_tool"), "{err:?}");
+        assert!(err.message.contains("upstream quota exceeded"), "{err:?}");
+
+        let logged = std::fs::read_to_string(&calls_log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 1, "expected exactly one tools/call: {logged}");
+        assert!(lines[0].contains("\"name\":\"broken_tool\""), "{logged}");
         assert!(!config.exists(), "nothing is saved");
         assert!(e.session().settings.plugins.mcp.is_empty());
     }

@@ -280,6 +280,13 @@ pub fn refresh(p: &McpPlugin, config: &std::path::Path) -> Result<Vec<RemoteTool
     Ok(tools)
 }
 
+/// Result of testing one MCP tool on a plugin server without saving or caching anything.
+pub struct TestCallResult {
+    pub tools: Vec<RemoteTool>,
+    pub result: Value,
+    pub text: String,
+}
+
 /// Start a server and list its tools, saving and caching nothing: whether it answers, before
 /// it's added (#2153). Its program is looked for first, so a missing one says so plainly.
 pub fn test(p: &McpPlugin, config: &std::path::Path) -> Result<Vec<RemoteTool>, ToolError> {
@@ -289,6 +296,41 @@ pub fn test(p: &McpPlugin, config: &std::path::Path) -> Result<Vec<RemoteTool>, 
     p.program()?;
     let mut client = start(p, config)?;
     client.list_tools(START_TIMEOUT).map_err(|e| logged(p, config, client.with_output(e)))
+}
+
+/// Start a server, verify that `tool_name` is among its listed tools, and call only that tool
+/// with `arguments` (a JSON object). Saves and caches nothing.
+pub fn test_call(
+    p: &McpPlugin,
+    config: &std::path::Path,
+    tool_name: &str,
+    arguments: Value,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<TestCallResult, ToolError> {
+    if let Some(problem) = p.problem() {
+        return Err(ToolError::invalid(problem));
+    }
+    let tool_name = tool_name.trim();
+    if tool_name.is_empty() {
+        return Err(ToolError::invalid("Choose a tool to call."));
+    }
+    if !arguments.is_object() {
+        return Err(ToolError::invalid("Tool arguments must be a JSON object."));
+    }
+    p.program()?;
+    let mut client = start(p, config)?;
+    let tools = client.list_tools(START_TIMEOUT).map_err(|e| logged(p, config, client.with_output(e)))?;
+    if !tools.iter().any(|t| t.name == tool_name) {
+        return Err(ToolError::new(
+            ErrorCode::NotFound,
+            format!("The {} plugin doesn't offer a tool called {tool_name}.", p.display_name()),
+        ));
+    }
+    let result = client
+        .call_tool(tool_name, arguments, CALL_TIMEOUT, cancelled)
+        .map_err(|e| logged(p, config, client.with_output(e)))?;
+    let text = content_text(&result);
+    Ok(TestCallResult { tools, result, text })
 }
 
 /// Start a plugin's server and complete the handshake, keeping a failure log when it fails.
