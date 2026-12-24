@@ -148,6 +148,20 @@ the engine store
 a standard install folder
 an unpacked copy
 Ghidra {version}: {path}, from {source}.
+Show a project's git state
+Git
+Branch {branch}
+No branch (a detached commit)
+The app's files are all committed.
+{n} file(s) not committed.
+More than {n} file(s) not committed.
+{n} file(s) with an unfinished merge.
+Changes inside submodules aren't checked.
+This repository's own file filters weren't run, so unchanged files may be counted.
+Not linked to a branch on a server.
+Up to date with {upstream} as last fetched.
+{ahead} ahead of, {behind} behind {upstream} as last fetched.
+{upstream} isn't on this computer any more.
 {agent} hasn't reported its plan's usage limits, so they can't be shown.
 Reported by {agent} {ago} ago.
 5-hour limit
