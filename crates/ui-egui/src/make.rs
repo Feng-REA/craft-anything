@@ -417,14 +417,17 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
         tile("app-window", "An app", local == Some(false)),
         tile("puzzle", "A game", local == Some(true)),
         tile("sparkles", "Start fresh", scratch),
+        tile("folder", "Repository", d.repository.is_some()),
     ];
-    let repository = [tile("folder", "Repository", d.repository.is_some())];
-    // Five tiles can't fill rows evenly, so the import gets a full-width row under the four starts.
-    let mut pick = widgets::choice_tiles(ui, &tiles, 4, 60.0);
-    ui.add_space(widgets::TILE_GAP);
-    if widgets::choice_tiles(ui, &repository, 1, 60.0).is_some() {
-        pick = Some(4);
-    }
+    // One row keeps Start in view. Where five don't fit, the import gets a row under the four starts,
+    // because five tiles can't fill several rows evenly.
+    let pick = if widgets::tile_columns(ui, &tiles, 5, ui.available_width()) == 5 {
+        widgets::choice_tiles(ui, &tiles, 5, 60.0)
+    } else {
+        let pick = widgets::choice_tiles(ui, &tiles[..4], 4, 60.0);
+        ui.add_space(widgets::TILE_GAP);
+        widgets::choice_tiles(ui, &tiles[4..], 1, 60.0).map(|_| 4).or(pick)
+    };
     let m = &mut app.state.make;
     if pick == Some(4) && m.repository.is_none() {
         m.repository = Some(crate::state::RepositoryDraft { stack: "Python".into(), ..Default::default() });
