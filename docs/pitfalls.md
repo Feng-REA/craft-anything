@@ -801,6 +801,12 @@ only the first 30 distinct limitations in Markdown and HTML with no marker for t
 reader could mistake a capped list for everything the evidence said. Keep the display cap for
 readability but name how many were omitted in both formats; test one more limitation than the cap.
 
+**A full store forgot what the run had just learned.** The explore memory refused a new hazard at
+its limit, then looked only in what it had stored to decide whether to press a control, so one that
+had just frozen the program was pressed again; its limits also applied only while adding, not to a
+loaded file. Keep what a run needs to stay safe apart from what is saved, apply a limit to every way
+in (loading too), and test the behaviour at the limit, not only the count.
+
 **A comparison forgot what each side couldn't see.** `app_graphs_compare` and `js_exports_compare`
 loaded application graphs but built their evidence with only their own limitations, so a malformed
 source map or a truncated inventory disappeared and the comparison read as complete. Carry each
