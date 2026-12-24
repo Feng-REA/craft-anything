@@ -3835,6 +3835,11 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.12-js-cts-commonjs
 - [x] Swift extensions with a generic signature print their constraints on the extended type: `…rlE` as `Type< where A: P>` (`r` was rejected as unsupported) and `…lE` as `Type<A where A: P>` (the constraints were dropped).
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-constrained-ext
+- [x] Swift functions with two or more generic parameters decode. The numbers of parameters a
+      signature declares (`r0_l` for two, `r0__l` for two and one more inside) were not read, so
+      `Collection.map` and every such function of a program were invalid.
+      `_$s6shapes6zipAllyx_q_q0_tx_q_q0_tr1_lF` is `shapes.zipAll<A, B, C>(A, B, C) -> (A, B, C)`.
+      — claimed: haranishi, branch bugfix/r3.12-swift-generic-counts
 - [x] Swift function signature specializations decode. A symbol ending `Tf` reads as `function signature specialization <Arg[1] = Dead> of …` around the function before it, one entry per argument and one for the return, so `$sSS8_copyingyS2SFZTf4nd_n` reads `function signature specialization <Arg[1] = Dead> of static Swift.String._copying(Swift.String) -> Swift.String` instead of reporting an unsupported thunk. The function such a symbol names now prints as `swift-demangle` prints it: a local variable's accessor before its name (`getter of x #1 : Swift.Int`) and one declared parameter for a generic signature that spells out no parameter count (`merge<A where A1: Swift.Sequence, …>`).
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-function-signature-specialization-unsupp
 - [x] Reject physical line breaks in regular GraphQL strings, including after a backslash.
