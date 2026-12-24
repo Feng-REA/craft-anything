@@ -1499,9 +1499,18 @@ impl AiHub {
         notes: Option<PathBuf>,
         spend_gate: Option<Arc<rebuild::ledger::SpendGate>>,
     ) -> Result<ApiConversation, ToolError> {
+        let cfg = LoopConfig { beginner, transcript, deep, notes, spend_gate, ..LoopConfig::default() };
+        self.start_builder_with(entry, cfg, None)
+    }
+
+    pub(crate) fn start_builder_pinned(&self, entry: &BackendEntry, cfg: LoopConfig, project: PathBuf) -> Result<ApiConversation, ToolError> {
+        self.start_builder_with(entry, cfg, Some(project))
+    }
+
+    fn start_builder_with(&self, entry: &BackendEntry, cfg: LoopConfig, expected_project: Option<PathBuf>) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
-        let toolsets = if deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
-        self.start_loop(entry, &toolsets, LoopConfig { beginner, transcript, deep, lean_for_local: true, notes, spend_gate, ..LoopConfig::default() })
+        let toolsets = if cfg.deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
+        self.start_loop(entry, &toolsets, LoopConfig { lean_for_local: true, ..cfg }, expected_project)
     }
 
     /// Start the asset extractor: our agent loop with the Build tools and the game archive tools,
@@ -1515,15 +1524,37 @@ impl AiHub {
     ) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
         let cfg = LoopConfig { beginner, transcript, deep: true, spend_gate, ..LoopConfig::default() };
-        self.start_loop(entry, &[Toolset::Core, Toolset::Build, Toolset::Formats], cfg)
+        self.start_loop(entry, &[Toolset::Core, Toolset::Build, Toolset::Formats], cfg, None)
+    }
+
+    pub(crate) fn start_extractor_pinned(
+        &self,
+        entry: &BackendEntry,
+        beginner: bool,
+        transcript: Option<PathBuf>,
+        spend_gate: Option<Arc<rebuild::ledger::SpendGate>>,
+        project: PathBuf,
+    ) -> Result<ApiConversation, ToolError> {
+        use craft_anything_engine::Toolset;
+        let cfg = LoopConfig { beginner, transcript, deep: true, spend_gate, ..LoopConfig::default() };
+        self.start_loop(entry, &[Toolset::Core, Toolset::Build, Toolset::Formats], cfg, Some(project))
     }
 
     /// Start one loop with these toolsets and `cfg`, which keeps its transcript and resumes it only
     /// in its mode; the prices and failure logs are the hub's.
-    fn start_loop(&self, entry: &BackendEntry, toolsets: &[craft_anything_engine::Toolset], cfg: LoopConfig) -> Result<ApiConversation, ToolError> {
+    fn start_loop(
+        &self,
+        entry: &BackendEntry,
+        toolsets: &[craft_anything_engine::Toolset],
+        cfg: LoopConfig,
+        expected_project: Option<PathBuf>,
+    ) -> Result<ApiConversation, ToolError> {
         let mut slot = self.build_model(entry)?;
         slot.max_turns = slot.max_turns.max(agent::BUILDER_MAX_TURNS);
-        let host = Arc::new(EngineHost(self.engine.clone()));
+        let host: Arc<dyn agent::ToolHost> = match expected_project {
+            Some(project) => Arc::new(PinnedProjectHost::new(self.engine.clone(), project)),
+            None => Arc::new(EngineHost(self.engine.clone())),
+        };
         let cfg = LoopConfig { prices: self.config().prices.clone(), logs: self.failure_logs(), ..cfg };
         ApiConversation::start_with(host, vec![slot], cfg, toolsets.iter().copied().collect())
     }
@@ -1892,6 +1923,77 @@ fn reach(e: &BackendEntry, key: Option<String>) -> Result<u64, String> {
         },
     };
     r.map(|_| start.elapsed().as_millis() as u64)
+}
+
+/// A [`agent::ToolHost`] pinned to a single investigation project, so API builder/extractor loops
+/// cannot record evidence or journal entries into a different project opened on the same engine.
+pub(crate) struct PinnedProjectHost {
+    inner: EngineHost,
+    project: PathBuf,
+}
+
+impl PinnedProjectHost {
+    pub(crate) fn new(engine: Arc<Engine>, project: PathBuf) -> Self {
+        PinnedProjectHost { inner: EngineHost(engine), project: craft_anything_engine::workspace::normalized(&project) }
+    }
+}
+
+impl agent::ToolHost for PinnedProjectHost {
+    fn tools(&self, enabled: &std::collections::BTreeSet<craft_anything_engine::Toolset>) -> Vec<crate::model::ToolDef> {
+        self.inner.tools(enabled)
+    }
+
+    fn toolset_of(&self, id: &str) -> Option<craft_anything_engine::Toolset> {
+        self.inner.toolset_of(id)
+    }
+
+    fn toolsets(&self) -> Vec<craft_anything_engine::Toolset> {
+        self.inner.toolsets()
+    }
+
+    fn call(
+        &self,
+        id: &str,
+        input: serde_json::Value,
+        consent: bool,
+        cancel: craft_anything_engine::CancelToken,
+    ) -> Result<craft_anything_engine::ToolOutput, ToolError> {
+        let opts = craft_anything_engine::CallOptions::new(craft_anything_engine::Caller::Agent)
+            .with_cancel(cancel)
+            .with_consent(if consent { craft_anything_engine::Consent::Granted } else { craft_anything_engine::Consent::NotAsked })
+            .with_expected_project(self.project.clone());
+        self.inner.0.call(id, input, opts)
+    }
+
+    fn journal(&self, kind: &str, entry: serde_json::Value) {
+        if self.inner.0.session().is_project(&self.project) {
+            craft_anything_engine::journal::append(&self.project, kind, entry);
+        }
+    }
+
+    fn project_root(&self) -> Option<PathBuf> {
+        Some(self.project.clone())
+    }
+
+    fn investigation(&self) -> String {
+        let opts = craft_anything_engine::CallOptions::new(craft_anything_engine::Caller::Agent).with_expected_project(self.project.clone());
+        match self.inner.0.call("core_investigation_show", serde_json::json!({}), opts) {
+            Ok(o) => {
+                let v = o.to_json();
+                let inner = v.get("result").cloned().unwrap_or(v);
+                agent::truncate_json(&inner, 24 * 1024)
+            }
+            Err(e) => format!("(couldn't load: {})", e.message),
+        }
+    }
+
+    fn clean_room(&self) -> bool {
+        self.inner.clean_room()
+    }
+
+    fn title(&self, id: &str) -> String {
+        self.inner.title(id)
+    }
 }
 
 #[cfg(test)]

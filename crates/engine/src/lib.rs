@@ -70,13 +70,16 @@ pub struct CallOptions<'a> {
     pub consent: Consent,
     pub cancel: CancelToken,
     pub progress: &'a tool::ProgressFn,
+    /// When set, `Engine::call_inner` refuses the call atomically under the session lock if the
+    /// session's open project no longer matches this root.
+    pub expected_project: Option<std::path::PathBuf>,
 }
 
 fn no_progress(_: Progress) {}
 
 impl CallOptions<'static> {
     pub fn new(caller: Caller) -> Self {
-        CallOptions { caller, consent: Consent::NotAsked, cancel: CancelToken::default(), progress: &no_progress }
+        CallOptions { caller, consent: Consent::NotAsked, cancel: CancelToken::default(), progress: &no_progress, expected_project: None }
     }
 }
 
@@ -91,8 +94,13 @@ impl<'a> CallOptions<'a> {
         self
     }
 
+    pub fn with_expected_project(mut self, project: impl Into<std::path::PathBuf>) -> Self {
+        self.expected_project = Some(project.into());
+        self
+    }
+
     pub fn with_progress<'b>(self, progress: &'b tool::ProgressFn) -> CallOptions<'b> {
-        CallOptions { caller: self.caller, consent: self.consent, cancel: self.cancel, progress }
+        CallOptions { caller: self.caller, consent: self.consent, cancel: self.cancel, progress, expected_project: self.expected_project }
     }
 }
 
@@ -343,7 +351,7 @@ impl Engine {
         let started = std::time::Instant::now();
         let logged_params = journal::bounded(&params);
         let caller = opts.caller;
-        let mut journal_at = JournalAt::Live;
+        let mut journal_at = if opts.expected_project.is_some() { JournalAt::Project(None) } else { JournalAt::Live };
         let result = self.call_inner(id, params, opts, &mut journal_at);
         let outcome = match &result {
             Ok(ToolOutput::Evidence(ev)) => serde_json::json!({"ok": true, "evidence_id": ev.id}),
@@ -392,6 +400,13 @@ impl Engine {
             }
         };
         session.label(spec.id);
+        if let Some(expected) = &opts.expected_project {
+            if !session.is_project(expected) {
+                *journal_at = JournalAt::Project(None);
+                return Err(ToolError::new(ErrorCode::Cancelled, "Stopped because another project is now open."));
+            }
+            *journal_at = JournalAt::Project(session.project_root());
+        }
         // Never waits: if the app's session is busy, this call goes by what it last saw, except for
         // approvals (below), which it can't then check.
         let followed = match self.app() {
@@ -457,6 +472,12 @@ impl Engine {
         }
         let mut output = Self::finished(spec.id, spec.title, invoke(&mut session))?;
         if let ToolOutput::Evidence(ev) = &mut output {
+            if let Some(expected) = &opts.expected_project
+                && !session.is_project(expected)
+            {
+                *journal_at = JournalAt::Project(None);
+                return Err(ToolError::new(ErrorCode::Cancelled, "Stopped because another project is now open."));
+            }
             // The record says it itself, since other tools and reports show it again later.
             ev.carries_target_content |= spec.effects.contains(Effects::CARRIES_TARGET_CONTENT);
             session.record((**ev).clone())?;
