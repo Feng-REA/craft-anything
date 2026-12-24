@@ -91,6 +91,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
     let mut remaining = max_nodes.saturating_sub(out.nodes.len());
     let mut blocks: Vec<Vec<Insn>> = Vec::new();
     let mut complete_blocks = Vec::new();
+    let mut it = crate::decode::ItBlock::default();
     for b in &f.blocks {
         if remaining == 0 {
             out.truncated = true;
@@ -107,6 +108,9 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
             }
             if mode == Mode::A64 {
                 consts.apply(&mut i);
+            }
+            if mode == Mode::T32 {
+                it.apply(&mut i);
             }
             // Calls define the return register and clobber the scratch registers.
             if matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) {
@@ -174,10 +178,24 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
     }
     let noreturn_calls: BTreeSet<u64> =
         f.calls.iter().filter(|call| node_of.contains_key(&call.site) && prog.call_is_noreturn(call)).map(|call| call.site).collect();
+    // An instruction the decoder doesn't know may write any register that is read anywhere.
+    let unknown: BTreeSet<usize> = blocks.iter().flatten().filter(|i| i.kind == Kind::Undecoded).filter_map(|i| node_of.get(&i.addr).copied()).collect();
+    let read: BTreeSet<&String> = blocks.iter().flatten().flat_map(|i| &i.reads).filter(|r| !self::ignored(mode, r)).collect();
     let record_writes = |cur: &mut Defs, i: &Insn, id: usize| {
+        if unknown.contains(&id) {
+            for r in &read {
+                let definitions = cur.entry((*r).clone()).or_default();
+                // The last one stands for those before it.
+                definitions.retain(|d| !unknown.contains(d));
+                definitions.insert(id);
+            }
+            return;
+        }
         let conditional_call = i.cond.is_some() && matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. });
-        if conditional_call && noreturn_calls.contains(&i.addr) {
-            // Only the skipped path continues; a non-returning call supplies no later value.
+        let leaves = i.cond.is_some() && matches!(i.flow, Flow::Return | Flow::IndirectJump { .. });
+        if leaves || conditional_call && noreturn_calls.contains(&i.addr) {
+            // Only the skipped path continues; a return, a jump or a non-returning call supplies no
+            // later value.
             return;
         }
         for w in &i.writes {
@@ -215,6 +233,11 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
                         inp.entry(r.clone()).or_default().extend(ds.iter().copied());
                     }
                 }
+            }
+            // Where paths meet, one unknown instruction stands for all of them too.
+            for ds in inp.values_mut().filter(|_| !unknown.is_empty()) {
+                let last = ds.iter().rev().find(|d| unknown.contains(d)).copied();
+                ds.retain(|d| Some(*d) == last || !unknown.contains(d));
             }
             let o = transfer(&inp, blocks.get(b).map(Vec::as_slice).unwrap_or(&[]));
             if outs.get(b) != Some(&o) {
@@ -272,7 +295,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
                 };
                 let inputs = args
                     .iter()
-                    .filter(|r| cur.get(**r).is_some_and(|s| s.iter().any(|d| !param_node.values().any(|p| p == d))))
+                    .filter(|r| cur.get(**r).is_some_and(|s| s.iter().any(|d| !unknown.contains(d) && !param_node.values().any(|p| p == d))))
                     .map(|r| (*r).to_string())
                     .collect();
                 out.effects.push(Effect { addr: i.addr, kind: "call", text: name, inputs });
