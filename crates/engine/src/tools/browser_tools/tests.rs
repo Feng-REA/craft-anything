@@ -186,7 +186,10 @@ fn serve_ws(stream: &mut TcpStream, dialog_answered: Arc<AtomicBool>, dialog: bo
                 ]}
             ]}}),
             "DOM.querySelector" => json!({"nodeId": 42}),
-            "DOM.getBoxModel" => json!({"model": {"content": [0, 0, 10, 0, 10, 10, 0, 10]}}),
+            "DOM.getBoxModel" => {
+                assert!(req["params"] == json!({"backendNodeId": 7}) || req["params"] == json!({"nodeId": 42}));
+                json!({"model": {"content": [0, 0, 10, 0, 10, 10, 0, 10]}})
+            }
             "Page.getFrameTree" => json!({"frameTree": {"frame": {"url": "https://app.test/"}, "childFrames": []}}),
             "Page.getResourceTree" => json!({"frameTree": {"frame": {"url": "https://app.test/"}, "resources": [
                 {"url": "https://user:pw@app.test/assets/main.js", "type": "Script", "mimeType": "application/javascript"}
@@ -201,20 +204,26 @@ fn serve_ws(stream: &mut TcpStream, dialog_answered: Arc<AtomicBool>, dialog: bo
             }
             "Debugger.getScriptSource" => json!({"scriptSource": bundle}),
             "Network.getResponseBody" => json!({"body": "{\"id\":1,\"secret\":\"x\"}", "base64Encoded": false}),
-            // One accessible element: a button named "Sign in".
-            "Accessibility.queryAXTree" => {
-                match (req.pointer("/params/role").and_then(Value::as_str), req.pointer("/params/accessibleName").and_then(Value::as_str)) {
-                    (Some("button"), Some("Sign in")) => {
-                        json!({"nodes": [{"ignored": true, "backendDOMNodeId": 6}, {"ignored": false, "backendDOMNodeId": 7}]})
-                    }
-                    _ => json!({"nodes": []}),
-                }
+            "DOM.focus" => {
+                assert!(req["params"] == json!({"nodeId": 42}) || matches!(req["params"]["backendNodeId"].as_u64(), Some(7..=9)));
+                json!({})
             }
-            "DOM.pushNodesByBackendIdsToFrontend" => json!({"nodeIds": [42]}),
-            "DOM.resolveNode" => json!({"object": {"objectId": "node-42"}}),
+            "DOM.resolveNode" => {
+                assert!(req["params"] == json!({"backendNodeId": 9}) || req["params"] == json!({"nodeId": 42}));
+                json!({"object": {"objectId": "node-42"}})
+            }
             "Page.getNavigationHistory" => json!({"currentIndex": 0, "entries": [{"url": format!("https://app.test/home?k={SECRET}")}]}),
             "DOM.getOuterHTML" => json!({"outerHTML": format!("<html><body data-token=\"{SECRET}\">Hi</body></html>")}),
-            "Accessibility.getFullAXTree" => json!({"nodes": [{"role": {"value": "button"}, "name": {"value": format!("Pay {SECRET}")}}]}),
+            "Accessibility.getFullAXTree" => json!({"nodes": [
+                {"role": {"value": "button"}, "name": {"value": format!("Pay {SECRET}")}},
+                {"role": {"value": "link"}, "name": {"value": "Sign in"}, "backendDOMNodeId": 4},
+                {"role": {"value": "button"}, "name": {"value": "Sign in now"}, "backendDOMNodeId": 5},
+                {"role": {"value": "button"}, "name": {"value": "Sign in"}, "ignored": true, "backendDOMNodeId": 6},
+                {"role": {"value": "button"}, "name": {"value": "Sign in"}, "ignored": false},
+                {"role": {"value": "button"}, "name": {"value": "Sign in"}, "ignored": false, "backendDOMNodeId": 7},
+                {"role": {"value": "textbox"}, "name": {"value": "Email"}, "backendDOMNodeId": 8},
+                {"role": {"value": "combobox"}, "name": {"value": "Country"}, "backendDOMNodeId": 9}
+            ]}),
             "DOMStorage.getDOMStorageItems" => json!({"entries": [["theme", "dark-VALUE"]]}),
             "Network.getCookies" => json!({"cookies": [{"name": "sid", "value": "cookie-VALUE"}]}),
             _ => json!({}),
@@ -435,7 +444,10 @@ fn walkthrough_steps_find_elements_by_role_test_id_or_css() {
     let v = run(json!([
         {"step_id": "sign-in", "kind": "click", "role": "button", "name": "Sign in"},
         {"kind": "fill", "test_id": "email", "value": "me@example.test"},
-        {"kind": "click", "selector": "button"}
+        {"kind": "click", "selector": "button"},
+        {"kind": "press", "role": "button", "name": "Sign in", "key": "Enter"},
+        {"kind": "fill", "role": "textbox", "name": "Email", "value": "me@example.test"},
+        {"kind": "select", "role": "combobox", "name": "Country", "value": "CN"}
     ]));
     let steps = v["result"]["steps"].as_array().unwrap();
     assert!(steps.iter().all(|s| s["status"] == "ok"), "{steps:?}");
