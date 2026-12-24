@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 pub type Cancel = Arc<dyn Fn() -> bool + Send + Sync>;
 /// Receives each complete output line (without the line ending), lossily decoded as UTF-8.
 pub type LineSink = Arc<dyn Fn(&str) + Send + Sync>;
+/// Told that the child printed something, whole line or not.
+pub type OutputSink = Arc<dyn Fn() + Send + Sync>;
 
 /// What the child's stdin is connected to.
 #[derive(Debug, Clone, Default)]
@@ -84,6 +86,7 @@ pub struct Process {
     cancel: Option<Cancel>,
     on_stdout: Option<LineSink>,
     on_stderr: Option<LineSink>,
+    on_output: Option<OutputSink>,
     label: Option<String>,
     remediation: Option<String>,
     hands_off: bool,
@@ -157,6 +160,7 @@ impl Process {
             cancel: None,
             on_stdout: None,
             on_stderr: None,
+            on_output: None,
             label: None,
             remediation: None,
             hands_off: false,
@@ -268,6 +272,14 @@ impl Process {
 
     pub fn on_stderr_line(mut self, f: impl Fn(&str) + Send + Sync + 'static) -> Self {
         self.on_stderr = Some(Arc::new(f));
+        self
+    }
+
+    /// Called each time the child prints anything on stdout or stderr, whole line or not: what the
+    /// idle deadline counts, for a caller that keeps its own. A line sink hears of text without a
+    /// line break only once the program ends.
+    pub fn on_output(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_output = Some(Arc::new(f));
         self
     }
 
@@ -386,10 +398,10 @@ impl Process {
         let err_buf = Arc::new(Mutex::new(Capped::new(self.stderr_cap)));
         let mut readers = Vec::new();
         if let Some(r) = child.stdout().take() {
-            readers.push(spawn_reader(r, out_buf.clone(), self.on_stdout.clone(), activity.clone(), start));
+            readers.push(spawn_reader(r, out_buf.clone(), self.on_stdout.clone(), self.on_output.clone(), activity.clone(), start));
         }
         if let Some(r) = child.stderr().take() {
-            readers.push(spawn_reader(r, err_buf.clone(), self.on_stderr.clone(), activity.clone(), start));
+            readers.push(spawn_reader(r, err_buf.clone(), self.on_stderr.clone(), self.on_output.clone(), activity.clone(), start));
         }
 
         let kill = Arc::new(AtomicBool::new(false));
@@ -838,6 +850,7 @@ fn spawn_reader<R: Read + Send + 'static>(
     mut r: R,
     buf: Arc<Mutex<Capped>>,
     sink: Option<LineSink>,
+    on_output: Option<OutputSink>,
     activity: Arc<AtomicU64>,
     start: Instant,
 ) -> Option<JoinHandle<()>> {
@@ -854,6 +867,10 @@ fn spawn_reader<R: Read + Send + 'static>(
                     Err(_) => break,
                 };
                 activity.store(millis_since(start), Ordering::Relaxed);
+                if let Some(f) = &on_output {
+                    // As in `emit_line`: a sink that panics must not stop the pipe being drained.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f()));
+                }
                 let data = chunk.get(..n).unwrap_or_default();
                 buf.lock().unwrap_or_else(PoisonError::into_inner).push(data);
                 if let Some(sink) = &sink {
@@ -2175,6 +2192,29 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(1300));
         assert!(!marker.exists(), "background grandchild should have been killed with the group");
+    }
+
+    /// A program that prints without line breaks is heard as it prints, on either pipe, not only
+    /// once it ends: the line sinks hear nothing until then.
+    #[test]
+    fn output_without_a_line_break_is_reported_as_it_arrives() {
+        for script in ["printf working; sleep 30", "printf working >&2; sleep 30"] {
+            let heard = Arc::new(AtomicBool::new(false));
+            let lines = Arc::new(AtomicBool::new(false));
+            let (h, seen, l, l2) = (heard.clone(), heard.clone(), lines.clone(), lines.clone());
+            let began = Instant::now();
+            let err = Process::new("sh")
+                .args(["-c", script])
+                .timeout(Duration::from_secs(20))
+                .on_output(move || h.store(true, Ordering::SeqCst))
+                .on_stdout_line(move |_| l.store(true, Ordering::SeqCst))
+                .on_stderr_line(move |_| l2.store(true, Ordering::SeqCst))
+                .cancel_when(move || seen.load(Ordering::SeqCst) && !lines.load(Ordering::SeqCst))
+                .run()
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::Cancelled, "{script}: heard while it ran, before any line: {err:?}");
+            assert!(began.elapsed() < Duration::from_secs(20), "{script}");
+        }
     }
 
     #[test]
