@@ -1947,9 +1947,7 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
                 }
             });
             widgets::named(r.response, "Plugin test tool");
-            let args_field = ui.add(
-                widgets::field(ui, &mut pt.arguments_text, r#"tool arguments JSON, e.g. {"q":"test"} (optional)"#).desired_width(220.0),
-            );
+            let args_field = ui.add(widgets::field(ui, &mut pt.arguments_text, r#"tool arguments JSON, e.g. {"q":"test"} (optional)"#).desired_width(220.0));
             widgets::named(args_field, "Plugin test tool arguments");
             let call_params = pt.call_params(base_test);
             let run_btn = ui.add(widgets::Button::new(widgets::ButtonKind::Secondary, "Run tool").icon(Some("play")).enabled(call_params.is_some()));
@@ -1963,11 +1961,7 @@ fn plugins(app: &mut CraftApp, ui: &mut Ui) {
         }
         let pt = &app.state.plugin_test;
         if pt.parsed_arguments().is_none() {
-            ui.label(
-                RichText::new(tr(r#"Tool arguments must be a JSON object, like {"query": "test"}."#))
-                    .color(t.warning)
-                    .size(theme::CAPTION),
-            );
+            ui.label(RichText::new(tr(r#"Tool arguments must be a JSON object, like {"query": "test"}."#)).color(t.warning).size(theme::CAPTION));
         }
         ui.label(RichText::new(tr("Running a tool executes it on the plugin server.")).color(t.warning).size(theme::CAPTION));
         if let Some(outcome) = &pt.call_result {

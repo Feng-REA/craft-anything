@@ -701,11 +701,7 @@ impl PluginTestState {
         if !tools.is_empty() {
             self.tools = tools;
         }
-        self.call_result = Some(PluginToolCallOutcome {
-            tool: tool.to_string(),
-            ok,
-            message,
-        });
+        self.call_result = Some(PluginToolCallOutcome { tool: tool.to_string(), ok, message });
     }
 
     pub fn clear_on_error(&mut self) {

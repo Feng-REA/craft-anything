@@ -321,14 +321,9 @@ pub fn test_call(
     let mut client = start(p, config)?;
     let tools = client.list_tools(START_TIMEOUT).map_err(|e| logged(p, config, client.with_output(e)))?;
     if !tools.iter().any(|t| t.name == tool_name) {
-        return Err(ToolError::new(
-            ErrorCode::NotFound,
-            format!("The {} plugin doesn't offer a tool called {tool_name}.", p.display_name()),
-        ));
+        return Err(ToolError::new(ErrorCode::NotFound, format!("The {} plugin doesn't offer a tool called {tool_name}.", p.display_name())));
     }
-    let result = client
-        .call_tool(tool_name, arguments, CALL_TIMEOUT, cancelled)
-        .map_err(|e| logged(p, config, client.with_output(e)))?;
+    let result = client.call_tool(tool_name, arguments, CALL_TIMEOUT, cancelled).map_err(|e| logged(p, config, client.with_output(e)))?;
     let text = content_text(&result);
     Ok(TestCallResult { tools, result, text })
 }
