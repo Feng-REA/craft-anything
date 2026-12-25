@@ -280,7 +280,7 @@ pub struct Insn {
     pub operands: String,
     pub kind: Kind,
     pub flow: Flow,
-    /// The condition of a branch, a 32-bit ARM call or an x86 `cmovcc`.
+    /// The condition of a branch, a 32-bit ARM call or an x86 `cmovcc` or `setcc`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cond: Option<Cond>,
     /// Addresses the operands point at (memory, address-like immediates), not branch targets.
@@ -549,8 +549,8 @@ fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> 
             Mnemonic::Jcxz | Mnemonic::Jecxz | Mnemonic::Jrcxz => Some(Cond::RegZero("rcx".into())),
             _ => x86_cond(ins.condition_code()),
         },
-        // `cmovcc`; a plain `mov` has no condition.
-        _ if kind == Kind::Mov => x86_cond(ins.condition_code()),
+        // `cmovcc` and `setcc`; a plain `mov` has no condition.
+        _ if kind == Kind::Mov || kind == Kind::Other && ins.op_count() == 1 => x86_cond(ins.condition_code()),
         _ => None,
     };
     // Branch targets are not data references.

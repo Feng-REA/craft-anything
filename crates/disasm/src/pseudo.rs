@@ -246,6 +246,20 @@ fn reg_width(o: Option<&Op>) -> u8 {
     }
 }
 
+/// Size of an x86 register, or of what is read from memory, in bytes.
+fn x86_width(o: &Op) -> u8 {
+    match o {
+        Op::Mem(m) => m.size,
+        Op::Reg(r) if canonical_reg(r) == *r => 8,
+        Op::Reg(r) => match r.as_bytes() {
+            [b'e', ..] | [.., b'd'] => 4,
+            [.., b'l' | b'h' | b'b'] => 1,
+            _ => 2,
+        },
+        _ => 0,
+    }
+}
+
 /// Memory width and sign extension of a scalar A64 load.
 fn scalar_load(i: &Insn) -> (u8, bool) {
     match i.mnemonic.as_str() {
@@ -815,6 +829,8 @@ impl Lifter<'_> {
                 | Kind::Shl
                 | Kind::Shr
                 | Kind::Sar => i.ops.first().and_then(mem_op).map(Some),
+                // `sete al`, `sete [rdx]`: one byte, if any.
+                Kind::Other if i.cond.is_some() => i.ops.first().and_then(mem_op).map(Some),
                 // An instruction the lifter doesn't model (A32 `strb`, x86 `stosb`) may write its
                 // memory operand at a width that isn't known, or memory it doesn't name at all.
                 Kind::Other if self.mode.is_x86() => match (i.mnemonic.split_ascii_whitespace().next_back(), i.ops.as_slice()) {
@@ -869,6 +885,11 @@ impl Lifter<'_> {
                     written_slots.clear();
                 }
                 continue;
+            }
+            // A slot that is read keeps the store that set it. Which one a frame pointer reads isn't followed: all keep it.
+            let on_stack = |m: &MemOp| m.base.as_deref().is_some_and(|r| r == "rsp" || Some(r) == frame.pointer);
+            for m in i.ops.iter().filter_map(mem_op).filter(|m| i.kind != Kind::Lea && on_stack(m)) {
+                invalidate_stack_slots(&mut stack_args, Some(&m), frame);
             }
             let d = i.ops.first().map(|o| self.op(o));
             let fp = data_type(i);
@@ -1070,19 +1091,7 @@ impl Lifter<'_> {
                     if (frame_reg(&dd) && dest_reg.is_some() && i.cond.is_none()) || dd == ss || zero_dst {
                         // frame setup (mov rbp, rsp / mov x29, sp) or discarded write to wzr/xzr
                     } else if let Some(c) = &i.cond {
-                        let when = match (defs.get(FLAGS).map(|p| p.inline.is_some()), flag_src) {
-                            (Some(true), Some(f)) if shows_condition(f, c) => {
-                                // It names the register `f` leaves: that assignment stays, too.
-                                for r in f.ops.iter().flat_map(op_regs) {
-                                    if let Some(named) = defs.get_mut(&r) {
-                                        named.inline = None;
-                                    }
-                                }
-                                self.condition(Some(c), flag_src)
-                            }
-                            (Some(_), Some(f)) => format!("/* {c:?} after {} */ flags", f.text()),
-                            _ => self.condition(Some(c), None),
-                        };
+                        let when = self.flags_say(c, &format!("{c:?}"), flag_src, &mut defs);
                         stmt = Some(format!("if ({when}) {dd} = {ss};"));
                     } else {
                         stmt = Some(format!("{dd} = {ss};"));
@@ -1138,6 +1147,22 @@ impl Lifter<'_> {
                         _ => s.clone().unwrap_or_default(),
                     };
                     stmt = Some(format!("{} = {e};", d.clone().unwrap_or_default()));
+                }
+                // `setcc`
+                (Kind::Other, Flow::Next) if i.cond.is_some() => {
+                    let set = i.cond.as_ref().map(|c| self.flags_say(c, &format!("{c:?}"), flag_src, &mut defs)).unwrap_or_default();
+                    stmt = Some(format!("{} = {set};", d.clone().unwrap_or_default()));
+                }
+                (Kind::Add | Kind::Sub, _) if self.takes_carry(i) => {
+                    let carry = self.flags_say(&Cond::Below, "carry", flag_src, &mut defs);
+                    flag_src = Some(i);
+                    let (dd, ss) = (d.clone().unwrap_or_default(), s.clone().unwrap_or_default());
+                    stmt = Some(match i.kind {
+                        Kind::Add => format!("{dd} += {ss} + ({carry});"),
+                        // `sbb eax, eax` is -1 or 0.
+                        _ if i.ops.first() == i.ops.get(1) => format!("{dd} = -({carry});"),
+                        _ => format!("{dd} -= {ss} + ({carry});"),
+                    });
                 }
                 (Kind::Add | Kind::Sub | Kind::And | Kind::Or | Kind::Xor | Kind::Shl | Kind::Shr | Kind::Sar | Kind::Mul, _) => {
                     let sym = match i.kind {
@@ -1330,8 +1355,10 @@ impl Lifter<'_> {
                     match expr {
                         Some(e) if !e.contains(';') && !matches!(i.flow, Flow::Call { .. } | Flow::IndirectCall { .. }) => {
                             let deps = if const_def.is_some() { Vec::new() } else { i.reads.clone() };
-                            // A conditional move may leave the earlier value: the register is passed by name.
-                            let inline = i.cond.is_none().then(|| InlineExpr { idx: stmts.len() - 1, expr: e, deps, mem: read_mem.clone() });
+                            // A conditional move may leave the earlier value, and a carry names what was compared
+                            // before: the register is passed by name.
+                            let inline =
+                                (i.cond.is_none() && !self.takes_carry(i)).then(|| InlineExpr { idx: stmts.len() - 1, expr: e, deps, mem: read_mem.clone() });
                             defs.insert(r.clone(), PendingAssign { target: r.clone(), inline });
                         }
                         _ => {
@@ -1411,6 +1438,31 @@ impl Lifter<'_> {
         if self.ret_reg.is_empty() { self.ret_canon() } else { self.ret_reg.clone() }
     }
 
+    /// `adc` and `sbb`, also with a `lock` before them.
+    fn takes_carry(&self, i: &Insn) -> bool {
+        self.mode.is_x86() && matches!(i.mnemonic.split_ascii_whitespace().next_back(), Some("adc" | "sbb"))
+    }
+
+    /// Whether `c` holds as the flags stand: the comparison while its operands keep their values,
+    /// else the instruction that set the flags, with `c` under its `name`.
+    fn flags_say(&mut self, c: &Cond, name: &str, src: Option<&Insn>, defs: &mut BTreeMap<String, PendingAssign>) -> String {
+        match (defs.get(FLAGS).map(|p| p.inline.is_some()), src) {
+            // NEG leaves a carry unless the value is zero.
+            (Some(true), Some(f)) if shows_condition(f, c) || (f.kind == Kind::Neg && *c == Cond::Below) => {
+                // It names the register `f` leaves: that assignment stays, too.
+                for r in f.ops.iter().flat_map(op_regs) {
+                    if let Some(named) = defs.get_mut(&r) {
+                        named.inline = None;
+                    }
+                }
+                self.condition(Some(if f.kind == Kind::Neg && *c == Cond::Below { &Cond::Ne } else { c }), src)
+            }
+            // INC and DEC leave the carry as it was.
+            (Some(_), Some(f)) if !(c.unsigned() && matches!(f.kind, Kind::Inc | Kind::Dec)) => format!("/* {name} after {} */ flags", f.text()),
+            _ => format!("/* {name} */ flags"),
+        }
+    }
+
     fn condition(&mut self, c: Option<&Cond>, src: Option<&Insn>) -> String {
         let Some(c) = c else { return "/* condition */ flags".into() };
         match c {
@@ -1470,14 +1522,39 @@ impl Lifter<'_> {
             };
         }
         let unsigned = if c.unsigned() { " /* unsigned */" } else { "" };
-        match src.kind {
-            Kind::Cmp => {
-                if matches!(c, Cond::Sign | Cond::NotSign) {
-                    format!("{a} - {b} {op} 0")
-                } else {
-                    format!("{a} {op} {b}{unsigned}")
+        // The sign of a difference is that of what is left once it wrapped, as only unsigned numbers do in C.
+        // Less zero, it is that of the number itself.
+        let sign = matches!(c, Cond::Sign | Cond::NotSign);
+        let width = src.ops.first().map_or(0, x86_width);
+        let less_zero = self.mode.is_x86() && matches!(src.ops.get(1), Some(Op::Imm(0)));
+        let wraps = sign && src.kind == Kind::Cmp && self.mode.is_x86() && !less_zero && matches!(width, 1 | 2 | 4 | 8);
+        // Any other signed condition reads memory as a signed number.
+        let signed = !wraps && (sign || matches!(c, Cond::Lt | Cond::Le | Cond::Gt | Cond::Ge));
+        let typed = |text: String| match text.strip_prefix("*(uint") {
+            Some(rest) if signed => format!("*(int{rest}"),
+            _ => text,
+        };
+        // And the number it is compared with: the byte 0x80 is -0x80 then.
+        let number = match src.ops.as_slice() {
+            [_, Op::Imm(v), ..] if self.mode.is_x86() => {
+                let spare = if signed { 64 - 8 * u32::from(width.clamp(1, 8)) } else { 0 };
+                match v << spare >> spare {
+                    // C reads -0x80000000 as an unsigned number.
+                    n if n == i64::from(i32::MIN) => Some("INT32_MIN".to_owned()),
+                    n => Some(n).filter(|n| n != v).map(imm),
                 }
             }
+            _ => None,
+        };
+        let (a, b) = (typed(a), number.unwrap_or_else(|| typed(b)));
+        match src.kind {
+            Kind::Cmp if wraps => {
+                // C subtracts bytes and words as `int`, which has room for the difference.
+                let first = if width < 4 || a.starts_with("*(uint") { a } else { format!("(uint{}_t){a}", 8 * width) };
+                format!("(int{}_t)({first} - {b}) {op} 0", 8 * width)
+            }
+            Kind::Cmp if sign && !less_zero => format!("{a} - {b} {op} 0"),
+            Kind::Cmp => format!("{a} {op} {b}{unsigned}"),
             Kind::Test => {
                 if a == b || b.is_empty() {
                     format!("{a} {op} 0{unsigned}")
@@ -2286,6 +2363,74 @@ mod tests {
         assert!(p.text.contains("if (rdi != 0) rsp = rdi;"), "{}", p.text);
     }
 
+    /// `return a == b;` came out as `__asm("sete al");`, with no word about `a` and `b`, and
+    /// `a < b ? 5 : 0` as `eax -= eax; eax &= 5;`: always 0.
+    #[test]
+    fn a_comparison_kept_as_a_value_says_what_was_compared() {
+        for (code, said) in [
+            // cmp edi, esi; sete al; ret
+            (&[0x39, 0xf7, 0x0f, 0x94, 0xc0, 0xc3][..], &["al = edi == esi;"][..]),
+            // test edi, edi; setne byte [rdx]; ret
+            (&[0x85, 0xff, 0x0f, 0x95, 0x02, 0xc3], &["*(uint8_t*)(rdx) = edi != 0;"]),
+            // cmp edi, esi; mov edi, 1; setl al; ret: `edi` isn't what was compared
+            (&[0x39, 0xf7, 0xbf, 0x01, 0, 0, 0, 0x0f, 0x9c, 0xc0, 0xc3], &["al = /* Lt after cmp edi, esi */ flags;"]),
+            // cmp edi, esi; sbb eax, eax; and eax, 5; ret
+            (&[0x39, 0xf7, 0x19, 0xc0, 0x83, 0xe0, 0x05, 0xc3], &["eax = -(edi < esi /* unsigned */);", "eax &= 5;"]),
+            // neg eax; sbb eax, eax; ret
+            (&[0xf7, 0xd8, 0x19, 0xc0, 0xc3], &["eax = -eax;", "eax = -(eax != 0);"]),
+            // add eax, ecx; adc edx, ebx; sete al; ret
+            (&[0x01, 0xc8, 0x11, 0xda, 0x0f, 0x94, 0xc0, 0xc3], &["edx += ebx + (/* carry after add eax, ecx */ flags);", "al = edx == 0;"]),
+            // cmp dword [rdi], 3; sete al; ret, and with a sete [rsi] and a setl instead
+            (&[0x83, 0x3f, 3, 0x0f, 0x94, 0xc0, 0xc3], &["al = *(uint32_t*)(rdi) == 3;"]),
+            (&[0x83, 0x3f, 3, 0x0f, 0x94, 0x06, 0x0f, 0x9c, 0xc0, 0xc3], &["*(uint8_t*)(rsi) = ", "al = /* Lt after cmp "]),
+            // cmpbexadd [rdx], eax, ecx; ret: does more than say whether the condition holds
+            (&[0xc4, 0xe2, 0x71, 0xe6, 0x02, 0xc3], &["__asm(\"cmpbexadd "]),
+            // cmp dword [rdi], 3; setl al; ret
+            (&[0x83, 0x3f, 3, 0x0f, 0x9c, 0xc0, 0xc3], &["al = *(int32_t*)(rdi) < 3;"]),
+            // cmp byte [rdi], 0x80; setl al; ret
+            (&[0x80, 0x3f, 0x80, 0x0f, 0x9c, 0xc0, 0xc3], &["al = *(int8_t*)(rdi) < -0x80;"]),
+            // cmp edi, -1000; setg al, or seta al; ret
+            (&[0x81, 0xff, 0x18, 0xfc, 0xff, 0xff, 0x0f, 0x9f, 0xc0, 0xc3], &["al = edi > -0x3e8;"]),
+            (&[0x81, 0xff, 0x18, 0xfc, 0xff, 0xff, 0x0f, 0x97, 0xc0, 0xc3], &["al = edi > 0xfffffc18 /* unsigned */;"]),
+            // cmp r9w, 0x8000; setl al; ret
+            (&[0x66, 0x41, 0x81, 0xf9, 0x00, 0x80, 0x0f, 0x9c, 0xc0, 0xc3], &["al = r9w < -0x8000;"]),
+            // cmp byte [rdi], 0x80, or cmp dil, sil, or cmp rdi, rsi; sets al; ret, and cmp edi, esi; setns al; ret
+            (&[0x80, 0x3f, 0x80, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int8_t)(*(uint8_t*)(rdi) - 0x80) < 0;"]),
+            (&[0x40, 0x38, 0xf7, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int8_t)(dil - sil) < 0;"]),
+            (&[0x48, 0x39, 0xf7, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int64_t)((uint64_t)rdi - rsi) < 0;"]),
+            (&[0x39, 0xf7, 0x0f, 0x99, 0xc0, 0xc3], &["al = (int32_t)((uint32_t)edi - esi) >= 0;"]),
+            // cmp dword [rdi], 1, or cmp qword [rdi], -0x80000000; sets al; ret: the smallest number wraps
+            (&[0x83, 0x3f, 1, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int32_t)(*(uint32_t*)(rdi) - 1) < 0;"]),
+            (&[0x48, 0x81, 0x3f, 0, 0, 0, 0x80, 0x0f, 0x98, 0xc0, 0xc3], &["al = (int64_t)(*(uint64_t*)(rdi) - INT32_MIN) < 0;"]),
+            // cmp dword [rdi], 0; sets al; ret, and cmp dil, 0; setns al; ret: nothing is taken away
+            (&[0x83, 0x3f, 0, 0x0f, 0x98, 0xc0, 0xc3], &["al = *(int32_t*)(rdi) < 0;"]),
+            (&[0x40, 0x80, 0xff, 0, 0x0f, 0x99, 0xc0, 0xc3], &["al = dil >= 0;"]),
+            // test dil, 0x80; sets al; ret
+            (&[0x40, 0xf6, 0xc7, 0x80, 0x0f, 0x98, 0xc0, 0xc3], &["al = (dil & -0x80) < 0;"]),
+            // cmp dword [rdi], 0x80000000, or cmp qword [rdi], -0x80000000; setl al; ret, and test edi, 0x80000000; sets al; ret
+            (&[0x81, 0x3f, 0, 0, 0, 0x80, 0x0f, 0x9c, 0xc0, 0xc3], &["al = *(int32_t*)(rdi) < INT32_MIN;"]),
+            (&[0x48, 0x81, 0x3f, 0, 0, 0, 0x80, 0x0f, 0x9c, 0xc0, 0xc3], &["al = *(int64_t*)(rdi) < INT32_MIN;"]),
+            (&[0xf7, 0xc7, 0, 0, 0, 0x80, 0x0f, 0x98, 0xc0, 0xc3], &["al = (edi & INT32_MIN) < 0;"]),
+            // cmp edi, 0x80000000; seta al; ret
+            (&[0x81, 0xff, 0, 0, 0, 0x80, 0x0f, 0x97, 0xc0, 0xc3], &["al = edi > 0x80000000 /* unsigned */;"]),
+            // cmp edi, esi; lock adc [rcx], eax; ret
+            (&[0x39, 0xf7, 0xf0, 0x11, 0x01, 0xc3], &["*(uint32_t*)(rcx) += eax + (edi < esi /* unsigned */);"]),
+            // cmp edi, esi; inc ecx; sbb eax, eax; ret: INC leaves the carry as it was
+            (&[0x39, 0xf7, 0xff, 0xc1, 0x19, 0xc0, 0xc3], &["eax = -(/* carry */ flags);"]),
+            // sub eax, ecx; sbb edx, 0; ret
+            (&[0x29, 0xc8, 0x83, 0xda, 0x00, 0xc3], &["edx -= 0 + (/* carry after sub eax, ecx */ flags);"]),
+        ] {
+            let p = lift_x64(code);
+            assert!(said.iter().all(|s| p.text.contains(s)), "{}", p.text);
+        }
+        // cmp edi, esi; sete dil; mov esi, 1; call f; ret: the byte is passed, not `edi == 1`
+        let p = lift_x64(&[0x39, 0xf7, 0x40, 0x0f, 0x94, 0xc7, 0xbe, 0x01, 0, 0, 0, 0xe8, 0x10, 0, 0, 0, 0xc3]);
+        assert!(p.text.contains("dil = edi == esi;") && !p.text.contains("(edi =="), "{}", p.text);
+        // cmp esi, edx; sbb rdi, rdi; inc esi; call f; ret: `esi` isn't what was compared any more
+        let p = lift_x64(&[0x39, 0xd6, 0x48, 0x19, 0xff, 0xff, 0xc6, 0xe8, 0x14, 0, 0, 0, 0xc3]);
+        assert!(p.text.contains("rdi = -(esi < edx /* unsigned */);") && p.text.contains("sub_1020(rdi"), "{}", p.text);
+    }
+
     /// The condition is printed from the compare's operands, which may have changed since, and
     /// from a result that doesn't hold the carry.
     #[test]
@@ -2358,6 +2503,23 @@ mod tests {
         assert!(!out.text.contains("stack_20"), "{}", out.text);
         assert!(out.text.contains("return helper();"), "{}", out.text);
         assert!(out.calls.contains(&"helper".to_string()));
+        // sub rsp, 0x68; mov dword [rsp+0x20], 5; cmp dword [rsp+0x20], 5; sete al; call puts; add rsp, 0x68; ret
+        let by_rsp = [
+            0x48, 0x83, 0xec, 0x68, 0xc7, 0x44, 0x24, 0x20, 5, 0, 0, 0, 0x83, 0x7c, 0x24, 0x20, 5, 0x0f, 0x94, 0xc0, 0xff, 0x15, 0x46, 0x11, 0, 0, 0x48, 0x83,
+            0xc4, 0x68, 0xc3,
+        ];
+        // The same with mov rbp, rsp before the store, and cmp dword [rbp+0x20], 5
+        let by_rbp = [
+            0x48, 0x83, 0xec, 0x68, 0x48, 0x89, 0xe5, 0xc7, 0x44, 0x24, 0x20, 5, 0, 0, 0, 0x83, 0x7d, 0x20, 5, 0x0f, 0x94, 0xc0, 0xff, 0x15, 0x44, 0x11, 0, 0,
+            0x48, 0x83, 0xc4, 0x68, 0xc3,
+        ];
+        for (code, compared) in [(&by_rsp[..], "al = stack_20 == 5;"), (&by_rbp[..], " == 5;")] {
+            let mut pe = tk::pe64();
+            pe[0x400..0x400 + code.len()].copy_from_slice(code);
+            let (img, p) = setup(pe);
+            let out = lift(&img, &p, p.functions.get(&(tk::PE_BASE + tk::PE_TEXT_RVA)).unwrap(), &|_| None);
+            assert!(["stack_20 = 5;", compared, ", stack_20);"].iter().all(|s| out.text.contains(s)), "{}", out.text);
+        }
     }
 
     #[test]

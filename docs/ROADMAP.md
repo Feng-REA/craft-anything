@@ -3463,6 +3463,10 @@ Owner: open · Status: in progress
       — claimed: haranishi, branch bugfix/r3.11-x86-pseudo-rbp-as-a-variable
 - [x] Preserve argument loads across implicit and multi-register writes, and limit fixed-width Win64 slot invalidation to overlapping offsets (#2124 follow-up).
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-write-footprints
+- [x] The pseudo-C of x86 code says what a comparison kept as a value compares: `al = edi == esi;`
+      instead of `sete al` as assembly. `adc` and `sbb` show the carry they add or take away; they
+      read as a plain addition and subtraction, so `a < b ? -1 : 0` was always 0.
+      — claimed: haranishi, branch bugfix/r3.11-x86-pseudo-set-and-carry
 - [x] `native_source_folder_write` uses the built-in decompiler only: use Ghidra in Deep mode when
       it's there
       — claimed: Afloat16, branch feature/r3.11-deep-source-folder

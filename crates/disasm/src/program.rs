@@ -1597,10 +1597,11 @@ fn image_base_table(img: &Image, recent: &VecDeque<Insn>, jmp: &Insn) -> Option<
                 ("cdqe", _) => {}
                 _ if writes(i, &r) => return None,
                 // The branch goes by the flags of the last instruction in front of it that sets them, and keeps no value
-                // away from the jump when it leads there itself.
+                // away from the jump when it leads there itself. A `cmovcc` or `setcc` keeps none away either.
                 _ => {
                     let here = matches!(i.flow, Flow::Cond { target } if target > i.addr && target <= jmp.addr);
-                    above = i.cond.as_ref().map_or(above && !i.sets_flags && !call(i), |c| *c == crate::decode::Cond::Above && !here);
+                    let branch = i.cond.as_ref().filter(|_| matches!(i.flow, Flow::Cond { .. }));
+                    above = branch.map_or(above && !i.sets_flags && !call(i), |c| *c == crate::decode::Cond::Above && !here);
                 }
             }
         }
@@ -2420,6 +2421,10 @@ mod tests {
         let load = [0x48, 0x8d, 0x1d, 0xed, 0xef, 0xff, 0xff, 0x8b, 0xb4, 0x83, 0, 0x11, 0, 0];
         assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &copy, &load, &call, &[0x48, 0x01, 0xde, 0xff, 0xe6]]), cases(3));
         assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &copy, &image_base(12), &JUMP[..7], &call, &JUMP[7..]]), cases(0));
+        // cmp ecx, 2; sete r8b, or cmove r8d, edx; ja: only the branch says which values pass.
+        for other in [[0x41, 0x0f, 0x94, 0xc0], [0x44, 0x0f, 0x44, 0xc2]] {
+            assert_eq!(switch(&[&[0x83, 0xf9, 2], &other, &JA, &copy, &image_base(16), &JUMP]), cases(3), "{other:x?}");
+        }
         // adc rcx, rdx: one more than the entry says when a comparison left it so. add ecx, edx: without the upper half.
         for sum in [&[0x48, 0x11, 0xd1][..], &[0x01, 0xd1]] {
             assert_eq!(switch(&[&[0x83, 0xf9, 2], &JA, &copy, &image_base(12), &JUMP[..7], sum, &JUMP[10..]]), cases(0), "{sum:x?}");
@@ -2427,7 +2432,7 @@ mod tests {
 
         // What doesn't limit the value: then every entry that leads somewhere counts.
         let twice = [&look_up[..3], &[0x42], &look_up[4..]].concat();
-        let unknown: [(&str, Vec<u8>); 7] = [
+        let unknown: [(&str, Vec<u8>); 9] = [
             ("cmp ecx, 1; cmp edx, 7; ja: a check of another value", [&[0x83, 0xf9, 1, 0x83, 0xfa, 7], &JA[..], &copy, &image_base(15)].concat()),
             ("cmp cl, 2; ja: the rest of ecx can be anything", [&[0x80, 0xf9, 2], &JA[..], &copy, &image_base(12)].concat()),
             ("and cl, 1", [&[0x80, 0xe1, 1], &copy[..], &image_base(6)].concat()),
@@ -2437,6 +2442,8 @@ mod tests {
                 [&[0x83, 0xfb, 2, 0xe8, 0xb8, 0, 0, 0, 0x0f, 0x87, 0x81, 0, 0, 0][..], &[0x48, 0x63, 0xc3], &image_base(17)].concat(),
             ),
             ("cmp ecx, 2; ja to the next instruction", [&[0x83, 0xf9, 2], &JA[..2], &[0; 4], &copy, &image_base(12)].concat()),
+            ("cmp ecx, 2; seta r8b: no branch", [&[0x83, 0xf9, 2, 0x41, 0x0f, 0x97, 0xc0], &copy[..], &image_base(10)].concat()),
+            ("cmp ecx, 2; cmova r8d, edx: no branch", [&[0x83, 0xf9, 2, 0x44, 0x0f, 0x47, 0xc2], &copy[..], &image_base(10)].concat()),
             ("cmp ecx, 1; ja; movzx eax, byte [rdx + rax*2 + 0x1180]", [&[0x83, 0xf9, 1], &JA[..], &copy, &image_base(12), &twice].concat()),
         ];
         for (what, code) in unknown {
