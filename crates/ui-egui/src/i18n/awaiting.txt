@@ -475,6 +475,10 @@ Only while the window is behind others. Flash makes its icon in the taskbar blin
 Send a test notification
 The test notification was sent. If it didn't appear, the system's settings may keep it quiet.
 The test notification couldn't be shown. Check that the system allows notifications from Windows PowerShell, which shows them.
+The last notification couldn't be shown, so Notify may only flash. Allow Craft Anything in System Settings › Notifications, then send a test.
+Only while the window is behind others. Flash makes its icon in the Dock bounce; Notify also shows a system notification that says what happened and the project's name, nothing else.
+The test notification shows in 5 seconds. Switch to another app to see it: macOS shows none for the app in front.
+The test notification couldn't be shown. Allow Craft Anything in System Settings › Notifications, then try again.
 This is how Craft Anything tells you something while you're away.
 {name}: the builder needs your answer or approval.
 {name}: nothing heard from the builder for a while. It may be stuck.

@@ -3186,6 +3186,7 @@ branch and merged into that one after review and green checks.
 - [x] Suggested next requests after a build finishes — #3267
 - [x] Estimated cost and time before Start, on the Make screen — #3273
 - [x] "Tell me when it needs me": notification settings — #3274
+- [x] "Tell me when it needs me" on macOS: notifications under the app's own name and icon
 - [x] Sample projects on an empty home page — #3275
 - [x] Queue a follow-up while a build runs, shown in the docked region — #3276
 - [x] Advanced mode: the outline of messages as a third side-panel tab, with filters, and
