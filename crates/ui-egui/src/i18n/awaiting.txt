@@ -112,6 +112,17 @@ Longer than shown here: Copy takes all of it.
 Nothing here with these filters.
 Nothing recorded yet
 Show the Raw tab
+Build: {name}
+project build
+console AI
+Messages
+Tool calls
+Results
+Sent
+Received
+Tool call
+Tool result
+Note
 What an AI is sent and sends back shows here as it happens: messages, tool calls with their JSON, tool results and summaries. Secrets are hidden. It stays on this computer.
 cut to fit
 failed

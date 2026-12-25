@@ -146,6 +146,80 @@ fn chinese_startup_language_menu_and_saved_selection() {
     assert_eq!(i18n::language(), "en");
     assert_eq!(i18n::tr("Settings"), "Settings");
     builder_replacement_notices(temp.path());
+    raw_picker_keeps_distinct_labels_in_english(temp.path());
+}
+
+/// The raw picker shows each stream's final label once: folder names normally, full project
+/// roots when builds share a folder name, and the producer when a console AI shares a build's
+/// label.
+fn raw_picker_keeps_distinct_labels_in_english(parent: &Path) {
+    use craft_anything_ai::raw::RawStreamOrigin;
+    use craft_anything_ui_egui::raw_view::build_agent;
+    use craft_anything_ui_egui::state::BottomTab;
+    let dir = parent.join("raw-picker");
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = Settings { mode: Mode::Experienced, first_run_done: true, language: "en".into(), ..Default::default() };
+    let mut h = Harness::builder().with_size(egui::vec2(1280.0, 1120.0)).with_max_steps(32).build_eframe(move |cc| {
+        CraftApp::setup_context(&cc.egui_ctx);
+        let engine = demo::engine(Mode::Experienced, true);
+        {
+            let mut session = engine.session();
+            *session = Session::isolated(&dir);
+            session.settings = settings;
+        }
+        let mut app = demo::app(engine);
+        demo::fill_workbench(&mut app);
+        app.state.show_raw = true;
+        app.state.bottom = BottomTab::Raw;
+        app.raw.record_sent_as(&build_agent(Path::new("/p/one/snake")), RawStreamOrigin::Build, "one");
+        app.raw.record_sent_as(&build_agent(Path::new("/p/two/snake")), RawStreamOrigin::Build, "two");
+        app.raw.record_sent("Build: snake", "console");
+        app.raw.record_sent_as(&build_agent(Path::new("/p/notes")), RawStreamOrigin::Build, "notes");
+        app
+    });
+    h.run_steps(4);
+    assert_eq!(i18n::language(), "en");
+    assert_eq!(h.query_all_by_label("Build: /p/one/snake").count(), 1);
+    assert_eq!(h.query_all_by_label("Build: /p/two/snake").count(), 1);
+    assert_eq!(h.query_all_by_label("Build: snake (console AI)").count(), 1);
+    assert_eq!(h.query_all_by_label("Build: notes").count(), 1);
+
+    // Long collision labels stay reachable in a narrow panel through the horizontal scroller.
+    let narrow = parent.join("raw-picker-narrow");
+    std::fs::create_dir_all(&narrow).unwrap();
+    let first_root = Path::new("/very/long/project/directory/account/workspace/one/snake");
+    let second_root = Path::new("/very/long/project/directory/account/workspace/two/snake");
+    let settings = Settings { mode: Mode::Experienced, first_run_done: true, language: "en".into(), ..Default::default() };
+    let mut narrow_h = Harness::builder().with_size(egui::vec2(800.0, 900.0)).with_max_steps(32).build_eframe(move |cc| {
+        CraftApp::setup_context(&cc.egui_ctx);
+        let engine = demo::engine(Mode::Experienced, true);
+        {
+            let mut session = engine.session();
+            *session = Session::isolated(&narrow);
+            session.settings = settings;
+        }
+        let mut app = demo::app(engine);
+        demo::fill_workbench(&mut app);
+        app.state.show_raw = true;
+        app.state.bottom = BottomTab::Raw;
+        app.raw.record_sent_as(&build_agent(first_root), RawStreamOrigin::Build, "one");
+        app.raw.record_sent_as(&build_agent(second_root), RawStreamOrigin::Build, "two");
+        app.raw.record_sent("Build: snake", "console");
+        app
+    });
+    narrow_h.run_steps(4);
+    let screen = narrow_h.ctx.content_rect();
+    let second_label = "Build: /very/long/project/directory/account/workspace/two/snake";
+    let initial = narrow_h.get_by_label(second_label).rect();
+    assert!(initial.center().x > screen.max.x, "the second collision label starts off-screen: {initial:?} in {screen:?}");
+    narrow_h.get_by_label(second_label).scroll_to_me();
+    narrow_h.run();
+    let scrolled = narrow_h.get_by_label(second_label).rect();
+    assert!(screen.contains(scrolled.center()), "scrolling brings the label into view: {scrolled:?} in {screen:?}");
+    narrow_h.get_by_label(second_label).click();
+    narrow_h.run_steps(2);
+    assert_eq!(narrow_h.state().state.raw_agent, Some((build_agent(second_root), RawStreamOrigin::Build)));
+    assert_eq!(narrow_h.get_by_label(second_label).rect(), scrolled, "selection keeps the picker's scroll position");
 }
 
 /// Run alongside the other locale checks in this test, never concurrently with them.

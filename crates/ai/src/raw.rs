@@ -4,9 +4,9 @@
 //! tokens go without tailing logs.
 //!
 //! The record is kept in memory only and is never sent anywhere. It is capped (per entry, per
-//! agent, and in the number of agents) and every text is redacted the way the journal redacts:
-//! secret-named JSON fields by name ([`journal::redacted`]), and anything that looks like a
-//! credential in text by its form ([`journal::scrubbed_line`]).
+//! agent, and in the number of agents of each origin) and every text is redacted the way the
+//! journal redacts: secret-named JSON fields by name ([`journal::redacted`]), and anything that
+//! looks like a credential in text by its form ([`journal::scrubbed_line`]).
 //!
 //! Each agent has its own [`RawLog`]; [`RawStreams`] keeps one per agent, so the logs of agents
 //! running at once never mix. Front ends hand it the events they already poll
@@ -26,10 +26,18 @@ pub const ENTRY_BYTES: usize = 64 * 1024;
 pub const AGENT_BYTES: usize = 2 * 1024 * 1024;
 /// Most entries kept for one agent.
 pub const AGENT_ENTRIES: usize = 4000;
-/// Most agents kept at once. The one updated longest ago goes first.
+/// Most agents of one origin kept at once. The one updated longest ago goes first.
 pub const AGENTS: usize = 8;
 /// How far back a tool's result looks for its call (entries).
 const CALL_LOOKBACK: usize = 256;
+
+/// Where a raw stream comes from: the console's AI or a project's build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RawStreamOrigin {
+    #[default]
+    Agent,
+    Build,
+}
 
 /// What an entry is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -341,56 +349,86 @@ impl RawLog {
     }
 }
 
-/// One raw record per agent, so agents running at once each keep their own.
+/// One raw record per agent and origin, so agents running at once each keep their own and a
+/// build's cap cannot evict a console AI's history. A record whose reply is still streaming stays
+/// until the reply closes, so chunk-spanning redaction keeps its buffered context.
 #[derive(Debug, Default)]
 pub struct RawStreams {
-    /// In the order the agents first appeared, each with when it was last updated.
-    logs: Vec<(u64, RawLog)>,
+    /// In the order the agents first appeared, each with when it was last updated and where it
+    /// came from.
+    logs: Vec<(u64, RawLog, RawStreamOrigin)>,
     clock: u64,
 }
 
 impl RawStreams {
-    /// The record for `agent`, started if there is none. Past [`AGENTS`], the record updated
-    /// longest ago goes.
-    fn log_mut(&mut self, agent: &str) -> Option<&mut RawLog> {
+    /// Let go the least recently updated records of `origin` without a live reply until their
+    /// count is within [`AGENTS`] (or leaves room for one more). A live reply buffer is never
+    /// dropped: later text chunks need it as scrubbing context.
+    fn trim_origin(&mut self, origin: RawStreamOrigin, making_room: bool) {
+        let cap = if making_room { AGENTS.saturating_sub(1) } else { AGENTS };
+        let mut count = self.logs.iter().filter(|(_, _, o)| *o == origin).count();
+        while count > cap {
+            let Some(oldest) =
+                self.logs.iter().enumerate().filter(|(_, (_, l, o))| *o == origin && l.open().is_none()).min_by_key(|(_, (t, _, _))| *t).map(|(i, _)| i)
+            else {
+                break;
+            };
+            self.logs.remove(oldest);
+            count -= 1;
+        }
+    }
+
+    /// The record for `agent`, started if there is none. Past [`AGENTS`] of one origin, the
+    /// record of that origin updated longest ago without a live reply goes.
+    fn log_mut(&mut self, agent: &str, origin: RawStreamOrigin) -> Option<&mut RawLog> {
         self.clock = self.clock.saturating_add(1);
         let now = self.clock;
-        if !self.logs.iter().any(|(_, l)| l.agent == agent) {
-            if self.logs.len() >= AGENTS
-                && let Some(oldest) = self.logs.iter().enumerate().min_by_key(|(_, (t, _))| *t).map(|(i, _)| i)
-            {
-                self.logs.remove(oldest);
-            }
-            self.logs.push((now, RawLog::new(agent)));
+        if !self.logs.iter().any(|(_, l, o)| l.agent == agent && *o == origin) {
+            self.trim_origin(origin, true);
+            self.logs.push((now, RawLog::new(agent), origin));
         }
-        let slot = self.logs.iter_mut().find(|(_, l)| l.agent == agent)?;
+        let slot = self.logs.iter_mut().find(|(_, l, o)| l.agent == agent && *o == origin)?;
         slot.0 = now;
         Some(&mut slot.1)
     }
 
     /// A message `agent` was sent.
     pub fn record_sent(&mut self, agent: &str, text: &str) {
-        if let Some(log) = self.log_mut(agent) {
+        self.record_sent_as(agent, RawStreamOrigin::Agent, text);
+    }
+
+    /// A message `agent` with `origin` was sent.
+    pub fn record_sent_as(&mut self, agent: &str, origin: RawStreamOrigin, text: &str) {
+        if let Some(log) = self.log_mut(agent, origin) {
             log.record_sent(text);
         }
+        self.trim_origin(origin, false);
     }
 
     /// Events polled from `agent`'s conversation, in order.
     pub fn record(&mut self, agent: &str, events: &[AgentEvent]) {
+        self.record_as(agent, RawStreamOrigin::Agent, events);
+    }
+
+    /// Events polled from `agent`'s conversation with `origin`, in order.
+    pub fn record_as(&mut self, agent: &str, origin: RawStreamOrigin, events: &[AgentEvent]) {
         if !events.is_empty()
-            && let Some(log) = self.log_mut(agent)
+            && let Some(log) = self.log_mut(agent, origin)
         {
             log.record(events);
         }
+        self.trim_origin(origin, false);
     }
 
-    pub fn get(&self, agent: &str) -> Option<&RawLog> {
-        self.logs.iter().map(|(_, l)| l).find(|l| l.agent == agent)
+    /// The record for one producer, keeping console AIs and project builds with the same name
+    /// apart.
+    pub fn get_as(&self, agent: &str, origin: RawStreamOrigin) -> Option<&RawLog> {
+        self.logs.iter().find(|(_, l, o)| l.agent == agent && *o == origin).map(|(_, l, _)| l)
     }
 
-    /// The agents with a record, in the order they first appeared.
-    pub fn agents(&self) -> impl Iterator<Item = &str> {
-        self.logs.iter().map(|(_, l)| l.agent.as_str())
+    /// Every stream with its origin, in the order the streams first appeared.
+    pub fn streams(&self) -> impl Iterator<Item = (&str, RawStreamOrigin)> {
+        self.logs.iter().map(|(_, l, origin)| (l.agent.as_str(), *origin))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -531,11 +569,26 @@ mod tests {
         s.record("builder: notes", &[delta("Notes ")]);
         s.record("builder: snake", &[delta("game.")]);
         s.record("builder: notes", &[delta("app.")]);
-        let snake = s.get("builder: snake").map(texts).unwrap_or_default();
-        let notes = s.get("builder: notes").map(texts).unwrap_or_default();
+        let snake = s.get_as("builder: snake", RawStreamOrigin::Agent).map(texts).unwrap_or_default();
+        let notes = s.get_as("builder: notes", RawStreamOrigin::Agent).map(texts).unwrap_or_default();
         assert_eq!(snake, vec![(RawKind::Sent, "build it".into()), (RawKind::Received, "Snake game.".into())]);
         assert_eq!(notes, vec![(RawKind::Sent, "make notes".into()), (RawKind::Received, "Notes app.".into())]);
-        assert_eq!(s.agents().collect::<Vec<_>>(), vec!["builder: snake", "builder: notes"]);
+        assert_eq!(s.streams().map(|(name, _)| name).collect::<Vec<_>>(), vec!["builder: snake", "builder: notes"]);
+    }
+
+    #[test]
+    fn streams_with_the_same_name_but_different_origin_stay_apart() {
+        let mut s = RawStreams::default();
+        s.record_sent_as("Build: snake", RawStreamOrigin::Build, "build it");
+        s.record_sent_as("Build: snake", RawStreamOrigin::Agent, "console message");
+        s.record_sent("Claude", "hello");
+        assert_eq!(
+            s.streams().collect::<Vec<_>>(),
+            vec![("Build: snake", RawStreamOrigin::Build), ("Build: snake", RawStreamOrigin::Agent), ("Claude", RawStreamOrigin::Agent)]
+        );
+        assert_eq!(s.get_as("Build: snake", RawStreamOrigin::Build).map(texts).unwrap_or_default(), vec![(RawKind::Sent, "build it".into())]);
+        assert_eq!(s.get_as("Build: snake", RawStreamOrigin::Agent).map(texts).unwrap_or_default(), vec![(RawKind::Sent, "console message".into())]);
+        assert_eq!(s.streams().count(), 3);
     }
 
     #[test]
@@ -547,9 +600,57 @@ mod tests {
         // a0 is updated again, so a1 is now the oldest.
         s.record_sent("a0", "again");
         s.record_sent("new", "hi");
-        assert_eq!(s.agents().count(), AGENTS);
-        assert!(s.get("a0").is_some());
-        assert!(s.get("a1").is_none());
-        assert!(s.get("new").is_some());
+        assert_eq!(s.streams().count(), AGENTS);
+        assert!(s.get_as("a0", RawStreamOrigin::Agent).is_some());
+        assert!(s.get_as("a1", RawStreamOrigin::Agent).is_none());
+        assert!(s.get_as("new", RawStreamOrigin::Agent).is_some());
+    }
+
+    #[test]
+    fn builds_and_console_ais_have_separate_caps() {
+        let mut s = RawStreams::default();
+        for i in 0..AGENTS {
+            s.record_sent(&format!("console-{i}"), "hi");
+        }
+        for i in 0..=AGENTS {
+            s.record_sent_as(&format!("Build: /p/{i}/snake"), RawStreamOrigin::Build, "build");
+        }
+        assert_eq!(s.streams().count(), 2 * AGENTS);
+        assert_eq!(s.streams().filter(|(_, origin)| *origin == RawStreamOrigin::Agent).count(), AGENTS);
+        assert_eq!(s.streams().filter(|(_, origin)| *origin == RawStreamOrigin::Build).count(), AGENTS);
+        for i in 0..AGENTS {
+            assert!(s.get_as(&format!("console-{i}"), RawStreamOrigin::Agent).is_some(), "build streams evicted a console AI");
+        }
+        assert!(s.get_as("Build: /p/0/snake", RawStreamOrigin::Build).is_none(), "the oldest build goes");
+        assert!(s.get_as(&format!("Build: /p/{AGENTS}/snake"), RawStreamOrigin::Build).is_some());
+    }
+
+    #[test]
+    fn live_reply_buffers_survive_retention_and_keep_chunk_context() {
+        let mut s = RawStreams::default();
+        s.record_as("Build: /victim", RawStreamOrigin::Build, &[delta("token=")]);
+        for i in 0..AGENTS - 1 {
+            s.record_sent_as(&format!("Build: /filler-{i}"), RawStreamOrigin::Build, "filler");
+        }
+        for i in 0..2 {
+            s.record_sent_as(&format!("Build: /extra-{i}"), RawStreamOrigin::Build, "extra");
+        }
+        assert!(s.get_as("Build: /victim", RawStreamOrigin::Build).is_some(), "a live reply buffer is not evicted");
+        s.record_as("Build: /victim", RawStreamOrigin::Build, &[delta("secretvalue123")]);
+        let text: String =
+            s.get_as("Build: /victim", RawStreamOrigin::Build).map(|l| l.entries().map(|e| e.text.clone()).collect::<Vec<_>>().join("|")).unwrap_or_default();
+        assert!(text.contains("token="), "{text}");
+        assert!(!text.contains("secretvalue123"), "scrubbing lost the earlier chunk: {text}");
+    }
+
+    #[test]
+    fn all_live_replies_may_exceed_the_cap_and_it_recovers_once_they_close() {
+        let mut s = RawStreams::default();
+        for i in 0..=AGENTS {
+            s.record_as(&format!("Build: /{i}"), RawStreamOrigin::Build, &[delta("hi")]);
+        }
+        assert_eq!(s.streams().count(), AGENTS + 1, "no live reply is evicted");
+        s.record_sent_as("Build: /0", RawStreamOrigin::Build, "done");
+        assert_eq!(s.streams().count(), AGENTS, "closing a reply lets the cap recover");
     }
 }
