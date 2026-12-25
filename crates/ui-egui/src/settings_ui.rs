@@ -1307,6 +1307,62 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
         });
         ui.add_space(theme::space::SM);
     }
+    if tab == crate::detect_tabs::DetectTab::Harnesses {
+        custom_agent_form(app, ui);
+    }
+}
+
+/// Add a coding agent CLI by choosing its agent kind and program path, for CLIs installed
+/// somewhere Craft Anything doesn't look (#1060).
+fn custom_agent_form(app: &mut CraftApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    let known = craft_anything_ai::cli_agents::KNOWN;
+    let Some(&(default_id, _, _)) = known.first() else { return };
+    let agent_id_key = egui::Id::unique("custom-cli-agent-id");
+    let program_key = egui::Id::unique("custom-cli-program-path");
+    let mut agent_id = ui.data(|d| d.get_temp::<String>(agent_id_key)).unwrap_or_else(|| default_id.to_string());
+    let mut program = ui.data(|d| d.get_temp::<String>(program_key)).unwrap_or_default();
+    let selected_display = craft_anything_ai::cli_agents::display_for(&agent_id);
+    let label_w =
+        ["Agent", "Program"].iter().map(|l| widgets::label_galley(ui, &tr(l), theme::CAPTION, t.text_dim).size().x).fold(0.0_f32, f32::max).ceil() + 12.0;
+
+    let mut add = false;
+    widgets::panel(&t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        widgets::caption(ui, "Add a coding agent by its program");
+        ui.label(RichText::new(tr("For a CLI installed somewhere Craft Anything doesn't look.")).color(t.text_faint).size(theme::CAPTION));
+        ui.add_space(theme::space::XS);
+        form_row(ui, label_w, "Agent", |ui, w| {
+            let r = widgets::combo(ui, egui::ComboBox::from_id_salt("custom-cli-agent"), w, &selected_display, |ui| {
+                for &(id, _, display) in known {
+                    if ui.selectable_label(agent_id == id, display).clicked() {
+                        agent_id = id.to_string();
+                    }
+                }
+            });
+            widgets::named(r.response, "Coding agent").rect
+        });
+        form_row(ui, label_w, "Program", |ui, w| {
+            let usual = craft_anything_ai::cli_agents::program_for(&agent_id);
+            let hint = trf("{program} (or path to program)", &[("program", &usual)]);
+            let r = ui.add(widgets::field(ui, &mut program, &hint).id_salt("custom-cli-program").desired_width(w));
+            widgets::named(r, "CLI program").rect
+        });
+        ui.add_space(theme::space::XS);
+        let addable = !program.trim().is_empty();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let btn = widgets::primary_icon(ui, Some("plus"), "Add agent", addable);
+            add = btn.clicked() && addable;
+        });
+    });
+
+    if add && crate::builders::add_custom_cli_agent(app, &agent_id, &program) {
+        program.clear();
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(agent_id_key, agent_id);
+        d.insert_temp(program_key, program);
+    });
 }
 
 /// What a row of Settings → AI says an AI is: its kind, and for a custom endpoint where it is.
@@ -3607,5 +3663,98 @@ mod model_options_tests {
         h.state_mut().key_inputs.clear();
         h.run_steps(2);
         assert_eq!(added_model(&mut h, "Add"), "usual/model");
+    }
+
+    /// #1060: when Detect finds nothing, a coding agent CLI can still be added by choosing its
+    /// agent kind and custom program path, without overwriting existing backends.
+    #[test]
+    fn settings_can_add_undetected_cli_program() {
+        use craft_anything_ai::{AiHub, BackendConfig, BackendEntry, BackendKind, BackendOptions, KeyStore};
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Experienced, true));
+        app.hub =
+            std::sync::Arc::new(AiHub::with_stores(app.engine.clone(), tmp.path().join("settings.toml"), KeyStore::file_only(tmp.path().join("keys.toml"))));
+        let existing_openai =
+            BackendConfig { name: "Existing OpenAI".into(), kind: BackendKind::Openai, model: "gpt-4o".into(), base_url: None, ssh_host: None, enabled: true };
+        let existing_claude = BackendEntry {
+            config: BackendConfig {
+                name: "Existing Claude".into(),
+                kind: BackendKind::AgentCli,
+                model: "claude-code".into(),
+                base_url: None,
+                ssh_host: None,
+                enabled: true,
+            },
+            options: BackendOptions { command: Some("/existing/claude".into()), ..Default::default() },
+        };
+        app.hub.add_backend(existing_openai.clone(), Some("sk-existing".into())).unwrap();
+        app.hub.add_backend_with(existing_claude.clone(), None).unwrap();
+        app.backends = app.hub.backends();
+        app.backend_options = app.hub.options();
+        app.detected = Some(Vec::new());
+        app.detecting = false;
+
+        let mut ready = false;
+        let mut h = Harness::builder().with_size(egui::vec2(820.0, 900.0)).build_ui_state(
+            move |ui, app: &mut CraftApp| {
+                if !ready {
+                    CraftApp::setup_context(ui.ctx());
+                    ready = true;
+                    return;
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| ai(app, ui));
+            },
+            app,
+        );
+        h.run_steps(3);
+
+        assert!(h.get_by_label("Add agent").accesskit_node().is_disabled(), "Add agent stays disabled until a program path is entered");
+
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Coding agent").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Coding agent").click();
+        h.run_steps(3);
+        h.get_by_label("Codex").click();
+        h.run_steps(2);
+
+        h.get_by_label("CLI program").scroll_to_me();
+        h.run_steps(2);
+        h.get_by_label("CLI program").focus();
+        h.run();
+        h.get_by_label("CLI program").type_text("/opt/custom/bin/codex");
+        h.run_steps(2);
+
+        assert!(!h.get_by_label("Add agent").accesskit_node().is_disabled());
+        h.get_by_label("Add agent").scroll_to_me();
+        h.run_steps(2);
+        h.get_by_label("Add agent").click();
+        h.run_steps(2);
+
+        let started = std::time::Instant::now();
+        while !h.state().hub.backends().iter().any(|b| b.name == "Codex") && started.elapsed() < std::time::Duration::from_secs(10) {
+            let done = h.state_mut().jobs.poll();
+            for finished in done {
+                h.state_mut().handle_done(finished);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let persisted = h.state().hub.backends();
+        let persisted_options = h.state().hub.options();
+        let openai = persisted.iter().find(|b| b.name == "Existing OpenAI").expect("existing OpenAI preserved");
+        assert_eq!(openai.model, "gpt-4o");
+        let _old_claude = persisted.iter().find(|b| b.name == "Existing Claude").expect("existing Claude preserved");
+        assert_eq!(persisted_options.get("Existing Claude").and_then(|o| o.command.as_deref()), Some("/existing/claude"));
+        let added = persisted.iter().find(|b| b.name == "Codex").expect("new custom CLI agent persisted");
+        assert_eq!(added.kind, BackendKind::AgentCli);
+        assert_eq!(added.model, "codex");
+        assert!(added.ssh_host.is_none());
+        assert!(added.enabled);
+        assert_eq!(persisted_options.get("Codex").and_then(|o| o.command.as_deref()), Some("/opt/custom/bin/codex"));
     }
 }
