@@ -56,6 +56,18 @@ pub enum Block {
 /// takes for one picture (OpenAI-style servers take more).
 pub const MAX_IMAGE_BYTES: usize = 3_750_000;
 
+/// Maximum bytes read from disk for an oversized picture before shrinking it.
+const MAX_IMAGE_FILE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum width or height allowed when decoding an oversized picture.
+const MAX_DECODE_DIMENSION: u32 = 16_384;
+
+/// Maximum decoded RGBA working-set bytes (256 MiB) allowed when shrinking an oversized picture.
+const MAX_DECODE_PIXELS_BYTES: u64 = 256 << 20;
+
+/// Maximum width or height targeted when shrinking an oversized picture.
+const SHRINK_MAX_DIMENSION: u32 = 8_000;
+
 /// About how many tokens a picture takes in a model's context (a screenshot of about 1,100 ×
 /// 1,100 at Anthropic's 750 pixels a token; local vision models are in the same range).
 pub const IMAGE_TOKENS: u64 = 1_600;
@@ -75,9 +87,78 @@ pub fn image_media_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn oversized_image_error(name: &str) -> ToolError {
+    ToolError::invalid(format!("{name} is more than the {} MB a picture shown to a model may be.", MAX_IMAGE_BYTES as f64 / 1_000_000.0))
+        .with_remediation("Use a smaller picture: a lower resolution, or a JPEG.")
+}
+
+fn encode_image_candidate(img: &image::DynamicImage, use_jpeg: bool, quality: u8) -> Option<(&'static str, Vec<u8>)> {
+    let mut out = Vec::new();
+    if use_jpeg {
+        let rgb = img.to_rgb8();
+        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+        rgb.write_with_encoder(encoder).ok()?;
+        Some(("image/jpeg", out))
+    } else {
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
+        Some(("image/png", out))
+    }
+}
+
+fn shrink_oversized_image(name: &str, media_type: &str, bytes: &[u8]) -> Result<(&'static str, Vec<u8>), ToolError> {
+    if bytes.len() > MAX_IMAGE_FILE_BYTES {
+        return Err(oversized_image_error(name));
+    }
+    let format = match media_type {
+        "image/png" => image::ImageFormat::Png,
+        "image/jpeg" => image::ImageFormat::Jpeg,
+        "image/gif" => image::ImageFormat::Gif,
+        "image/webp" => image::ImageFormat::WebP,
+        _ => return Err(oversized_image_error(name)),
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_PIXELS_BYTES);
+
+    let mut dim_reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    dim_reader.limits(limits.clone());
+    let (w, h) = dim_reader.into_dimensions().map_err(|_| oversized_image_error(name))?;
+    if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64).saturating_mul(4) > MAX_DECODE_PIXELS_BYTES {
+        return Err(oversized_image_error(name));
+    }
+
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(limits);
+    let mut img = reader.decode().map_err(|_| oversized_image_error(name))?;
+    if img.width() > SHRINK_MAX_DIMENSION || img.height() > SHRINK_MAX_DIMENSION {
+        img = img.resize(SHRINK_MAX_DIMENSION, SHRINK_MAX_DIMENSION, image::imageops::FilterType::Triangle);
+    }
+
+    let use_jpeg = !img.color().has_alpha();
+    for step in 0..8 {
+        let quality = if step < 2 { 85 } else { 75 };
+        let Some((out_type, out)) = encode_image_candidate(&img, use_jpeg, quality) else {
+            break;
+        };
+        if out.len() <= MAX_IMAGE_BYTES {
+            return Ok((out_type, out));
+        }
+        let ratio = ((MAX_IMAGE_BYTES as f64) / (out.len() as f64)).sqrt() * 0.9;
+        let scale = ratio.clamp(0.25, 0.8);
+        let next_w = ((img.width() as f64 * scale).round() as u32).max(1);
+        let next_h = ((img.height() as f64 * scale).round() as u32).max(1);
+        if next_w == img.width() && next_h == img.height() {
+            break;
+        }
+        img = img.resize_exact(next_w, next_h, image::imageops::FilterType::Triangle);
+    }
+    Err(oversized_image_error(name))
+}
+
 impl Block {
-    /// A picture from its bytes, refused when it isn't a PNG, JPEG, GIF or WebP, or is larger
-    /// than [`MAX_IMAGE_BYTES`].
+    /// A picture from its bytes, refused when it isn't a PNG, JPEG, GIF or WebP, or shrinks it
+    /// with bounded decode/resize when it is larger than [`MAX_IMAGE_BYTES`].
     pub fn image(name: impl Into<String>, bytes: &[u8]) -> Result<Block, ToolError> {
         use base64::Engine as _;
         let name = name.into();
@@ -86,21 +167,20 @@ impl Block {
                 .with_remediation("Save it as a PNG or JPEG and try again."));
         };
         if bytes.len() > MAX_IMAGE_BYTES {
-            // Only the limit: `image_file` reads one byte past it, so the size read isn't the file's.
-            return Err(ToolError::invalid(format!("{name} is more than the {} MB a picture shown to a model may be.", MAX_IMAGE_BYTES as f64 / 1_000_000.0))
-                .with_remediation("Use a smaller picture: a lower resolution, or a JPEG."));
+            let (shrunk_type, shrunk_bytes) = shrink_oversized_image(&name, media_type, bytes)?;
+            return Ok(Block::Image { media_type: shrunk_type.into(), name, data: base64::engine::general_purpose::STANDARD.encode(&shrunk_bytes) });
         }
         Ok(Block::Image { media_type: media_type.into(), name, data: base64::engine::general_purpose::STANDARD.encode(bytes) })
     }
 
     /// A picture read from `path`, named by its file name. Reads at most one byte more than
-    /// [`MAX_IMAGE_BYTES`], so a huge file is refused without being loaded.
+    /// [`MAX_IMAGE_FILE_BYTES`], so a huge file is refused without being loaded.
     pub fn image_file(path: &std::path::Path) -> Result<Block, ToolError> {
         use std::io::Read as _;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "the picture".into());
         let file = std::fs::File::open(path).map_err(|e| ToolError::io(format!("couldn't open {name}"), e))?;
         let mut bytes = Vec::new();
-        file.take(MAX_IMAGE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| ToolError::io(format!("couldn't read {name}"), e))?;
+        file.take(MAX_IMAGE_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| ToolError::io(format!("couldn't read {name}"), e))?;
         Block::image(name, &bytes)
     }
 
@@ -414,5 +494,56 @@ mod tests {
         let back: Msg = serde_json::from_str(&saved).unwrap();
         assert_eq!(back.blocks[1], Block::Image { media_type: "image/png".into(), name: "now.png".into(), data: String::new() });
         assert_eq!(back.text(), "Here:", "a picture isn't text");
+    }
+
+    #[test]
+    fn oversized_picture_is_resized_with_bounded_decode() {
+        use std::io::Cursor;
+        // Build a 4K (3840x2160) PNG with high-entropy pixels so the PNG exceeds MAX_IMAGE_BYTES.
+        let (w, h) = (3840u32, 2160u32);
+        let mut raw = Vec::with_capacity((w * h * 3) as usize);
+        let mut state: u32 = 0x1234_5678;
+        for _ in 0..(w * h) {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            raw.push((state >> 24) as u8);
+            raw.push((state >> 16) as u8);
+            raw.push((state >> 8) as u8);
+        }
+        let img = image::RgbImage::from_raw(w, h, raw).unwrap();
+        let mut oversized_png = Vec::new();
+        image::DynamicImage::ImageRgb8(img).write_to(&mut Cursor::new(&mut oversized_png), image::ImageFormat::Png).unwrap();
+        assert!(oversized_png.len() > MAX_IMAGE_BYTES, "fixture must exceed MAX_IMAGE_BYTES, got {}", oversized_png.len());
+
+        // 1. Block::image shrinks the oversized 4K PNG below MAX_IMAGE_BYTES.
+        let Block::Image { media_type, name, data } = Block::image("screen-4k.png", &oversized_png).unwrap() else { panic!() };
+        assert_eq!(name, "screen-4k.png");
+        assert!(matches!(media_type.as_str(), "image/png" | "image/jpeg" | "image/webp" | "image/gif"), "unexpected media_type: {media_type}");
+        let decoded_bytes = base64::engine::general_purpose::STANDARD.decode(&data).unwrap();
+        assert!(decoded_bytes.len() <= MAX_IMAGE_BYTES, "shrunk image still too large: {}", decoded_bytes.len());
+        let (out_w, out_h) = image::ImageReader::new(Cursor::new(&decoded_bytes)).with_guessed_format().unwrap().into_dimensions().unwrap();
+        assert!(out_w > 0 && out_h > 0 && out_w <= 8_000 && out_h <= 8_000, "unexpected dimensions: {out_w}x{out_h}");
+
+        // 2. Block::image_file also reads and shrinks an oversized decodable PNG on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("screen-4k.png");
+        std::fs::write(&path, &oversized_png).unwrap();
+        let Block::Image { data: file_data, .. } = Block::image_file(&path).unwrap() else { panic!() };
+        let file_bytes = base64::engine::general_purpose::STANDARD.decode(&file_data).unwrap();
+        assert!(file_bytes.len() <= MAX_IMAGE_BYTES);
+
+        // 3. Invalid oversized data is rejected without panicking.
+        let mut corrupt = PNG.to_vec();
+        corrupt.resize(MAX_IMAGE_BYTES + 1024, 0);
+        assert!(Block::image("corrupt.png", &corrupt).is_err());
+
+        // 4. Excessive pixel expansion (decompression bomb header: 20_000 x 20_000) is rejected before allocating.
+        let mut bomb = b"GIF89a".to_vec();
+        bomb.extend_from_slice(&20_000u16.to_le_bytes());
+        bomb.extend_from_slice(&20_000u16.to_le_bytes());
+        bomb.extend_from_slice(&[0x00, 0x00, 0x00]); // packed, background, aspect ratio
+        bomb.resize(MAX_IMAGE_BYTES + 1024, 0);
+        assert_eq!(image::ImageReader::with_format(Cursor::new(&bomb), image::ImageFormat::Gif).into_dimensions().unwrap(), (20_000, 20_000));
+        let err = Block::image("bomb.gif", &bomb).unwrap_err();
+        assert_eq!(err.code, craft_anything_evidence::ErrorCode::BadInput);
     }
 }

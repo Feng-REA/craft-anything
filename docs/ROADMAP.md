@@ -982,8 +982,9 @@ been run live.
 - [ ] Say per AI whether its model sees pictures (`vision = auto | yes | no`; Auto asks the
       server: llama.cpp's `/props` modalities, Ollama's capabilities), and let a builder whose model
       sees get the check's screenshot and the person's pictures attached to its next message
-- [ ] Shrink a picture larger than `MAX_IMAGE_BYTES` (3.75 MB) before it's shown to a model,
+- [x] Shrink a picture larger than `MAX_IMAGE_BYTES` (3.75 MB) before it's shown to a model,
       instead of refusing it (a 4K screenshot as PNG can be larger)
+      — claimed: lcasarin-maker, branch feature/r5.4-shrink-oversized-images (#3299)
 - [ ] Before pictures reach a builder, bound a request's pictures as a whole (how many and their
       total size: `MAX_IMAGE_BYTES` bounds each one alone) and keep to each provider's own limits
       on a picture's size and dimensions (review of #1175)
