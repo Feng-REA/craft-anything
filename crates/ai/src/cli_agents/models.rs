@@ -506,7 +506,9 @@ mod tests {
         cfg.ssh_host = Some("test-box".into());
         let options = BackendOptions { command: Some(program.display().to_string()), ..Default::default() };
         let (_, args) = query_command(&cfg, &options, Some(Path::new("/local/ignored"))).unwrap();
-        let output = Process::new("sh").arg("-c").arg(args.last().unwrap()).cwd(&remote).timeout(Duration::from_secs(2)).run_checked().unwrap();
+        // Only there so a hang fails: macOS checks a new program the first time it starts, which
+        // takes many seconds with the whole suite running.
+        let output = Process::new("sh").arg("-c").arg(args.last().unwrap()).cwd(&remote).timeout(Duration::from_secs(120)).run_checked().unwrap();
         // The shell resolves aliases in its working directory (macOS /var points to /private/var).
         let remote = remote.canonicalize().unwrap();
         assert_eq!(
