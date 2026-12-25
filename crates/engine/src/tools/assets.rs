@@ -153,17 +153,15 @@ fn job(ctx: &Ctx<'_>) -> Result<Job, ToolError> {
         return Err(no_key("asset provider"));
     }
     if !ws.manifest.generate_assets {
-        return Err(ToolError::new(ErrorCode::NoPermission, "The person hasn't turned on generated assets for this project.").with_remediation(
-            "Use your own audio files instead, and tell the person they can turn on generated assets for this game in the app.",
-        ));
+        return Err(ToolError::new(ErrorCode::NoPermission, "The person hasn't turned on generated assets for this project.")
+            .with_remediation("Use your own audio files instead, and tell the person they can turn on generated assets for this game in the app."));
     }
     Ok(Job { keys, providers, inbox, ws })
 }
 
 fn no_key(provider: &str) -> ToolError {
-    ToolError::new(ErrorCode::BadSettings, format!("No {provider} key is set up, so audio assets can't be generated.")).with_remediation(format!(
-        "Use your own audio files instead, and tell the person they can add a {provider} key in Settings → AI."
-    ))
+    ToolError::new(ErrorCode::BadSettings, format!("No {provider} key is set up, so audio assets can't be generated."))
+        .with_remediation(format!("Use your own audio files instead, and tell the person they can add a {provider} key in Settings → AI."))
 }
 
 impl Job {
@@ -282,10 +280,8 @@ fn within_budget(ctx: &mut Ctx<'_>, inbox: &Inbox, ws: &mut Workspace, cost: f64
     );
     match ask_approval(ctx, inbox, Some(ws), &title, &detail, OVER_BUDGET)? {
         Verdict::Yes => Ok(()),
-        Verdict::No(_) | Verdict::NoAnswer => {
-            Err(ToolError::new(ErrorCode::OverLimit, "The asset budget is used up and the person didn't raise it.")
-                .with_remediation("Use your own audio files for the rest."))
-        }
+        Verdict::No(_) | Verdict::NoAnswer => Err(ToolError::new(ErrorCode::OverLimit, "The asset budget is used up and the person didn't raise it.")
+            .with_remediation("Use your own audio files for the rest.")),
     }
 }
 
@@ -334,8 +330,8 @@ fn persist_and_validate_receipt(receipt_path: &Path, receipt: &AudioReceipt) -> 
         return Err(ToolError::invalid("Audio receipt path is not a regular file."));
     }
     let read_bytes = craft_anything_platform::fs::read_file_capped(receipt_path, MAX_RECEIPT_BYTES)?;
-    let stored: AudioReceipt = serde_json::from_slice(&read_bytes)
-        .map_err(|_| ToolError::new(ErrorCode::GarbledOutput, "Audio receipt could not be parsed after writing."))?;
+    let stored: AudioReceipt =
+        serde_json::from_slice(&read_bytes).map_err(|_| ToolError::new(ErrorCode::GarbledOutput, "Audio receipt could not be parsed after writing."))?;
     if stored.format != RECEIPT_FORMAT
         || stored.version != RECEIPT_VERSION
         || stored.kind != receipt.kind
@@ -357,11 +353,7 @@ fn publish_new_file(dest: &Path, bytes: &[u8]) -> Result<(), ToolError> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ToolError::io(parent.display(), e))?;
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)
-        .map_err(|e| ToolError::io(dest.display(), e))?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(dest).map_err(|e| ToolError::io(dest.display(), e))?;
     if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = std::fs::remove_file(dest);
@@ -574,11 +566,7 @@ mod tests {
         let (blocked_receipt_path, _) = receipt_path_for(&w.root, blocked_rel);
         std::fs::create_dir_all(&blocked_receipt_path).unwrap();
         let err = e
-            .call(
-                "assets_speech_generate",
-                json!({"text": "Should fail receipt", "save_as": blocked_rel}),
-                crate::CallOptions::new(crate::Caller::Mcp),
-            )
+            .call("assets_speech_generate", json!({"text": "Should fail receipt", "save_as": blocked_rel}), crate::CallOptions::new(crate::Caller::Mcp))
             .err()
             .unwrap();
         assert_eq!(err.code, ErrorCode::FileError);
