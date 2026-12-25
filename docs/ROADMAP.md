@@ -1132,10 +1132,11 @@ Owner: open · Status: todo
       block is marked too now (`mark_conversation_for_cache`), so the next step reads what came
       before from the cache
       — claimed: thejesh23, branch bugfix/r5.5-anthropic-cache-conversation
-- [ ] A Claude API build whose conversation outgrew the model's window stopped with "The request was
+- [x] A Claude API build whose conversation outgrew the model's window stopped with "The request was
       rejected; see the message.": Claude's 400 "prompt is too long: N tokens > M maximum" wasn't
       read as a context overflow, so the loop never fitted the conversation to the window and asked
-      again, as it does for llama.cpp's and OpenAI's wording (#962)
+      again, as it does for llama.cpp's and OpenAI's wording (#962). `http::context_overflow` reads
+      it now. Wording from the API's error text, not checked live
       — claimed: thejesh23, branch bugfix/r5.5-claude-prompt-too-long
 - [ ] **decision**: should an API-model build ask the person (a card, as coding-agent builds do
       through the project's inbox) before a tool that needs consent, or follow a setting, instead
