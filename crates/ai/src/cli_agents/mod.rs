@@ -4155,8 +4155,11 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         let reply = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s1"}"#;
         // `exec`: sleep replaces the shell rather than running as its child, so the group kill
         // that ends this stand-in doesn't depend on also reaching a grandchild process.
-        std::fs::write(&program, format!("#!/bin/sh\necho '{reply}'\nexec sleep 20\n")).unwrap();
+        std::fs::write(&program, format!("#!/bin/sh\n[ \"$1\" = first-start ] && exit 0\necho '{reply}'\nexec sleep 20\n")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // macOS checks a new program the first time it starts, one program at a time: with the whole
+        // suite running that took many seconds, which the tests' own time limits then counted.
+        Process::new(&program).arg("first-start").timeout(Duration::from_secs(120)).run_checked().unwrap();
         program
     }
 
