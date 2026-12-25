@@ -2448,7 +2448,8 @@ Gaps found while using the app for real projects.
       cost is what its total added since the builder's last turn, unknown without a kept total;
       its cost is added to the project's usage, and concurrent usage writes in the app are serialized
       — claimed: AlexJoaquimPereira, branch bugfix/r2.9-question-cost
-- [ ] "Make this change" on an answer that suggests one (sends it as a normal message)
+- [x] "Make this change" on an answer that suggests one (sends it as a normal message)
+      — claimed: lcasarin-maker, branch feature/r2.9-make-this-change (#3305)
 - [x] "Just ask" is told it has fewer tools than the builder and that the build may be running
       beside it, so it no longer reports the build's tools as disconnected or its work as cut off
 - [x] "Change it" knows what was just talked about in "Just ask": the next message tells the builder
