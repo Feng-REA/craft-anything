@@ -13,6 +13,7 @@ use craft_anything_engine::settings::{TellBy, TellSettings};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 /// One of the things the app can tell the person about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -190,11 +191,15 @@ impl Stalls {
     }
 }
 
+/// How long a notification's outcome is waited for. macOS asks the person to allow the first one,
+/// and says nothing for as long as they leave its question alone.
+const OUTCOME_WAIT: Duration = Duration::from_secs(60);
+
 /// How this app shows system notifications, and what came of the last ones.
 pub struct Notifier {
     way: Way,
-    /// Notifications on their way: whether it was Settings' test, and where its outcome comes.
-    pending: Vec<(bool, Receiver<Result<(), String>>)>,
+    /// Notifications on their way.
+    pending: Vec<Pending>,
     /// What was handed to a stand-in, for tests (the system's are not kept).
     pub sent: Vec<String>,
     /// How often the taskbar button was asked to flash, for tests.
@@ -203,6 +208,14 @@ pub struct Notifier {
     pub last_failed: bool,
     /// What came of Settings' last test, until the person closes its notice.
     pub test_outcome: Option<bool>,
+}
+
+/// A notification on its way.
+struct Pending {
+    /// Whether it was Settings' test.
+    test: bool,
+    sent: Instant,
+    outcome: Receiver<Result<(), String>>,
 }
 
 enum Way {
@@ -250,7 +263,10 @@ impl Notifier {
                 let _ = tx.send(Err("notifications aren't available here".into()));
                 rx
             }
-            Way::System => craft_anything_platform::notify::show(body),
+            Way::System => {
+                use craft_anything_platform::notify;
+                notify::show(body, if test { notify::TEST_DELAY } else { Duration::ZERO })
+            }
             Way::StandIn(fails) => {
                 let (tx, rx) = std::sync::mpsc::channel();
                 self.sent.push(body);
@@ -258,20 +274,21 @@ impl Notifier {
                 rx
             }
         };
-        self.pending.push((test, rx));
+        self.pending.push(Pending { test, sent: Instant::now(), outcome: rx });
     }
 
-    /// Take in what came of notifications sent. Returns whether some are still on their way.
+    /// Take in what came of notifications sent; one with no outcome after [`OUTCOME_WAIT`] counts
+    /// as not shown. Returns whether some are still on their way.
     pub fn poll(&mut self) -> bool {
         let mut outcomes = Vec::new();
-        self.pending.retain(|(test, rx)| match rx.try_recv() {
+        self.pending.retain(|p| match p.outcome.try_recv() {
             Ok(outcome) => {
-                outcomes.push((*test, outcome.is_ok()));
+                outcomes.push((p.test, outcome.is_ok()));
                 false
             }
-            Err(TryRecvError::Empty) => true,
-            Err(TryRecvError::Disconnected) => {
-                outcomes.push((*test, false));
+            Err(TryRecvError::Empty) if p.sent.elapsed() < OUTCOME_WAIT => true,
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                outcomes.push((p.test, false));
                 false
             }
         });
@@ -477,5 +494,19 @@ mod tests {
         ok.poll();
         assert!(!ok.last_failed && ok.test_outcome == Some(true));
         assert!(!Notifier::default().available(), "tests show no notifications");
+    }
+
+    /// A notification whose outcome never comes (macOS' question left unanswered) is given up as
+    /// not shown, so the window doesn't keep repainting to look for it.
+    #[test]
+    fn a_notification_without_an_outcome_is_given_up() {
+        let mut n = Notifier::stand_in(None);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let now = Instant::now();
+        n.pending.push(Pending { test: true, sent: now, outcome: rx });
+        assert!(n.poll() && n.test_outcome.is_none(), "still waited for");
+        n.pending[0].sent = now.checked_sub(OUTCOME_WAIT).expect("the clock has run for a minute");
+        assert!(!n.poll(), "no longer waited for");
+        assert!(n.last_failed && n.test_outcome == Some(false));
     }
 }

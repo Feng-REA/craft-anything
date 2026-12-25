@@ -458,6 +458,7 @@ fn tell_me(app: &mut CraftApp, ui: &mut Ui) {
     widgets::caption(ui, "Tell me when it needs me");
     ui.add_space(theme::space::XS);
     let available = app.notifier.available();
+    let mac = cfg!(target_os = "macos");
     for event in crate::tell::Event::ALL {
         // Translated already; the row looks it up again and finds no other words for it.
         let title = event.title();
@@ -474,9 +475,15 @@ fn tell_me(app: &mut CraftApp, ui: &mut Ui) {
     }
     let what = if !available {
         tr("This system can't show notifications from Craft Anything, so it only flashes its icon in the taskbar or dock.")
+    } else if app.notifier.last_failed && mac {
+        tr("The last notification couldn't be shown, so Notify may only flash. Allow Craft Anything in System Settings › Notifications, then send a test.")
     } else if app.notifier.last_failed {
         tr(
             "The last notification couldn't be shown, so Notify may only flash. Check that the system allows notifications from Windows PowerShell, which shows them, then send a test.",
+        )
+    } else if mac {
+        tr(
+            "Only while the window is behind others. Flash makes its icon in the Dock bounce; Notify also shows a system notification that says what happened and the project's name, nothing else.",
         )
     } else {
         tr(
@@ -492,8 +499,12 @@ fn tell_me(app: &mut CraftApp, ui: &mut Ui) {
         app.send_test_notification();
     }
     let Some(ok) = app.notifier.test_outcome else { return };
-    let words = if ok {
+    let words = if ok && mac {
+        tr("The test notification shows in 5 seconds. Switch to another app to see it: macOS shows none for the app in front.")
+    } else if ok {
         tr("The test notification was sent. If it didn't appear, the system's settings may keep it quiet.")
+    } else if mac {
+        tr("The test notification couldn't be shown. Allow Craft Anything in System Settings › Notifications, then try again.")
     } else {
         tr("The test notification couldn't be shown. Check that the system allows notifications from Windows PowerShell, which shows them.")
     };
