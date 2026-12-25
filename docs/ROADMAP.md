@@ -3488,6 +3488,11 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.11-standin-sample-metadata-20261103b
 - [x] Keep evidence-based call paths within one input binary, rejecting mixed or missing source content identities.
       — claimed: Afloat16, branch bugfix/r3.11-call-path-input-identity-20261110
+- [x] Object files (`.o`, `.obj`, kernel modules) listed no functions or cut each one in two at its
+      first call to another file, because every section starts at address 0 and a call holds a
+      placeholder. Each section of an ELF or COFF one now has addresses of its own, which the
+      answers say, and calls lead where the relocations say, by name for what is in another file.
+      — claimed: haranishi, branch bugfix/r3.11-object-file-functions
 - [x] `native_publisher_show` hashes the file minus the signature fields, not section by section;
       a file with unusual gaps between sections can read as different — the hash now follows
       Windows' order (headers, each section by its data's file offset, then the bytes after them,

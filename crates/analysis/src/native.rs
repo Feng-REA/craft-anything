@@ -531,6 +531,7 @@ pub fn native_api(prog: &Program, f: &Function, names: Names<'_>) -> Report {
     let mut by_cat: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     let mut internal = Vec::new();
     let mut indirect = Vec::new();
+    let mut missing = 0usize;
     for c in prog.callees(f) {
         match (&c.name, c.import || prog.functions.get(&c.target.unwrap_or(0)).is_some_and(|x| x.thunk_of.is_some())) {
             (Some(n), true) => {
@@ -538,6 +539,7 @@ pub fn native_api(prog: &Program, f: &Function, names: Names<'_>) -> Report {
                 by_cat.entry(api_category(n)).or_default().push(json!({"site": hex(c.site), "name": n, "library": lib}));
             }
             (_, _) if c.indirect => indirect.push(json!({"site": hex(c.site)})),
+            _ if c.target.is_none() => missing += 1,
             _ => internal.push(json!({"site": hex(c.site), "target": c.target.map(hex), "name": c.target.map(|t| fname(prog, names, t))})),
         }
     }
@@ -558,6 +560,10 @@ pub fn native_api(prog: &Program, f: &Function, names: Names<'_>) -> Report {
         indirect.len()
     );
     let mut r = Report::new(result, summary, Confidence::Derived);
+    if missing > 0 {
+        let (code, why) = craft_anything_disasm::program::RELOCATIONS_NOT_FOLLOWED;
+        r = r.limit(code, format!("{missing} more calls are left out: {why}"));
+    }
     if !indirect.is_empty() {
         r = r.limit("indirect_calls_unresolved", "calls through registers or tables were not resolved statically");
     }

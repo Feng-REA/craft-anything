@@ -22,6 +22,7 @@ pub mod games;
 pub mod http;
 pub mod java;
 pub mod managed;
+pub mod object_file;
 pub mod packed;
 pub mod pcap;
 pub mod program_facts;

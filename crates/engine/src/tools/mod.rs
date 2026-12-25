@@ -226,8 +226,11 @@ pub fn detailed(
 
 /// Start an evidence record about the active target with the session's environment.
 pub fn evidence_for_active(session: &Session, operation: &str) -> Result<EvidenceBuilder, ToolError> {
+    use native_common::{NativeImage, NativeState, address_note};
     let t = session.active()?;
-    Ok(EvidenceBuilder::new(operation, t.target.subject(), Environment::builtin(session.clean_room())))
+    let img = t.ext.get::<NativeState>().map(|s| s.img.clone()).or_else(|| t.ext.get::<NativeImage>().map(|i| i.0.clone()));
+    let note = img.and_then(|img| address_note(&img.bin));
+    Ok(EvidenceBuilder::new(operation, t.target.subject(), Environment::builtin(session.clean_room())).limitations(note))
 }
 
 /// Parse an address given as `0x…` hex, plain hex with a leading letter, or decimal.

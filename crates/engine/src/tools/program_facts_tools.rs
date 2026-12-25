@@ -871,6 +871,7 @@ fn app_builds_line_up(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             "A function listed on one side only isn't proof that it was added or removed: it may have been renamed and rewritten, inlined, split, not found by the analysis, or too small and unnamed to pair (bodies under 16 bytes aren't paired on bytes; counts has how many).",
         ),
     ];
+    lims.extend(super::native_common::address_note(&limg.bin).or_else(|| super::native_common::address_note(&rimg.bin)));
     if weak > 0 {
         lims.push(Limitation::new(
             "structural_pairs_are_guesses",
@@ -1260,7 +1261,7 @@ fn native_source_folder_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
         format!("{done} of {total} functions are written ({written_now} in this run); {remaining} remain. Run this again with the same folder to continue.")
     };
     let capped = st.prog.discovery_capped();
-    let mut lims = Vec::new();
+    let mut lims = Vec::from_iter(super::native_common::address_note(&st.img.bin));
     if functions_by_engine.contains_key("builtin") {
         lims.push(Limitation::new("pseudo_code_inferred", "Files attributed to the built-in decompiler contain register-level, approximate pseudo-C."));
     }
@@ -1330,6 +1331,7 @@ mod tests {
     use super::super::native_common::test_support::{call, call_err, engine_with};
     use super::*;
     use crate::{CallOptions, Caller, Engine};
+    use craft_anything_testkit::object_file::{self, Relocation};
     use craft_anything_testkit::program_facts as pf;
     use craft_anything_testkit::temp_file;
 
@@ -1672,6 +1674,35 @@ mod tests {
         );
         let counts = &v["result"]["counts"];
         assert_eq!((&counts["by_method"]["name_without_hash"], &counts["by_method"]["exact_name"], &counts["renamed"]), (&json!(3), &json!(0), &json!(0)));
+    }
+
+    /// Every call in an object file has the same bytes until it's linked.
+    #[test]
+    fn an_object_files_function_that_calls_another_one_is_changed() {
+        let build = |name: &str, calls| temp_file(name, &object_file::two_functions(calls));
+        let old = build("old.o", ["ext", "alpha"]);
+        for (calls, body) in [(["ext", "alpha"], "identical"), (["alpha", "ext"], "changed")] {
+            let v = call(&engine(), "app_builds_line_up", json!({"left": old, "right": build("new.o", calls)}));
+            assert_eq!(pair(&v, "beta")["body"], body, "{v}");
+        }
+        // What stands where the linker puts an address says nothing about the function.
+        let mut bytes = object_file::two_functions(["ext", "alpha"]);
+        let call_ext = bytes.windows(6).position(|w| w == [0xe8, 0, 0, 0, 0, 0xe8]).unwrap();
+        bytes[call_ext + 2] = 2;
+        let v = call(&engine(), "app_builds_line_up", json!({"left": old, "right": temp_file("new.o", &bytes)}));
+        assert_eq!(pair(&v, "beta")["body"], "same_apart_from_addresses", "{v}");
+
+        // The number beside it does, also when it happens to be the distance: mov dword ptr [rip + …], number; ret
+        let store = |number: u32| {
+            let code = [&[0xc7, 5, 0, 0, 0, 0][..], &number.to_le_bytes(), &[0xc3]].concat();
+            let data = Relocation { section: 0, at: 2, kind: 2, symbol: 1, addend: -8 };
+            object_file::elf(62, &[(".text", 6, &code), (".data", 3, &[0; 8])], &[("store", Some(0), 0)], &[data])
+        };
+        let img = Image::parse(store(0).into()).unwrap();
+        let first = img.decode(img.bin.sections[0].addr, false).unwrap();
+        let distance = u32::try_from(first.refs[0] - first.end()).unwrap();
+        let v = call(&engine(), "app_builds_line_up", json!({"left": temp_file("old.o", &store(distance)), "right": temp_file("new.o", &store(0))}));
+        assert_eq!(pair(&v, "store")["body"], "changed", "{v}");
     }
 
     #[test]

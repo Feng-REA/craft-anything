@@ -50,6 +50,7 @@ pub mod pkcs7;
 pub mod plist;
 pub mod pyc;
 pub mod pyinstaller;
+pub mod relocatable;
 pub mod rust_bin;
 pub mod solana;
 pub mod sourcemap;

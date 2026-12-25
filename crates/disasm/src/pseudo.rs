@@ -4,10 +4,9 @@
 //! graph isn't structured. Calls get resolved names and arguments from the calling convention;
 //! string literals are inlined.
 
-use crate::decode::{ArmConsts, Cond, Flow, Insn, Kind, MemOp, Mode, Op, Shift, canonical_reg};
+use crate::decode::{ArmConsts, Cond, Flow, Insn, Kind, MemOp, Mode, Op, Shift, UNRESOLVED, canonical_reg};
 use crate::image::Image;
 use crate::program::{Function, Program};
-use craft_anything_formats::Format;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -642,6 +641,7 @@ impl Lifter<'_> {
                 self.prog.import_slots.get(&s).map(|x| x.name.clone()).or_else(|| self.addr_name(s)).unwrap_or_else(|| format!("(*{s:#x})"))
             }
             _ => match i.ops.first() {
+                Some(Op::Reg(r)) if i.is_unresolved_branch() => r.clone(),
                 Some(Op::Reg(r)) => format!("(*{r})"),
                 Some(Op::Mem(m)) => {
                     let m = m.clone();
@@ -1009,13 +1009,14 @@ impl Lifter<'_> {
                 (_, Flow::Return) => {
                     stmt = Some(if self.ret_reg.is_empty() { "return;".into() } else { format!("return {};", self.ret_reg) });
                 }
-                (_, Flow::Jump { target }) if self.tail_calls.contains(target) => {
+                (_, Flow::Jump { target }) if self.tail_calls.contains(target) || self.prog.import_slots.get(target).is_some_and(|s| s.kind == "external") => {
                     // A jump out of the function is a tail call: it returns what the callee returns.
                     let name = self.addr_name(*target).unwrap_or_else(|| format!("sub_{target:x}"));
                     if self.calls.len() < 512 {
                         self.calls.insert(name.clone());
                     }
-                    let args = self.reg_args(&defs, &mut dead, 0);
+                    let arity = self.prog.import_slots.get(target).filter(|s| s.kind == "external").and_then(|s| crate::arity::import_arity(&s.name));
+                    let args = self.reg_args(&defs, &mut dead, arity.unwrap_or(0));
                     stmt = Some(format!("return {name}({}); /* tail call */", args.join(", ")));
                 }
                 (_, Flow::Jump { .. } | Flow::Cond { .. } | Flow::Stop) => {
@@ -1048,6 +1049,7 @@ impl Lifter<'_> {
                             let args = self.reg_args(&defs, &mut dead, crate::arity::import_arity(&name).unwrap_or(0));
                             format!("return {name}({}); /* tail call */", args.join(", "))
                         }
+                        None if i.is_unresolved_branch() => format!("goto {UNRESOLVED};"),
                         None => format!("goto *{}; /* computed jump */", d.clone().unwrap_or_default()),
                     });
                 }
@@ -1940,7 +1942,7 @@ fn simplify(lines: &mut Vec<Line>) {
 pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Option<String>) -> Pseudo {
     let mode = prog.mode;
     let arg_regs: &'static [&'static str] = match mode {
-        Mode::X64 if img.bin.format == Format::Pe => &["rcx", "rdx", "r8", "r9"],
+        Mode::X64 if img.windows_calls() => &["rcx", "rdx", "r8", "r9"],
         Mode::X64 => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
         Mode::A64 => &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
         Mode::A32 | Mode::T32 => &["r0", "r1", "r2", "r3"],
@@ -2026,7 +2028,7 @@ pub fn lift(img: &Image, prog: &Program, f: &Function, names: &dyn Fn(u64) -> Op
         "int64_t"
     };
     let signature = format!("{ret_ty} {name}({})", params.iter().map(|p| format!("int64_t {p}")).collect::<Vec<_>>().join(", "));
-    let win64 = mode == Mode::X64 && img.bin.format == Format::Pe;
+    let win64 = mode == Mode::X64 && img.windows_calls();
     let mut lifter = Lifter {
         img,
         prog,

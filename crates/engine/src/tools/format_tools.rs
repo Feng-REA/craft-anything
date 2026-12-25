@@ -199,6 +199,9 @@ fn native_go_binary_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         ));
     }
     if let Some(t) = &r.pclntab {
+        if t.text_start_source == "object-file" {
+            lims.push(Limitation::new("object_file_addresses", craft_anything_formats::relocatable::ADDRESSES_ARE_OURS));
+        }
         if t.located_by == "scan" {
             lims.push(Limitation::new(
                 "pclntab_scanned",

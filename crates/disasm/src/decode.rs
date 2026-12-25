@@ -292,7 +292,24 @@ pub struct Insn {
     pub sets_flags: bool,
 }
 
+/// What an operand says in place of an address that is still missing in an object file.
+pub const UNRESOLVED: &str = "unresolved";
+
 impl Insn {
+    /// An address is missing in one of its operands.
+    pub fn has_unresolved(&self) -> bool {
+        self.ops.iter().any(|op| match op {
+            Op::Reg(r) => r == UNRESOLVED,
+            Op::Mem(m) => m.base.as_ref().is_some_and(|base| base.ends_with(UNRESOLVED)),
+            _ => false,
+        })
+    }
+
+    /// A call or jump whose own target is still missing, unlike one through a register.
+    pub fn is_unresolved_branch(&self) -> bool {
+        matches!(self.ops.first(), Some(Op::Reg(r)) if r == UNRESOLVED)
+    }
+
     pub fn text(&self) -> String {
         if self.operands.is_empty() { self.mnemonic.clone() } else { format!("{} {}", self.mnemonic, self.operands) }
     }
@@ -435,6 +452,21 @@ fn x86_cond(c: ConditionCode) -> Option<Cond> {
         ConditionCode::np => Cond::NotParity,
         _ => return None,
     })
+}
+
+/// Where the number of its memory operand ends in an x86 instruction (0 without one), and whether that is
+/// the distance from the instruction (`[rip + …]`).
+pub(crate) fn displacement(mode: Mode, bytes: &[u8]) -> Option<(usize, bool)> {
+    let bitness = match mode {
+        Mode::X16 => 16,
+        Mode::X32 => 32,
+        Mode::X64 => 64,
+        Mode::A32 | Mode::T32 | Mode::A64 => return None,
+    };
+    let mut dec = Decoder::new(bitness, bytes, DecoderOptions::NONE);
+    let ins = dec.decode();
+    let fields = dec.get_constant_offsets(&ins);
+    Some((fields.displacement_offset() + fields.displacement_size(), ins.is_ip_rel_memory_operand()))
 }
 
 fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
