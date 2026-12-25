@@ -410,10 +410,10 @@ fn can_return(
     Ok(Some(false))
 }
 
-/// Clear the ARM interworking Thumb bit (`addr | 1`) when analysing Thumb (`Mode::T32`) code,
-/// leaving addresses on every other ISA unchanged.
+/// Clear the ARM interworking Thumb bit (`addr | 1`) when analysing 32-bit ARM (`Mode::A32` or
+/// `Mode::T32`) code, leaving addresses on every other ISA unchanged.
 fn clean_code_addr(mode: Mode, addr: u64) -> u64 {
-    if mode == Mode::T32 { addr & !1 } else { addr }
+    if matches!(mode, Mode::A32 | Mode::T32) { addr & !1 } else { addr }
 }
 
 struct Scan {
@@ -602,7 +602,13 @@ impl Program {
                 }
                 for &raw_p in &scan.code_ptrs {
                     let p = clean(raw_p);
-                    if !scan.insns.contains_key(&p) && !scan.jump_bases.contains(&raw_p) && p % mode.align() == 0 && may_start(p) && known.insert(p) {
+                    let ptr_mode = if matches!(mode, Mode::A32 | Mode::T32) && raw_p & 1 == 1 { Mode::T32 } else { img.mode_at(p).unwrap_or(mode) };
+                    if !scan.insns.contains_key(&p)
+                        && !scan.jump_bases.contains(&raw_p)
+                        && p.is_multiple_of(ptr_mode.align())
+                        && may_start(p)
+                        && known.insert(p)
+                    {
                         queue.push_back((p, "code_pointer"));
                     }
                 }
@@ -954,7 +960,7 @@ impl Program {
                 if self.mode == Mode::A64 {
                     consts.apply(&mut i);
                 }
-                if self.mode == Mode::T32 {
+                if img.mode_at(a).unwrap_or(self.mode) == Mode::T32 {
                     it.apply(&mut i);
                 }
                 a = i.end();
@@ -1081,17 +1087,18 @@ fn scan_plt(img: &Image, mode: Mode, slots: &BTreeMap<u64, SlotInfo>, stubs: &mu
         let mut it = crate::decode::ItBlock::default();
         let mut stub_start = a;
         while a < end {
+            let ins_mode = img.mode_at(a).unwrap_or(mode);
             let Some(mut i) = img.decode(a, false).filter(|i| i.kind != Kind::Undecoded) else {
                 // At the top of the address space the step would wrap to 0 and walk it all again.
-                let Some(next) = a.checked_add(mode.align().max(1)) else { break };
+                let Some(next) = a.checked_add(ins_mode.align().max(1)) else { break };
                 a = next;
                 stub_start = a;
                 continue;
             };
-            if mode == Mode::A64 {
+            if ins_mode == Mode::A64 {
                 consts.apply(&mut i);
             }
-            if mode == Mode::T32 {
+            if ins_mode == Mode::T32 {
                 it.apply(&mut i);
             }
             if i.cond.is_some() && matches!(i.flow, Flow::Return | Flow::IndirectJump { .. }) {
@@ -1237,6 +1244,7 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     let mut proofs = Vec::new();
     // The check and the jump of each switch of Visual C++.
     let mut checks: Vec<(u64, u64)> = Vec::new();
+    let fn_mode = img.mode_at(entry).unwrap_or(ctx.mode);
     let visual_cpp = ctx.mode == Mode::X64 && img.bin.format == Format::Pe;
     while let Some(start) = work.pop() {
         let mut a = start;
@@ -1273,8 +1281,9 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
             if !img.is_exec(a) {
                 break;
             }
+            let code_mode = img.mode_at(a).unwrap_or(fn_mode);
             // Behind padding stands another function, though nothing names it.
-            if !gap.is_empty() && img.read(a, 4).is_some_and(|code| arm_prologue(ctx.mode, code)) {
+            if !gap.is_empty() && img.read(a, 4).is_some_and(|code| arm_prologue(code_mode, code)) {
                 break;
             }
             let decoded = img.decode(a, false);
@@ -1289,22 +1298,22 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
                 } else {
                     sc.undecoded.extend(gap.drain(..).filter(|g| g.1).map(|g| g.0));
                 }
-            } else if gap.len() < MAX_UNDECODED_RUN && may_hold_code(img, ctx.mode, a) {
+            } else if gap.len() < MAX_UNDECODED_RUN && may_hold_code(img, code_mode, a) {
                 gap.push((a, true, None));
             } else {
                 break;
             }
             let Some(mut ins) = decoded else { break };
-            if let Some(literal) = literal_read(ctx.mode, &ins)
+            if let Some(literal) = literal_read(code_mode, &ins)
                 && literals.insert(literal)
                 && let Some(last) = gap.last_mut()
             {
                 last.2 = Some(literal);
             }
-            if ctx.mode == Mode::A64 {
+            if code_mode == Mode::A64 {
                 consts.apply(&mut ins);
             }
-            if ctx.mode == Mode::T32 {
+            if code_mode == Mode::T32 {
                 it.apply(&mut ins);
             }
             sc.insns.insert(a, (ins.len, ins.flow));

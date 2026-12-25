@@ -199,3 +199,131 @@ fn x86_adjacent_one_byte_functions_do_not_steal_odd_symbol_names() {
     assert_eq!((first.name.as_str(), first.name_source), ("entry", "entry_point"));
     assert_eq!((second.name.as_str(), second.name_source), ("odd_neighbor", "symbol"));
 }
+
+/// Construct a defined non-function symbol (for example ARM mapping symbols `$a`, `$t`, `$d`).
+fn other_sym(name: &str, addr: u64) -> Symbol {
+    Symbol { name: name.into(), demangled: None, addr, size: 0, kind: SymbolKind::Other, global: false, weak: false, defined: true, dynamic: false }
+}
+
+/// An ARM program whose Thumb start-up code (`_start` at an odd entry) makes `Image::mode`
+/// `Mode::T32` must still decode even-address A32 functions (such as `bits`) as 4-byte A32 code
+/// in disassembly and pseudo-C.
+#[test]
+fn arm_a32_function_decodes_as_a32_when_entry_is_thumb() {
+    // 0x1000 <_start> (Thumb): movs r0, #0; bx lr
+    // 0x1020 <bits> (A32): ubfx r0, r0, #5, #6; mul r0, r0, r1; add r0, r0, #9; bx lr
+    let mut code = vec![0u8; 0x30];
+    code[0x00..0x04].copy_from_slice(&[0x00, 0x20, 0x70, 0x47]);
+    let bits_words: [u32; 4] = [0xe7e5_02d0, 0xe000_0190, 0xe280_0009, 0xe12f_ff1e];
+    for (i, w) in bits_words.iter().enumerate() {
+        code[0x20 + i * 4..0x24 + i * 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::Elf, Some(0x1001), &code, &[]);
+    let mut start = func_sym("_start", 0x1001, true);
+    start.size = 4;
+    let mut bits = func_sym("bits", 0x1020, true);
+    bits.size = 16;
+    bin.symbols = vec![start, bits];
+
+    let img = Image::from_binary(bytes, bin);
+    assert_eq!(img.mode, Some(Mode::T32));
+    assert_eq!(img.mode_at(0x1000), Some(Mode::T32));
+    for off in [0x20u64, 0x24, 0x28, 0x2c] {
+        assert_eq!(img.mode_at(0x1000 + off), Some(Mode::A32), "at {:#x}", 0x1000 + off);
+    }
+    assert_eq!(img.mode_at(0x1030), Some(Mode::T32));
+
+    let prog = Program::analyze(&img, &Limits::default(), &NoControl).expect("analyze mixed ARM/Thumb");
+    let f_start = prog.function_by_name("_start").expect("_start");
+    assert_eq!(f_start.entry, 0x1000);
+    assert_eq!(f_start.insn_count, 2);
+
+    let f_bits = prog.function_by_name("bits").expect("bits");
+    assert_eq!(f_bits.entry, 0x1020);
+    assert_eq!(f_bits.insn_count, 4, "{f_bits:?}");
+    assert!(f_bits.returns, "{f_bits:?}");
+    let insns = prog.instructions(&img, f_bits, true);
+    assert_eq!(insns.len(), 4);
+    assert!(insns.iter().all(|i| i.len == 4), "{insns:?}");
+    assert_eq!(insns.last().map(|i| i.mnemonic.as_str()), Some("bx"));
+
+    let pseudo = craft_anything_disasm::pseudo::lift(&img, &prog, f_bits, &|_| None);
+    let cc = pseudo.limitations.iter().find(|(c, _)| c == "calling_convention_assumed").map(|(_, m)| m.as_str()).unwrap_or("");
+    assert!(cc.contains("usual arm convention"), "expected arm convention note, got: {cc}");
+}
+
+/// ARM ELF mapping symbols (`$a`, `$t`, `$d` and numbered variants like `$a.0`) select per-region
+/// decoding mode, do not bleed across executable sections, and lose only to a closer function
+/// symbol in the same section.
+#[test]
+fn arm_mapping_symbols_and_mixed_thumb_in_a32_entry_image() {
+    let mut raw = vec![0u8; 0x300];
+    // .text at 0x1000:
+    //   0x1000: A32 `mov r0, #7; bx lr`
+    //   0x1020: Thumb `movs r0, #5; bx lr`
+    raw[0x100..0x104].copy_from_slice(&0xe3a0_0007u32.to_le_bytes());
+    raw[0x104..0x108].copy_from_slice(&0xe12f_ff1eu32.to_le_bytes());
+    raw[0x120..0x124].copy_from_slice(&[0x05, 0x20, 0x70, 0x47]);
+
+    let mut bin = Binary::raw(Arch::Arm, 0, 0, 0);
+    bin.format = Format::Elf;
+    bin.entry = Some(0x1000);
+    bin.sections = vec![
+        Section {
+            name: ".text".into(),
+            segment: None,
+            addr: 0x1000,
+            size: 0x40,
+            file_offset: Some(0x100),
+            file_size: 0x40,
+            read: true,
+            write: false,
+            exec: true,
+            kind: "code",
+            entropy: None,
+            alloc: true,
+        },
+        Section {
+            name: ".text.other".into(),
+            segment: None,
+            addr: 0x2000,
+            size: 0x20,
+            file_offset: Some(0x200),
+            file_size: 0x20,
+            read: true,
+            write: false,
+            exec: true,
+            kind: "code",
+            entropy: None,
+            alloc: true,
+        },
+    ];
+    bin.symbols = vec![
+        other_sym("$a.0", 0x1000),
+        other_sym("$d.0", 0x1010),
+        other_sym("$t.0", 0x1020),
+        func_sym("arm_entry", 0x1000, true),
+        func_sym("thumb_helper", 0x1021, true),
+        // A closer untagged A32 symbol at 0x1030 beats `$t.0` at 0x1020.
+        func_sym("late_arm", 0x1030, true),
+        // Last marker in `.text` is `$t.1`; it must not bleed into `.text.other` at 0x2000.
+        other_sym("$t.1", 0x1038),
+    ];
+
+    let img = Image::from_binary(Arc::from(raw), bin);
+    assert_eq!(img.mode, Some(Mode::A32));
+    assert_eq!(img.mode_at(0x1000), Some(Mode::A32));
+    assert_eq!(img.mode_at(0x1010), Some(Mode::A32));
+    assert_eq!(img.mode_at(0x1020), Some(Mode::T32));
+    assert_eq!(img.mode_at(0x1030), Some(Mode::A32));
+    assert_eq!(img.mode_at(0x1038), Some(Mode::T32));
+    assert_eq!(img.mode_at(0x2000), Some(Mode::A32));
+
+    let prog = Program::analyze(&img, &Limits::default(), &NoControl).expect("analyze A32 entry with Thumb helper");
+    let helper = prog.function_by_name("thumb_helper").expect("thumb_helper normalized from 0x1021");
+    assert_eq!(helper.entry, 0x1020);
+    assert_eq!(helper.insn_count, 2);
+    let insns = prog.instructions(&img, helper, true);
+    assert!(insns.iter().all(|i| i.len == 2), "{insns:?}");
+}
