@@ -654,3 +654,98 @@ fn standin_file(dir: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod check_restart_tests {
+    use super::*;
+    use crate::{CallOptions, Caller, Engine};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    fn call(e: &Engine, id: &str, p: Value) -> Value {
+        e.call(id, p, CallOptions::new(Caller::Mcp)).unwrap().to_json()
+    }
+
+    fn http(url: &str, raw: &str) -> String {
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(raw.replace("{HOST}", &format!("127.0.0.1:{port}")).as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    fn get(url: &str, path: &str) -> String {
+        http(url, &format!("GET {path} HTTP/1.1\r\nHost: {{HOST}}\r\n\r\n"))
+    }
+
+    fn post(url: &str, path: &str) -> String {
+        http(url, &format!("POST {path} HTTP/1.1\r\nHost: {{HOST}}\r\nContent-Length: 2\r\n\r\n{{}}"))
+    }
+
+    #[test]
+    fn standin_check_restarts_only_app_standins() {
+        let dir = crate::testing::temp_dir();
+        let har = dir.join("todos.har");
+        let entry = |method: &str, status: i64, text: &str| {
+            json!({
+                "request": {"method": method, "url": "https://api.example.test/todos"},
+                "response": {"status": status, "content": {"mimeType": "application/json", "text": text}}
+            })
+        };
+        std::fs::write(
+            &har,
+            json!({"log": {"version": "1.2", "entries": [
+                entry("GET", 200, r#"{"todos":[]}"#),
+                entry("POST", 201, r#"{"id":1}"#),
+                entry("GET", 200, r#"{"todos":[1]}"#),
+            ]}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let app = Engine::new(crate::testing::session());
+        let mcp = Engine::new(crate::testing::session());
+
+        let out_app_1 = dir.join("app-1");
+        let out_app_2 = dir.join("app-2");
+        let out_mcp = dir.join("mcp");
+        for (engine, out) in [(&app, &out_app_1), (&app, &out_app_2), (&mcp, &out_mcp)] {
+            call(engine, "web_standin_build", json!({"path": har, "output_dir": out}));
+        }
+
+        let app_url_1 = call(&app, "web_standin_start", json!({"path": out_app_1}))["result"]["url"].as_str().unwrap().to_string();
+        let app_url_2 = call(&app, "web_standin_start", json!({"path": out_app_2}))["result"]["url"].as_str().unwrap().to_string();
+        let mcp_url = call(&mcp, "web_standin_start", json!({"path": out_mcp}))["result"]["url"].as_str().unwrap().to_string();
+
+        // Builder trial requests advance only the MCP stand-in's timeline.
+        assert!(get(&mcp_url, "/todos").contains(r#"{"todos":[]}"#));
+        assert!(post(&mcp_url, "/todos").starts_with("HTTP/1.1 201"));
+        assert!(get(&mcp_url, "/todos").contains(r#"{"todos":[1]}"#));
+        assert!(get(&app_url_1, "/todos").contains(r#"{"todos":[]}"#));
+
+        // Advance both app-started stand-ins past the initial state.
+        assert!(post(&app_url_1, "/todos").starts_with("HTTP/1.1 201"));
+        assert!(post(&app_url_2, "/todos").starts_with("HTTP/1.1 201"));
+        assert!(get(&app_url_1, "/todos").contains(r#"{"todos":[1]}"#));
+        assert!(get(&app_url_2, "/todos").contains(r#"{"todos":[1]}"#));
+
+        // Starting the check restarts every stand-in in the app's session, leaving the MCP stand-in intact.
+        let _ = start_of_check(&app.session());
+        assert!(get(&app_url_1, "/todos").contains(r#"{"todos":[]}"#));
+        assert!(get(&app_url_2, "/todos").contains(r#"{"todos":[]}"#));
+        assert!(get(&mcp_url, "/todos").contains(r#"{"todos":[1]}"#));
+
+        let app_shown = call(&app, "web_standin_show", json!({}));
+        for server in app_shown["result"]["servers"].as_array().unwrap() {
+            assert_eq!(server["recording_position"], Value::Null, "{app_shown}");
+        }
+        let mcp_shown = call(&mcp, "web_standin_show", json!({}));
+        assert_eq!(mcp_shown["result"]["servers"][0]["recording_position"], 1, "{mcp_shown}");
+
+        call(&app, "web_standin_stop", json!({"all": true}));
+        call(&mcp, "web_standin_stop", json!({"all": true}));
+    }
+}
