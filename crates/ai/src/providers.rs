@@ -106,6 +106,15 @@ pub const PROVIDERS: &[Provider] = &[
         default_model: "anthropic/claude-opus-5-5",
         catalog_id: "requesty",
     },
+    Provider {
+        name: "TrustedRouter",
+        kind: BackendKind::OpenaiCompatible,
+        base_url: "https://api.trustedrouter.com/v1",
+        key_env: "TRUSTEDROUTER_API_KEY",
+        alt_key_env: None,
+        default_model: "deepseek/deepseek-v4-flash",
+        catalog_id: "trustedrouter",
+    },
 ];
 
 impl Provider {
@@ -280,6 +289,18 @@ mod tests {
         assert!(of_base("http://router.requesty.ai/v1").is_none());
         assert!(of_base("https://router.requesty.ai.example.test/v1").is_none());
         let found = env_key_with("https://router.requesty.ai/v1", |name| (name == "REQUESTY_API_KEY").then(|| "k".to_string()));
+        assert_eq!(found.as_deref(), Some("k"));
+    }
+
+    /// TrustedRouter's key goes to its own host only, not to a look-alike or a plain-HTTP address.
+    #[test]
+    fn trustedrouter_key_goes_to_its_own_host_only() {
+        let p = of_base("https://api.trustedrouter.com/v1").expect("TrustedRouter row");
+        assert_eq!(p.name, "TrustedRouter");
+        assert_eq!(p.key_env, "TRUSTEDROUTER_API_KEY");
+        assert!(of_base("http://api.trustedrouter.com/v1").is_none());
+        assert!(of_base("https://api.trustedrouter.com.example.test/v1").is_none());
+        let found = env_key_with("https://api.trustedrouter.com/v1", |name| (name == "TRUSTEDROUTER_API_KEY").then(|| "k".to_string()));
         assert_eq!(found.as_deref(), Some("k"));
     }
 }

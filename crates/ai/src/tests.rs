@@ -2414,6 +2414,29 @@ fn a_model_list_handles_missing_api_and_padded_ids() {
     assert_eq!(list, vec!["openai/gpt-4o-mini", "anthropic/claude-sonnet-4-5"]);
 }
 
+/// TrustedRouter's list has no "api" field and carries nested price, limit and routing details: every
+/// model in it is offered, with its context length and whether it takes tools.
+#[test]
+fn trustedrouters_model_list_is_read_whole() {
+    let models = json!({"data":[
+        {"id":"anthropic/claude-opus-5.5","name":"Anthropic: Claude Opus 5.5","created":0,"context_length":1000000,
+         "architecture":{"modality":"text+image->text","input_modalities":["text","image"],"output_modalities":["text"]},
+         "pricing":{"prompt":"0.00000422","completion":"0.0000211"},"top_provider":{"max_completion_tokens":128000},
+         "per_request_limits":null,"supported_parameters":["tools","tool_choice","max_tokens"],"trustedrouter":{"provider":"anthropic"}},
+        {"id":"deepseek/deepseek-v4-flash","name":"DeepSeek: DeepSeek V4 Flash 0423","created":0,"context_length":1048576,
+         "architecture":{"modality":"text->text","input_modalities":["text"],"output_modalities":["text"]},
+         "pricing":{"prompt":"0.00000009495","completion":"0.0000001899"},"top_provider":{"max_completion_tokens":393216},
+         "per_request_limits":null,"supported_parameters":["tools","temperature"],"trustedrouter":{"provider":"deepseek"}},
+    ]})
+    .to_string();
+    let (url, _) = mock(vec![(200, "application/json", models)]);
+    let list = openai::OpenAi::compatible("TrustedRouter", &url, None, "").list_model_details(Duration::from_secs(5)).unwrap();
+    let ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["anthropic/claude-opus-5.5", "deepseek/deepseek-v4-flash"]);
+    assert!(list.iter().all(|m| m.tools == Some(true) && !m.free));
+    assert_eq!((list[0].context_length, list[1].context_length), (Some(1000000), Some(1048576)));
+}
+
 /// #2504: OpenRouter's list says which models are free (both prices zero, written as decimal text),
 /// which can't call tools and how long their context is. A `:free` id with no prices is free; a
 /// price that is missing or unreadable, or only one of two zero, is not; an entry that lists no
