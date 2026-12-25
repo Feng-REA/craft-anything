@@ -234,9 +234,10 @@ fn affordable_tokens(lower: &str) -> Option<u64> {
 /// The context window a server says a request didn't fit in, and the request's size when it says
 /// that too (#962). Local servers word it as llama.cpp does ("request (69944 tokens) exceeds the
 /// available context size (65536 tokens)"), OpenAI-style ones as "maximum context length is 8192
-/// tokens ... you requested 9000 tokens (8000 in the messages, 1000 in the completion)". The size
-/// is the prompt's: OpenAI's total counts the answer it asked room for, so only the part "in the
-/// messages" is taken, and none when it isn't given.
+/// tokens ... you requested 9000 tokens (8000 in the messages, 1000 in the completion)", and the
+/// Claude API as "prompt is too long: 215443 tokens > 200000 maximum". The size is the prompt's:
+/// OpenAI's total counts the answer it asked room for, so only the part "in the messages" is
+/// taken, and none when it isn't given.
 pub fn context_overflow(message: &str) -> Option<(u64, Option<u64>)> {
     let m = message.to_ascii_lowercase();
     let number = |text: &str| -> Option<u64> {
@@ -244,6 +245,11 @@ pub fn context_overflow(message: &str) -> Option<(u64, Option<u64>)> {
         digits.parse().ok().filter(|n| *n > 0)
     };
     let after = |marker: &str| m.split_once(marker).and_then(|(_, rest)| number(rest));
+    if let Some((_, rest)) = m.split_once("prompt is too long:")
+        && let Some(window) = rest.split_once('>').and_then(|(_, max)| number(max))
+    {
+        return Some((window, number(rest)));
+    }
     let window = after("available context size (").or_else(|| after("maximum context length is"))?;
     let in_messages = || {
         let (_, requested) = m.split_once("requested")?;
@@ -741,6 +747,23 @@ mod tests {
         let plain = status_error("Ollama (local)", 400, r#"{"error":{"message":"bad"}}"#);
         assert!(plain.details.unwrap()["context_window"].is_null());
         assert_eq!(plain.remediation.as_deref(), Some("The request was rejected; see the message."));
+    }
+
+    #[test]
+    fn claudes_too_long_prompt_is_read_as_a_context_overflow() {
+        // The Claude API's 400 for a prompt over the model's window: the window comes after ">".
+        let claude = "prompt is too long: 215443 tokens > 200000 maximum";
+        assert_eq!(context_overflow(claude), Some((200000, Some(215443))));
+        let body = serde_json::json!({"type": "error", "error": {"type": "invalid_request_error", "message": claude}}).to_string();
+        let e = status_error("Claude", 400, &body);
+        let details = e.details.clone().unwrap();
+        assert_eq!(details["context_overflow"], true);
+        assert_eq!((details["context_window"].as_u64(), details["prompt_tokens"].as_u64()), (Some(200000), Some(215443)));
+        assert!(e.remediation.unwrap().contains("context window"));
+        // Claude Code's own "Prompt is too long" names no size (#2042), and neither does a broken one.
+        for other in ["Prompt is too long", "prompt is too long: abc tokens > maximum", "prompt is too long: 9000 tokens"] {
+            assert_eq!(context_overflow(other), None, "{other:?}");
+        }
     }
 
     #[test]
