@@ -467,7 +467,45 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
     let url = url.filter(|u| url_problem(u).is_none());
     // A window already open stays in view (with its way out) whatever is picked meanwhile.
     if url.is_some() || app.signing_in.is_some() {
-        sign_in(app, ui, url.as_deref(), from_request);
+        if !app.state.make.use_own_browser || app.signing_in.is_some() {
+            sign_in(app, ui, url.as_deref(), from_request);
+        }
+        if url.is_some() && app.signing_in.is_none() {
+            own_browser(app, ui);
+        }
+    }
+}
+
+/// Let the person choose to study a website in a new tab of their own running browser
+/// (`--remote-debugging-port`) instead of a private browser.
+fn own_browser(app: &mut CraftApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    let m = &mut app.state.make;
+    ui.add_space(theme::space::XS);
+    ui.horizontal_wrapped(|ui| {
+        let tip = tr("Open the site in a new tab of your own browser (started with --remote-debugging-port, loopback only) instead of a private browser, so it uses your own sign-ins.");
+        ui.checkbox(&mut m.use_own_browser, tr("Study in my own running browser")).on_hover_text(tip);
+    });
+    if m.use_own_browser {
+        ui.add_space(theme::space::XS);
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label(RichText::new(tr("Debugging port or address:")).size(theme::SMALL).color(t.text_dim));
+            ui.add(
+                egui::TextEdit::singleline(&mut m.cdp_endpoint)
+                    .hint_text("9222 or http://127.0.0.1:9222")
+                    .desired_width(280.0)
+                    .font(egui::FontId::proportional(theme::BODY))
+                    .frame(widgets::text_field_frame(&t).inner_margin(theme::pad::ROW)),
+            )
+            .labelled_by(label.id);
+        });
+        if let Err(e) = craft_anything_engine::tools::website_tools::validate_cdp_endpoint(&m.cdp_endpoint) {
+            ui.add_space(theme::space::XS);
+            ui.horizontal(|ui| {
+                icons::show(ui, "triangle-alert", theme::icon::MD, t.danger);
+                ui.label(RichText::new(e.for_people()).color(t.danger).size(theme::SMALL));
+            });
+        }
     }
 }
 

@@ -327,6 +327,8 @@ pub enum Done {
         attached: bool,
         /// Existing conversation and delivery receipts, read on the creation worker.
         feed: Vec<state::FeedItem>,
+        /// Loopback CDP endpoint when the person chose to study in their own browser.
+        cdp_endpoint: Option<String>,
     },
     /// A conversation's display copy was read or projected on a worker.
     ProjectFeed {
@@ -2317,7 +2319,9 @@ impl CraftApp {
             }
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
-            Done::Created { ws, request, backend, pictures, attached, feed } => self.created(*ws, request, backend, pictures, attached, feed),
+            Done::Created { ws, request, backend, pictures, attached, feed, cdp_endpoint } => {
+                self.created_with_browser(*ws, request, backend, pictures, attached, feed, cdp_endpoint)
+            }
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
             Done::ProjectAnswer { root, id, shown, result, every_new_project } => self.answer_written(job, root, id, shown, result, every_new_project),
             Done::Thumb { path, image } => self.thumb_ready(path, image),

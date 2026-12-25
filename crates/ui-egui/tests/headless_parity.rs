@@ -55,7 +55,7 @@ const fn a(ui: &'static str, does: &'static str, headless: Headless) -> Action {
 #[rustfmt::skip]
 const ACTIONS: &[Action] = &[
     // ---- Projects: making something --------------------------------------------------------
-    a("start_make",          "start a new project from the Home prompt",       Cli("rebuild <target> <request> --build-with --backend --generate-assets")),
+    a("start_make",          "start a new project from the Home prompt",       Cli("rebuild <target> <request> --build-with --backend --generate-assets --cdp-endpoint")),
     a("New project › Work on my project", "edit a project the person already has, in place", Cli("rebuild <target> <request> --project-folder --existing")),
     a("set_backend_enabled", "turn an AI on or off",                           Cli("ai on <name> / ai off <name>")),
     a("remove_backend",      "remove an AI and its key",                       Cli("ai remove <name>")),
@@ -195,6 +195,7 @@ const PLUMBING: &[(&str, &str)] = &[
     ("pin_done", "shows the existing pin tools' results"),
     ("start_draft", "continues start_make with its original or deferred draft"),
     ("created", "continues start_make after its creation worker finishes"),
+    ("created_with_browser", "continues start_make with an optional cdp_endpoint after its creation worker finishes"),
     ("open_workspace_mode", "implements open_workspace and startup restoration"),
     ("conversation_read", "applies a matching display worker result for read_conversation"),
     ("conversation_job_failed", "recovers a failed conversation worker without discarding its visible history"),

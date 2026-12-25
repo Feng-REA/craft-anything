@@ -157,6 +157,10 @@ impl CraftApp {
             return;
         }
         let target = resolve_target(&draft);
+        let cdp_endpoint = match Self::selected_browser_endpoint(&draft, &target) {
+            Ok(ep) => ep,
+            Err(msg) => return self.toast(msg, true),
+        };
         // Deep mode reads a program's code with Ghidra: got first when it isn't here (asked once).
         if matches!(target, TargetRef::Local { .. }) && !draft.skip_ghidra && self.ghidra_missing() {
             self.ghidra.start_after = Some(Box::new(draft));
@@ -194,12 +198,27 @@ impl CraftApp {
             let ws = created.map_err(|e| e.for_people())?;
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);
             let feed = if attached { feed::for_display_with(&ws, delivery_notice) } else { Vec::new() };
-            Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached, feed })
+            Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached, feed, cdp_endpoint })
         }));
     }
 
     /// A project from [`Self::start_make`] was made: its build starts.
+    #[cfg(test)]
     pub(crate) fn created(&mut self, ws: Workspace, request: String, backend: String, pictures: Option<String>, attached: bool, saved_feed: Vec<FeedItem>) {
+        self.created_with_browser(ws, request, backend, pictures, attached, saved_feed, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn created_with_browser(
+        &mut self,
+        ws: Workspace,
+        request: String,
+        backend: String,
+        pictures: Option<String>,
+        attached: bool,
+        saved_feed: Vec<FeedItem>,
+        cdp_endpoint: Option<String>,
+    ) {
         self.conversation_jobs.reading = None;
         if let Some(e) = pictures {
             self.toast(format!("{} {}", tr("Couldn't add the pictures:"), e), true);
@@ -234,10 +253,23 @@ impl CraftApp {
         } else {
             self.state.feed = vec![FeedItem::User(UserItem::Text(request.clone()))];
         }
-        self.start_run(ws, Some(backend), message.clone(), message, Vec::new());
+        let opts = RunOptions { cdp_endpoint, ..self.run_options(Some(backend), message.clone(), message, Vec::new()) };
+        self.start_run_with(ws, opts);
         // Keep an edited draft; clear it only once this request is running or queued.
         if self.state.make.request.trim() == request && (self.runs.is_running(&root) || self.runs.position(&root).is_some()) {
             self.state.make = MakeDraft::default();
+        }
+    }
+
+    /// Validate and extract the person's selected running browser endpoint for a website target.
+    pub(crate) fn selected_browser_endpoint(draft: &MakeDraft, target: &TargetRef) -> Result<Option<String>, String> {
+        if !matches!(target, TargetRef::Website { .. }) || !draft.use_own_browser {
+            return Ok(None);
+        }
+        match craft_anything_engine::tools::website_tools::validate_cdp_endpoint(&draft.cdp_endpoint) {
+            Ok(Some(ep)) => Ok(Some(ep)),
+            Ok(None) => Err(tr("Enter your browser's debugging port or address, or untick \"Study in my own running browser\".")),
+            Err(e) => Err(e.for_people()),
         }
     }
 
@@ -5180,5 +5212,35 @@ mod one_line_tests {
         assert!(cut.ends_with('…'));
         let spaced = format!("{} tail", "a".repeat(89));
         assert_eq!(one_line(&spaced), format!("{}…", "a".repeat(89)), "a cut never leaves a space before the ellipsis");
+    }
+
+    #[test]
+    fn ui_rebuild_uses_selected_browser_endpoint() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = craft_anything_engine::workspace::Workspace::create(
+            d.path(),
+            "web",
+            "Recreate it",
+            craft_anything_engine::workspace::TargetRef::Website { url: "https://example.com".into() },
+        )
+        .unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.state.make.url = "https://example.com".into();
+        app.state.make.use_own_browser = true;
+        app.state.make.cdp_endpoint = "9222".into();
+        let captured = std::sync::Arc::new(craft_anything_platform::sync::Mutex::new(None));
+        let captured_in = captured.clone();
+        app.runs = craft_anything_ai::rebuild::RunSet::new(1).with_starter(Box::new(move |_hub, _ws, opts| {
+            *captured_in.lock().unwrap() = Some(opts.cdp_endpoint.clone());
+            Err(craft_anything_engine::evidence::ToolError::invalid("stop after capture"))
+        }));
+        app.created_with_browser(ws, "Recreate it".into(), "test-backend".into(), None, false, Vec::new(), Some("9222".into()));
+        let got = captured.lock().unwrap().clone().expect("starter was called");
+        assert_eq!(got.as_deref(), Some("9222"));
+
+        let target = craft_anything_engine::workspace::TargetRef::Website { url: "https://example.com".into() };
+        assert_eq!(crate::CraftApp::selected_browser_endpoint(&app.state.make, &target).unwrap().as_deref(), Some("9222"));
+        let bad = crate::state::MakeDraft { use_own_browser: true, cdp_endpoint: "http://192.0.2.1:9222".into(), ..app.state.make.clone() };
+        assert!(crate::CraftApp::selected_browser_endpoint(&bad, &target).is_err());
     }
 }
