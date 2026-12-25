@@ -402,13 +402,16 @@ impl AcpCore {
     fn think(&mut self, text: &str) -> Vec<Out> {
         self.thought.push_str(text);
         let mut out = Vec::new();
-        while let Some(end) = self.thought.find('\n') {
-            let rest = self.thought.split_off(end + 1);
-            let line = std::mem::replace(&mut self.thought, rest);
+        let mut consumed = 0;
+        while let Some(end) = self.thought[consumed..].find('\n') {
+            let line_end = consumed + end;
+            let line = &self.thought[consumed..line_end];
+            consumed = line_end + 1;
             if !line.trim().is_empty() {
                 out.push(Out::Event(AgentEvent::Status { text: line.trim().to_string() }));
             }
         }
+        self.thought.drain(..consumed);
         if self.thought.len() >= LONGEST_THOUGHT {
             out.extend(self.end_thought());
         }
