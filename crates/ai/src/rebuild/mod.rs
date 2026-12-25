@@ -54,6 +54,7 @@ mod output;
 pub mod project;
 pub mod question;
 mod queued_request;
+pub mod repository;
 pub mod runs;
 pub mod self_check;
 #[cfg(test)]
@@ -290,6 +291,7 @@ fn starts_with_study(opts: &RunOptions, kept: KeptHistory, usable_capture: bool)
 
 /// A running (or finished) rebuild.
 pub struct RebuildRun {
+    repository_origin: (Option<String>, Option<String>),
     rx: Receiver<RunEvent>,
     stop: CancelToken,
     inbox: Inbox,
@@ -348,11 +350,12 @@ impl RebuildRun {
     pub fn start(hub: &AiHub, ws: Workspace, mut opts: RunOptions) -> Result<RebuildRun, ToolError> {
         // The CLI and one-off callers come straight here, without a RunSet. Clear before any
         // refusal, so a start that can't begin doesn't show the last run's line.
+        let ws = ws.reopen_for_run()?;
         clear_last_run(&ws.root)?;
         // The project as it is now. A run that waited in the queue, or one started as the project's
         // last run was ending, holds a copy from before that run's last saves (its session), and
         // everything below, the worker's saves included, works from this copy.
-        let ws = Workspace::open(&ws.root).unwrap_or(ws);
+        let ws = ws.reopen_for_run()?;
         let queued = queued_request::restore(&ws, &mut opts)?;
         let run = Self::start_prepared(hub, ws.clone(), opts)?;
         queued_request::finished(&ws, queued.as_ref());
@@ -362,13 +365,18 @@ impl RebuildRun {
     /// Start the snapshot already prepared by `RunSet`, which owns its queued-request cleanup.
     /// Reading the saved request again here could retire a newer request than the one starting.
     fn start_prepared(hub: &AiHub, mut ws: Workspace, opts: RunOptions) -> Result<RebuildRun, ToolError> {
+        ws.require_recipient(opts.backend.as_deref())?;
         let cfg = hub.config();
         let entry = builder_backend(&cfg, opts.backend.as_deref().or_else(|| project_builder(&cfg, &ws)))?;
+        repository::check_destination(&ws, &entry)?;
         // The person's choice of mode is a session setting. A run that waited its turn uses the mode
         // now, not the one when it was queued; a tool holds the session while it starts a run, so it
         // passes the mode instead, and the saved settings are the last fallback.
         let run_deep = run_deep_mode(hub, &opts);
         let clean_room = !run_deep;
+        if clean_room && ws.manifest.start_files == [repository::FILE] {
+            return Err(ToolError::invalid("Repository rebuilds require Deep mode. Switch to Deep before starting."));
+        }
         // A study is only carried on in the mode it was made in. A session kept in the other mode
         // may have read inside the original, and its capture must not be handed to this run.
         let saved_in_mode = ws.builder_session_in(run_deep);
@@ -429,6 +437,7 @@ impl RebuildRun {
             left_notes_are_a_request(&mut ws);
         }
         let root = ws.root.clone();
+        let repository_origin = (ws.manifest.repository_instance.clone(), ws.manifest.repository_destination.clone());
         // The project's conversation: the run keeps it in the folder as it goes.
         let feed = Arc::new(Mutex::new(feed::FeedLog::open(&ws)));
         if let Some(shown) = opts.shown.clone() {
@@ -480,7 +489,7 @@ impl RebuildRun {
             })
             .map_err(|e| ToolError::internal(e.to_string()))?;
         let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
-        let run = RebuildRun { rx, stop, inbox, running, preview, notes, clean_room, feed, root, started: Instant::now(), activity };
+        let run = RebuildRun { repository_origin, rx, stop, inbox, running, preview, notes, clean_room, feed, root, started: Instant::now(), activity };
         run.restore_left(left);
         Ok(run)
     }
@@ -551,9 +560,23 @@ impl RebuildRun {
         Some(notes.remove(i))
     }
 
+    /// Drop notes taken with [`Self::take_notes`] for good, so a later run can't recover them.
+    pub fn discard_notes(&self, discarded: &[Note]) {
+        let carried: Vec<notes::Carried> = discarded.iter().map(notes::Carried::from).collect();
+        notes::retire(&notes::notes_dir(self.inbox.dir()), &carried);
+    }
+
     /// How many notes are still waiting for the agent.
     pub fn queued(&self) -> usize {
         self.notes.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// A folder can be reused between finishing a run and forwarding its unread notes.
+    pub fn accepts_carried_notes(&self, ws: &Workspace) -> bool {
+        self.root == ws.root
+            && self.repository_origin.0 == ws.manifest.repository_instance
+            && self.repository_origin.1 == ws.manifest.repository_destination
+            && (ws.manifest.start_files != [repository::FILE] || self.repository_origin.0.is_some())
     }
 
     /// Notes the agent never got to (the run ended first), to send as the next message. Their
@@ -2561,6 +2584,10 @@ const CHECK_BEFORE_REPLYING: &str = " Before you reply, check your build again w
 /// The backend the person chose for this project, while it's still set up and on (else the
 /// default builds it).
 pub fn project_builder<'a>(cfg: &crate::AiConfig, ws: &'a Workspace) -> Option<&'a str> {
+    // Returning the saved name makes builder_backend refuse a disabled or removed recipient.
+    if ws.manifest.start_files == [repository::FILE] {
+        return ws.manifest.builder.as_deref();
+    }
     ws.manifest.builder.as_deref().filter(|n| cfg.get(n).is_some_and(|b| b.config.enabled))
 }
 

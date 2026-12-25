@@ -344,7 +344,7 @@ pub struct Tile<'a> {
 /// What a tile's words leave of its width: the icon on the left and the tick on the right.
 const TILE_TEXT_INSET: f32 = 84.0;
 /// The space between tiles, across and down.
-const TILE_GAP: f32 = 10.0;
+pub const TILE_GAP: f32 = 10.0;
 
 /// Sibling choice tiles as one grid: as many columns as fit (at most `max_cols`, and only counts
 /// that fill every row) with every title on one line in the current language, and every tile as

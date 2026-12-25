@@ -256,3 +256,29 @@ Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are foun
 … {n} newer
 Show {n} more
 Show fewer
+Approve repository AI
+Approve sharing with {name}
+Approve the repository AI first.
+Check repository
+Check the repository first.
+Choose Deep above to read source files. This changes the mode for the whole app.
+Choose an AI
+Choose an available AI to share this repository with before continuing.
+Confirm repository
+Downloading and checking the repository…
+Enable Deep mode to approve a repository AI.
+I trust this repository and have permission to use its contents.
+Import incomplete. Use Delete the project to discard any saved source, then check the repository again.
+Paste the project root URL, without a branch or file path.
+Public GitHub repository
+Repository AI
+Repository AI approved. Continue when ready.
+Review the repository and confirm permission first.
+Start shares reference text with the selected AI. The builder can run commands. Check the license and trust the source first.
+The project couldn't be read. Unsent notes wait for its next run.
+The project or its AI changed. Unsent notes were discarded to prevent sharing them with another project.
+The repository review changed. No build started. Review and start again.
+The repository review changed. Start again.
+The selected AI is unavailable. Choose another AI and review the repository again.
+Wait for repository AI approval and try again.
+{name} is unavailable. Choose another AI and confirm again.

@@ -165,6 +165,8 @@ pub struct BackendSnapshot {
 
 /// What a worker hands back to the UI thread.
 pub enum Done {
+    RepositoryBuilder(Result<Box<craft_anything_engine::workspace::Workspace>, String>, Option<Box<BackendSnapshot>>),
+    Repository(std::sync::Arc<craft_anything_ai::rebuild::repository::Snapshot>),
     Tool {
         tool: String,
         params: Value,
@@ -319,7 +321,7 @@ pub enum Done {
     /// A new project's folder was made (see `CraftApp::start_make`).
     Created {
         ws: Box<craft_anything_engine::workspace::Workspace>,
-        request: String,
+        draft: Box<state::MakeDraft>,
         backend: String,
         /// Why the pictures couldn't be copied, if they couldn't.
         pictures: Option<String>,
@@ -729,6 +731,9 @@ pub struct CraftApp {
     saving: Option<u64>,
     /// A new project being made (Start waits for it).
     pub creating: Option<u64>,
+    /// While a repository import is confirmed: whether the review that started it is still in
+    /// place, and that review. Confirmation asks it under the project lock.
+    pub(crate) confirming: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, Box<state::MakeDraft>)>,
     /// Role choices (who builds, who extracts) not saved yet, the latest per role. They're saved
     /// one job at a time, in order, so a quick second choice can't be overtaken by the first.
     roles_wanted: Vec<(craft_anything_ai::Role, Option<String>)>,
@@ -743,6 +748,8 @@ pub struct CraftApp {
     roles_floor: u64,
     /// A website sign-in window open from Make (one at a time; Start waits for it).
     pub signing_in: Option<u64>,
+    /// Pending recipient changes block launches only for the affected projects.
+    pub(crate) repository_approvals: std::collections::HashMap<PathBuf, u64>,
     /// A change to the open project's build limits still being saved, by its tool: its control
     /// waits for it, so the last choice is the one saved (two jobs could finish in either order).
     pub(crate) limit_jobs: std::collections::HashMap<&'static str, u64>,
@@ -908,7 +915,9 @@ impl CraftApp {
             save_due: None,
             saving: None,
             creating: None,
+            confirming: None,
             signing_in: None,
+            repository_approvals: Default::default(),
             limit_jobs: std::collections::HashMap::new(),
             sign_in_known: None,
             chat_jobs: Vec::new(),
@@ -1191,10 +1200,23 @@ impl CraftApp {
     pub fn set_deep(&mut self, on: bool) {
         if self.settings.deep_mode != on {
             self.settings.deep_mode = on;
+            if !on {
+                if let Some(repo) = &mut self.state.make.repository {
+                    repo.accepted = false;
+                    repo.snapshot = None;
+                    repo.job = None;
+                }
+                // A deferred Start owns its own copy of the permission and snapshot.
+                for pending in [&mut self.start_after_roles, &mut self.start_after_pictures] {
+                    if pending.as_ref().is_some_and(|draft| draft.repository.is_some()) {
+                        *pending = None;
+                    }
+                }
+            }
             self.settings_changed();
             self.log(false, if on { "Deep mode on" } else { "Clean room on" });
             // Deep mode wants Ghidra: offer to get it now rather than quietly going without.
-            if on && self.ghidra_missing() && self.ghidra.job.is_none() {
+            if on && self.state.make.repository.is_none() && self.ghidra_missing() && self.ghidra.job.is_none() {
                 self.state.modal = Some(state::Modal::Ghidra);
             }
         }
@@ -2198,6 +2220,7 @@ impl CraftApp {
         if self.creating == Some(job) {
             self.creating = None;
         }
+        self.repository_approvals.retain(|_, id| *id != job);
         self.limit_jobs.retain(|_, id| *id != job);
         if self.signing_in == Some(job) {
             self.signing_in = None;
@@ -2216,6 +2239,11 @@ impl CraftApp {
             self.roles_floor = self.jobs.next_id();
         }
         self.chat_jobs.retain(|id| *id != job);
+        let current_repository = self.state.make.repository.as_mut().filter(|r| r.job == Some(job));
+        let repository_job = current_repository.is_some();
+        if let Some(repo) = current_repository {
+            repo.job = None;
+        }
         let done = match done.result {
             Ok(d) => d,
             Err(e) => {
@@ -2315,9 +2343,31 @@ impl CraftApp {
                     }
                 }
             }
+            Done::Repository(snapshot) => {
+                if repository_job
+                    && self.settings.deep_mode
+                    && let Some(repo) = &mut self.state.make.repository
+                {
+                    repo.snapshot = Some(snapshot);
+                }
+            }
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
-            Done::Created { ws, request, backend, pictures, attached, feed } => self.created(*ws, request, backend, pictures, attached, feed),
+            Done::Created { ws, draft, backend, pictures, attached, feed } => self.created(*ws, &draft, backend, pictures, attached, feed),
+            Done::RepositoryBuilder(result, snapshot) => {
+                if let Some(snapshot) = snapshot {
+                    self.apply_backends(*snapshot, job, false);
+                }
+                let ws = match result {
+                    Ok(ws) => ws,
+                    Err(message) => return self.toast(message, true),
+                };
+                if self.workspace.as_ref().is_some_and(|open| open.root == ws.root) {
+                    self.workspace = Some(*ws);
+                }
+                self.refresh_projects();
+                self.toast(tr("Repository AI approved. Continue when ready."), false);
+            }
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
             Done::ProjectAnswer { root, id, shown, result, every_new_project } => self.answer_written(job, root, id, shown, result, every_new_project),
             Done::Thumb { path, image } => self.thumb_ready(path, image),
@@ -3031,6 +3081,7 @@ pub(crate) fn read_backends(hub: &AiHub) -> BackendSnapshot {
 impl CraftApp {
     /// Act on every background job that has finished since the last frame.
     pub(crate) fn take_finished_jobs(&mut self) {
+        self.watch_confirmation();
         for f in self.jobs.poll() {
             let (job, ok) = (f.job, f.result.is_ok());
             guard("job result", || self.handle_done(f));
@@ -3082,6 +3133,8 @@ impl eframe::App for CraftApp {
         #[cfg(target_os = "macos")]
         closing::keep_running(ui.ctx(), craft_anything_platform::window::hide_this_app);
         self.show(ui);
+        // Input this frame may have withdrawn the review: tell a running confirmation now, not a frame later.
+        self.watch_confirmation();
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -4030,6 +4083,19 @@ mod backend_snapshot_tests {
             "switching conversation mode must not clear existing chat history"
         );
     }
+}
+
+/// Native confirmation for a CLI import. The CLI cannot supply the answer through stdin.
+pub fn confirm_repository_import(repo: &str, commit: &str, count: &str, recipient: &str) -> bool {
+    let prompt = format!(
+        "Share {} text files from github.com/{} at commit {} with {}?\n\nOnly approve if you trust this source and have permission. The builder can run commands.",
+        count.escape_default(),
+        repo.escape_default(),
+        commit.escape_default(),
+        recipient.escape_default()
+    );
+    rfd::MessageDialog::new().set_title("Confirm repository import").set_description(prompt).set_buttons(rfd::MessageButtons::YesNo).show()
+        == rfd::MessageDialogResult::Yes
 }
 
 #[cfg(test)]

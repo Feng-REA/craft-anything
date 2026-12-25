@@ -107,10 +107,16 @@ fn detail(b: &BackendConfig) -> String {
 }
 
 impl CraftApp {
+    pub(crate) fn repository_destination(&self, name: &str) -> Option<String> {
+        let config = self.backends.iter().find(|b| b.name == name).or_else(|| self.found_agents().find(|b| b.name == name))?;
+        let options = self.backend_options.get(name).cloned().unwrap_or_default();
+        craft_anything_ai::rebuild::repository::destination(config, &options).ok()
+    }
+
     /// Agent apps found on this computer that aren't set up yet (they need no key). A host from
     /// `~/.ssh/config` is added in Settings → AI first, where it's checked; it isn't set up from
     /// this picker.
-    fn found_agents(&self) -> impl Iterator<Item = &BackendConfig> {
+    pub(crate) fn found_agents(&self) -> impl Iterator<Item = &BackendConfig> {
         self.detected
             .iter()
             .flatten()
@@ -407,6 +413,9 @@ fn forget_agent_sign_in(app: &mut CraftApp, name: &str) {
 pub fn built_by(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let Some(default) = app.default_builder() else {
+        if let Some(repo) = &mut app.state.make.repository {
+            repo.accepted = false;
+        }
         icons::show(ui, "triangle-alert", theme::icon::MD, t.warning);
         ui.label(RichText::new(tr("Building needs a coding agent such as Claude Code, or an AI with an API key.")).size(theme::BODY).color(t.text_dim));
         if widgets::link_sized(ui, "Set one up", theme::BODY).clicked() {
@@ -418,7 +427,12 @@ pub fn built_by(app: &mut CraftApp, ui: &mut Ui) {
     // A choice that was removed or turned off meanwhile goes back to automatic, and the toast
     // says which AI builds instead: switching silently would hide the replacement.
     let replaced = app.state.make.ai.clone().filter(|a| !a.is_empty() && !choices.iter().any(|c| &c.name == a));
-    if let Some(saved) = &replaced {
+    if let Some(saved) = &replaced
+        && let Some(repo) = &mut app.state.make.repository
+    {
+        repo.accepted = false;
+        ui.label(RichText::new(trf("{name} is unavailable. Choose another AI and confirm again.", &[("name", saved)])).color(t.warning));
+    } else if let Some(saved) = &replaced {
         app.state.make.ai = None;
         app.toast(replaced_builder_notice(saved, &default), false);
     }
@@ -439,6 +453,11 @@ pub fn built_by(app: &mut CraftApp, ui: &mut Ui) {
     });
     widgets::named(r.response, "Built by");
     if let Some(p) = pick {
+        if p != app.state.make.ai
+            && let Some(repo) = &mut app.state.make.repository
+        {
+            repo.accepted = false;
+        }
         app.state.make.ai = p;
     }
 }

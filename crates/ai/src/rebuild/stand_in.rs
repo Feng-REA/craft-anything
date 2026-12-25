@@ -56,6 +56,7 @@ impl StandIns {
             });
             let activity = feed.lock().unwrap_or_else(PoisonError::into_inner).activity();
             Ok(RebuildRun {
+                repository_origin: (ws.manifest.repository_instance.clone(), ws.manifest.repository_destination.clone()),
                 activity,
                 rx,
                 stop: CancelToken::default(),

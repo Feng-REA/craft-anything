@@ -5,6 +5,7 @@ fn run(ws: &Workspace) -> (RebuildRun, Sender<RunEvent>, Arc<Mutex<feed::FeedLog
     let feed = Arc::new(Mutex::new(feed::FeedLog::open(ws)));
     let activity = feed.lock().unwrap().activity();
     let run = RebuildRun {
+        repository_origin: (ws.manifest.repository_instance.clone(), ws.manifest.repository_destination.clone()),
         rx,
         stop: CancelToken::default(),
         inbox: Inbox::new(ws.inbox_dir()),
