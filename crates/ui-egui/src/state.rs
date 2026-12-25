@@ -526,6 +526,9 @@ pub struct UiState {
     /// Settings → Plugins: the plugin being added.
     #[serde(default)]
     pub plugin_form: PluginForm,
+    /// Settings → Plugins: transient tool list and optional single-tool test for `plugin_form`.
+    #[serde(skip)]
+    pub plugin_test: PluginTestState,
     /// The remote command being typed for an SSH agent suggestion, by suggestion name.
     #[serde(default)]
     pub remote_commands: BTreeMap<String, String>,
@@ -630,6 +633,109 @@ pub struct PluginForm {
     /// Arguments for a command, separated by spaces, or a JSON array of strings as other
     /// clients' configuration files write them (the only way to give an argument with a space).
     pub args: String,
+}
+
+/// Result of a single-tool test call shown in Settings → Plugins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginToolCallOutcome {
+    pub tool: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Transient state for testing an unsaved MCP plugin in Settings → Plugins, bound to the exact
+/// form parameters that produced it so edits or stale responses are never mixed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PluginTestState {
+    pub for_params: Option<Value>,
+    pub pending_job: Option<u64>,
+    pub tools: Vec<String>,
+    pub selected_tool: Option<String>,
+    pub arguments_text: String,
+    pub call_result: Option<PluginToolCallOutcome>,
+}
+
+impl PluginTestState {
+    /// Reset when the plugin form changes away from the parameters that produced this state.
+    pub fn sync_for(&mut self, current: Option<&Value>) {
+        if self.for_params.as_ref() != current {
+            *self = Self::default();
+        }
+    }
+
+    pub fn matches(&self, current: Option<&Value>) -> bool {
+        current.is_some() && self.for_params.as_ref() == current
+    }
+
+    pub fn begin_list(&mut self, job: u64, params: Value) {
+        if self.for_params.as_ref() != Some(&params) {
+            *self = Self::default();
+            self.for_params = Some(params);
+        }
+        self.pending_job = Some(job);
+        self.call_result = None;
+    }
+
+    pub fn begin_call(&mut self, job: u64) {
+        self.pending_job = Some(job);
+        self.call_result = None;
+    }
+
+    pub fn is_current(&self, job: u64, current: Option<&Value>) -> bool {
+        self.pending_job == Some(job) && self.matches(current)
+    }
+
+    pub fn finish_list(&mut self, tools: Vec<String>) {
+        self.pending_job = None;
+        if let Some(selected) = &self.selected_tool
+            && !tools.iter().any(|t| t == selected)
+        {
+            self.selected_tool = None;
+        }
+        self.tools = tools;
+        self.call_result = None;
+    }
+
+    pub fn finish_call(&mut self, tools: Vec<String>, tool: &str, ok: bool, message: String) {
+        self.pending_job = None;
+        if !tools.is_empty() {
+            self.tools = tools;
+        }
+        self.call_result = Some(PluginToolCallOutcome { tool: tool.to_string(), ok, message });
+    }
+
+    pub fn clear_on_error(&mut self) {
+        self.pending_job = None;
+        self.tools.clear();
+        self.selected_tool = None;
+        self.call_result = None;
+    }
+
+    /// Parse optional JSON object arguments; empty text means `{}`.
+    pub fn parsed_arguments(&self) -> Option<Value> {
+        let trimmed = self.arguments_text.trim();
+        if trimmed.is_empty() {
+            return Some(serde_json::json!({}));
+        }
+        let v: Value = serde_json::from_str(trimmed).ok()?;
+        v.is_object().then_some(v)
+    }
+
+    /// Build `plugins_test` params for calling the explicitly selected tool, or `None` if no valid
+    /// listed tool is chosen or arguments aren't a JSON object.
+    pub fn call_params(&self, base_test: &Value) -> Option<Value> {
+        let tool = self.selected_tool.as_ref()?.trim();
+        if tool.is_empty() || !self.tools.iter().any(|t| t == tool) {
+            return None;
+        }
+        let args = self.parsed_arguments()?;
+        let mut obj = base_test.as_object()?.clone();
+        obj.insert("call_tool".into(), Value::String(tool.to_string()));
+        if !args.as_object().is_some_and(serde_json::Map::is_empty) {
+            obj.insert("call_arguments".into(), args);
+        }
+        Some(Value::Object(obj))
+    }
 }
 
 /// What a plugin's arguments field holds.
@@ -746,6 +852,7 @@ impl Default for UiState {
             pin_draft: Default::default(),
             answers: BTreeMap::new(),
             plugin_form: PluginForm::default(),
+            plugin_test: PluginTestState::default(),
             remote_commands: BTreeMap::new(),
             game: GameFiles::default(),
             show_raw: false,
@@ -840,5 +947,39 @@ mod tests {
         let j = serde_json::to_string(&s).unwrap();
         let back: UiState = serde_json::from_str(&j).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn plugin_test_state_requires_explicit_choice_and_discards_stale_responses() {
+        let base = serde_json::json!({"id": "docs", "command": "sh", "args": []});
+        let other = serde_json::json!({"id": "other", "command": "sh", "args": []});
+        let mut st = PluginTestState::default();
+
+        st.begin_list(1, base.clone());
+        assert!(!st.is_current(1, Some(&other)), "edited form invalidates in-flight job");
+        assert!(st.is_current(1, Some(&base)));
+
+        st.finish_list(vec!["search".into(), "broken".into()]);
+        assert_eq!(st.selected_tool, None, "listing never auto-selects a tool");
+        assert_eq!(st.call_params(&base), None);
+
+        st.selected_tool = Some("broken".into());
+        st.arguments_text = "[1, 2]".into();
+        assert!(st.parsed_arguments().is_none());
+        assert_eq!(st.call_params(&base), None, "non-object arguments are rejected");
+
+        st.arguments_text = r#"{"q":"test"}"#.into();
+        let params = st.call_params(&base).unwrap();
+        assert_eq!(params["call_tool"], serde_json::json!("broken"));
+        assert_eq!(params["call_arguments"], serde_json::json!({"q": "test"}));
+
+        st.begin_call(2);
+        assert!(!st.is_current(1, Some(&base)), "older job is superseded");
+        assert!(st.is_current(2, Some(&base)));
+
+        st.sync_for(Some(&other));
+        assert!(st.tools.is_empty());
+        assert_eq!(st.selected_tool, None);
+        assert!(!st.is_current(2, Some(&other)));
     }
 }

@@ -1487,16 +1487,46 @@ impl CraftApp {
                 self.toast(tr(if tool == "plugins_add" { "Plugin added. Read its tools to start using them." } else { "Plugin removed." }), false);
             }
             ("plugins_test", Ok(v)) => {
-                let tools: Vec<&str> = v["tools"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                let words = match tools.as_slice() {
-                    [] => tr("It answered, with no tools."),
-                    _ => i18n::trf("It answered with {n} tools: {names}.", &[("n", &tools.len().to_string()), ("names", &tools.join(", "))]),
-                };
-                self.toast(words, false);
+                if !self.state.plugin_test.is_current(job, self.state.plugin_form.test_params().as_ref()) {
+                    return;
+                }
+                let tools: Vec<String> = v["tools"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+                if let Some(called) = params.get("call_tool").and_then(Value::as_str) {
+                    let text = v["call_text"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| serde_json::to_string(&v["call_result"]).unwrap_or_default());
+                    self.state.plugin_test.finish_call(tools, called, true, text.clone());
+                    let msg = if text.is_empty() {
+                        i18n::trf("{tool} answered.", &[("tool", called)])
+                    } else {
+                        i18n::trf("{tool} answered: {text}", &[("tool", called), ("text", &text)])
+                    };
+                    self.toast(msg, false);
+                } else {
+                    let words = match tools.as_slice() {
+                        [] => tr("It answered, with no tools."),
+                        _ => i18n::trf("It answered with {n} tools: {names}.", &[("n", &tools.len().to_string()), ("names", &tools.join(", "))]),
+                    };
+                    self.state.plugin_test.finish_list(tools);
+                    self.toast(words, false);
+                }
             }
             ("plugins_test", Err(e)) => {
-                let why = tr("The plugin's test failed.");
-                self.toast(format!("{why} {}", e.for_people()), true);
+                if !self.state.plugin_test.is_current(job, self.state.plugin_form.test_params().as_ref()) {
+                    return;
+                }
+                if let Some(called) = params.get("call_tool").and_then(Value::as_str) {
+                    let msg = e.for_people();
+                    self.state.plugin_test.finish_call(Vec::new(), called, false, msg.clone());
+                    self.toast(format!("{} {msg}", i18n::trf("{tool} failed.", &[("tool", called)])), true);
+                } else {
+                    self.state.plugin_test.clear_on_error();
+                    let why = tr("The plugin's test failed.");
+                    self.toast(format!("{why} {}", e.for_people()), true);
+                }
             }
             ("plugins_refresh", Ok(v)) => {
                 let failed: Vec<String> = v["refreshed"]

@@ -2345,6 +2345,7 @@ Gaps found while using the app for real projects.
       — PR #2217; claimed: rmsff, branch feature/r2.9-plugin-form-checks
 - [ ] A plugin's Test lists its tools but calls none, and #2153 met a server that listed 11 tools
       and failed on use. Offer an optional call of one tool the person picks, saying it runs it
+      — claimed: lcasarin-maker, branch feature/r2.9-plugin-test-tool-call
 - [x] Let the prompt box grow with the draft and scroll internally only after it reaches its height limit
       — claimed: bimgeek, branch bugfix/r2.9-prompt-box-sizing
 - [x] Keep the Project controls visible when a tall pinned plan fills the smallest window, even with a short draft:

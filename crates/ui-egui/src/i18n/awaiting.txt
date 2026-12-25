@@ -256,3 +256,13 @@ Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are foun
 … {n} newer
 Show {n} more
 Show fewer
+Choose a tool…
+Plugin test tool
+Plugin test tool arguments
+Run a plugin tool
+Run tool
+Running a tool executes it on the plugin server.
+Starts the plugin and runs only the chosen tool, without adding it.
+Tool arguments must be a JSON object, like {"query": "test"}.
+{tool} answered.
+{tool} answered: {text}
