@@ -642,6 +642,16 @@ pub fn ai(io: &mut Io<'_>, cli: &Cli, c: &AiCommand, f: Format) -> i32 {
     }
 }
 
+/// The decision for the Hermes profile that `setup --client hermes` edits (#2840), from
+/// `context`'s saved AI configuration.
+pub fn hermes_profile(context: &crate::Context) -> craft_anything_setup::HermesProfile {
+    let settings = match &context.config_dir {
+        Some(dir) => craft_anything_engine::Settings::load_from(&dir.join("config.toml")),
+        None => craft_anything_engine::Settings::load(),
+    };
+    craft_anything_setup::hermes_profile(&context.host(), &craft_anything_setup::hermes::local_hermes_ais(&settings.ai))
+}
+
 /// AI reachability checks for `doctor` (bounded; each configured backend once).
 pub fn doctor_checks(context: &crate::Context) -> Vec<craft_anything_setup::Check> {
     use craft_anything_setup::{Check, CheckStatus};
