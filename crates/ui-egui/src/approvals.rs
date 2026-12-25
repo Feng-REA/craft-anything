@@ -53,6 +53,11 @@ fn kind_named(word: &str) -> Option<ActionKind> {
     ActionKind::named(word).or_else(|| ALIASES.iter().find(|(w, _)| w.eq_ignore_ascii_case(word)).map(|(_, k)| *k))
 }
 
+/// Whether an approval request's action tag refers to pushing/publishing.
+pub(crate) fn is_publish(action: Option<&str>) -> bool {
+    action.and_then(kind_named) == Some(ActionKind::Publish)
+}
+
 /// The kinds' names, to say what can be typed: "web, commands, …".
 fn kind_names() -> String {
     ACTION_KINDS.iter().map(|r| r.name).collect::<Vec<_>>().join(", ")
